@@ -1,0 +1,8 @@
+1.008	ServerNews	blue reaches weapon 1
+1.008	R15NetApplyLoadoutToActorNode	actor=s:0000000000000001 loadout=s:e3079dc2e1613efc
+2.508	ServerNews	blue reaches weapon 2
+2.508	R15NetApplyLoadoutToActorNode	actor=s:0000000000000001 loadout=s:e30694c4f9613efc
+3.508	ServerNews	blue reaches weapon 3
+	event e55b78ff1552a210
+8.516	R15NetReturnToLobbyNode	
+end	faults 0

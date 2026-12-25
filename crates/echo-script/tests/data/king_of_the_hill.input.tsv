@@ -1,0 +1,10 @@
+# Blue holds the hill, orange joins them on it, blue leaves, orange scores. Made up by hand, not from a match.
+0	player	1	1
+0	player	2	0
+0	player	4	0
+360	event	koth_hill_enter	2
+1440	event	koth_hill_enter	1
+1920	event	koth_hill_leave	2
+3000	event	koth_hill_leave	1
+3000	event	koth_hill_enter	4
+18000	end

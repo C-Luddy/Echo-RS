@@ -1,0 +1,15 @@
+# Every second hit gives the team its next weapon; the third weapon wins. Hitting oneself counts for nobody.
+0	player	1	0
+0	player	2	1
+60	hit	2	1
+60	event	gun_game_kill	2
+120	event	gun_game_kill	2
+180	hit	1	2
+180	event	gun_game_kill	1
+240	event	gun_game_kill	2
+300	event	gun_game_kill	2
+330	hit	1	1
+330	event	gun_game_kill	1
+360	event	gun_game_kill	2
+420	event	gun_game_kill	2
+1200	end

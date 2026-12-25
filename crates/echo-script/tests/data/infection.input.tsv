@@ -1,0 +1,13 @@
+# Nobody hunts before the third player is there. With this test's seed that makes player 1 the first hunter.
+0	player	1	0
+0	player	2	0
+120	player	3	0
+# A hunted player hits another one: nothing happens.
+200	hit	2	3
+200	event	infection_tagged	2
+240	hit	2	1
+240	event	infection_tagged	2
+# The last one gets caught by the second.
+480	hit	3	2
+480	event	infection_tagged	3
+900	end
