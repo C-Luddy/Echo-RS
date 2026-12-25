@@ -5,6 +5,10 @@ edition = "2024"
 description = "Standalone, all-Rust Echo VR server: login/config/matching services plus its own game-server engine. No Echo VR install needed."
 license = "MIT"
 
+[workspace]
+members = ["crates/echo-script"]
+exclude = ["launcher"]
+
 [[bin]]
 name = "echo-rust-server"
 path = "src/main.rs"
