@@ -69,12 +69,43 @@ const REMOTE_LOG_SET: u64 = 0x244b_4768_5187_eae1;
 
 /// Players' platform ids by entrant session, noted by the game servers in
 /// this process (the backend messages carry only the session).
-static ENTRANTS: LazyLock<DashMap<Uuid, [u64; 2]>> = LazyLock::new(DashMap::new);
+static ENTRANTS: LazyLock<DashMap<Uuid, Entrant>> = LazyLock::new(DashMap::new);
 
-pub fn note_entrant(entrant: Uuid, xpid: [u64; 2]) {
-    if !entrant.is_nil() {
-        ENTRANTS.insert(entrant, xpid);
+/// How long a player who left is still known: his last loadout is saved after that.
+const ENTRANT_KEPT: Duration = Duration::from_secs(120);
+
+struct Entrant {
+    xpid: [u64; 2],
+    /// Connections that have it; a returning player has two for a while.
+    here: usize,
+    left: Instant,
+}
+
+/// An entrant is known while its connection holds this, and [`ENTRANT_KEPT`] longer.
+pub struct Noted(Uuid);
+
+impl Drop for Noted {
+    fn drop(&mut self) {
+        if let Some(mut e) = ENTRANTS.get_mut(&self.0) {
+            e.here -= 1;
+            e.left = Instant::now();
+        }
     }
+}
+
+pub fn note_entrant(entrant: Uuid, xpid: [u64; 2]) -> Option<Noted> {
+    if entrant.is_nil() {
+        return None;
+    }
+    forget_entrants(ENTRANT_KEPT);
+    let mut e = ENTRANTS.entry(entrant).or_insert_with(|| Entrant { xpid, here: 0, left: Instant::now() });
+    e.xpid = xpid;
+    e.here += 1;
+    Some(Noted(entrant))
+}
+
+fn forget_entrants(kept: Duration) {
+    ENTRANTS.retain(|_, e| e.here > 0 || e.left.elapsed() < kept);
 }
 
 /// Cosmetic and loadout slot names by symbol: EchoRelay stores loadouts by
@@ -1229,7 +1260,7 @@ async fn echorelay_profile_update(login: &str, frame: Vec<u8>) {
 /// game server sends, with the loadout by name.
 async fn echorelay_save_loadout(login: &str, m: &pb::GameServerSaveLoadoutMessage) {
     let Ok(entrant) = m.entrant_id.parse::<Uuid>() else { return };
-    let Some(xpid) = ENTRANTS.get(&entrant).map(|x| *x) else {
+    let Some(xpid) = ENTRANTS.get(&entrant).map(|e| e.xpid) else {
         warn!(%entrant, "loadout changed for a player with no platform id yet; not saved");
         return;
     };
@@ -1277,6 +1308,21 @@ async fn echorelay_save_loadout(login: &str, m: &pb::GameServerSaveLoadoutMessag
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug: every player who ever joined stayed in memory until the server ended.
+    #[test]
+    fn a_player_who_left_is_forgotten_after_his_last_save() {
+        let (gone, back) = (Uuid::new_v4(), Uuid::new_v4());
+        let known = |id: &Uuid| ENTRANTS.get(id).map(|e| e.xpid);
+        drop(note_entrant(gone, [4, 1]));
+        let first = note_entrant(back, [4, 2]);
+        let second = note_entrant(back, [4, 2]);
+        drop(first);
+        assert_eq!((known(&gone), known(&back)), (Some([4, 1]), Some([4, 2])), "his last save is still to come");
+        forget_entrants(Duration::ZERO);
+        assert_eq!((known(&gone), known(&back)), (None, Some([4, 2])), "and who came back is there");
+        drop(second);
+    }
 
     #[test]
     fn cosmetic_names_hash_like_the_game() {

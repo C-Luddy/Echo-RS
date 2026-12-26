@@ -389,6 +389,8 @@ struct Peer {
     loadout: Option<Vec<u8>>,
     /// The player's platform id (platform, account), from their entrant state.
     xpid: Option<[u64; 2]>,
+    /// Keeps `xpid` known for saving the loadout.
+    noted: Option<crate::upstream::Noted>,
     /// Jersey number, from their loadout number notifications.
     jersey: Option<u32>,
     /// When to report a changed loadout to the backend (changes come in bursts).
@@ -742,6 +744,7 @@ impl Peer {
             entrant_data: Vec::new(),
             loadout: None,
             xpid: None,
+            noted: None,
             jersey: None,
             loadout_save_at: None,
             relay_sent_at: None,
@@ -4656,7 +4659,7 @@ impl Session {
         if p.xpid.is_none() && d.len() >= 16 {
             let x = [u64::from_le_bytes(d[..8].try_into().expect("8")), u64::from_le_bytes(d[8..16].try_into().expect("8"))];
             p.xpid = Some(x);
-            crate::upstream::note_entrant(p.entrant_id, x);
+            p.noted = crate::upstream::note_entrant(p.entrant_id, x);
             first_id = true;
             // The join line only had the address: this ties it to a name.
             let name = p.entrant_header.as_deref().and_then(|h| h.get(60..96)).map(|n| n.split(|&b| b == 0).next().unwrap_or(&[])).unwrap_or(&[]);
