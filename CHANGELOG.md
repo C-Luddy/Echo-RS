@@ -3,6 +3,14 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.8.9 (2026-12-26)
+
+### Fixed
+- PULSAR can be vented in the social lobby. The server gave the lobby's PULSARs
+  names the game doesn't know, so the gun ignored its own vent and overheat.
+- NOVA no longer overheats from a single shot. The server added heat for each of
+  its nine bullets, so one pull filled the meter; native adds 13% a pull.
+
 ## 0.8.8 (2026-12-26)
 
 ### Added
@@ -30,10 +38,6 @@ launcher share one version number.
   defaults to 0.
 
 ### Fixed
-- PULSAR can be vented in the social lobby. The server gave the lobby's PULSARs
-  names the game doesn't know, so the gun ignored its own vent and overheat.
-- NOVA no longer overheats from a single shot. The server added heat for each of
-  its nine bullets, so one pull filled the meter; native adds 13% a pull.
 - Players with a ping over about 60 ms no longer get reliable messages (stuns,
   grabs, health) two or three times over when nothing was lost. 0.8.7 did that:
   resends went up more than tenfold for them. A lost message is now sent again
