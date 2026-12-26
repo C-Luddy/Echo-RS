@@ -3,7 +3,7 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
-## Unreleased
+## 0.8.8 (2026-12-26)
 
 ### Changed
 - "Faster player updates" is off by default again, and off for every host who
