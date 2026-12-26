@@ -6,11 +6,12 @@
 //! `<data-dir>/resources/` overrides.
 
 use std::collections::HashMap;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result, anyhow};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -65,6 +66,41 @@ impl Account {
     }
 }
 
+/// The player and account in a file. The outer error is the disk's (the file may be locked for a moment), the inner one the content's.
+fn read_account(path: &Path) -> std::io::Result<Result<(XpId, Account)>> {
+    let bytes = std::fs::read(path)?;
+    Ok(serde_json::from_slice::<Account>(&bytes).map_err(anyhow::Error::from).and_then(|a| {
+        let id = XpId::parse(&a.xpid).with_context(|| format!("{:?} is no player's id", a.xpid))?;
+        Ok((id, a))
+    }))
+}
+
+/// Renames an account file that can't be used to `<name>.unreadable`, or `.unreadable-2` and so on if there is one:
+/// the next save would write over it.
+fn put_aside(path: &Path, why: &anyhow::Error) -> std::io::Result<()> {
+    let mut n = 1;
+    let renamed = loop {
+        let mut kept = path.as_os_str().to_owned();
+        kept.push(if n == 1 { ".unreadable".to_owned() } else { format!(".unreadable-{n}") });
+        // A rename replaces what has the new name, so that name is taken first.
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&kept).map(drop) {
+            Ok(()) => break std::fs::rename(path, &kept).map(|()| kept.clone()).inspect_err(|_| drop(std::fs::remove_file(&kept))),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => n += 1,
+            Err(e) => break Err(e),
+        }
+    };
+    match renamed {
+        Ok(kept) => {
+            warn!(path = %path.display(), kept = %Path::new(&kept).display(), error = %why, "unreadable account file put aside; its player starts with a new account");
+            Ok(())
+        }
+        Err(e) => {
+            warn!(path = %path.display(), error = %why, rename = %e, "unreadable account file can't be put aside; its player can't log in until it is repaired or moved");
+            Err(e)
+        }
+    }
+}
+
 struct Accounts {
     packed: HashMap<XpId, Packed>,
     packer: Packer,
@@ -83,6 +119,8 @@ impl Accounts {
 pub struct Store {
     dir: PathBuf,
     accounts: Mutex<Accounts>,
+    /// Held while a login looks for its account's file.
+    file_search: Mutex<()>,
     resources: Mutex<HashMap<String, Arc<Vec<u8>>>>,
     unlock_all: bool,
     /// Cosmetic symbol hash → item name, for loadouts reported by game servers.
@@ -198,13 +236,10 @@ impl Store {
         for entry in std::fs::read_dir(dir.join("accounts"))? {
             let path = entry?.path();
             if path.extension().is_some_and(|e| e == "json") {
-                match std::fs::read(&path).map_err(anyhow::Error::from).and_then(|b| Ok(serde_json::from_slice::<Account>(&b)?)) {
-                    Ok(a) => {
-                        if let Some(id) = XpId::parse(&a.xpid) {
-                            accounts.put(id, &a);
-                        }
-                    }
-                    Err(e) => warn!(path = %path.display(), error = %e, "skipping unreadable account file"),
+                match read_account(&path) {
+                    Ok(Ok((id, a))) => accounts.put(id, &a),
+                    Ok(Err(why)) => drop(put_aside(&path, &why)),
+                    Err(e) => warn!(path = %path.display(), error = %e, "account file can't be opened; tried again when its player logs in"),
                 }
             }
         }
@@ -232,6 +267,7 @@ impl Store {
         Ok(Arc::new(Self {
             dir: dir.to_owned(),
             accounts: Mutex::new(accounts),
+            file_search: Mutex::new(()),
             resources: Mutex::new(HashMap::new()),
             unlock_all,
             cosmetic_names,
@@ -277,8 +313,43 @@ impl Store {
         Some(data)
     }
 
+    fn account_file(&self, xpid: &str) -> PathBuf {
+        self.dir.join("accounts").join(format!("{xpid}.json"))
+    }
+
+    /// The account of a player who isn't in memory but has a file: it couldn't be opened at the start. A file that
+    /// can be neither read nor put aside refuses the login, as a new account would be written over it.
+    fn account_from_file(&self, xpid: XpId) -> Result<Option<Account>, String> {
+        const REFUSED: &str = "The server can't read your account's file; try again in a moment or tell the host";
+        let token = xpid.token();
+        let path = self.account_file(&token);
+        // One at a time: another login could put the bad file aside and save a good one before this one renames it.
+        let _searching = self.file_search.lock();
+        let read = read_account(&path);
+        let mut accounts = self.accounts.lock();
+        // Another login was faster: what it has in memory is newer than the file.
+        if let Some(newer) = accounts.get(xpid) {
+            return Ok(Some(newer));
+        }
+        let why = match read {
+            Ok(Ok((_, a))) if a.xpid == token => {
+                accounts.put(xpid, &a);
+                return Ok(Some(a));
+            }
+            Ok(Ok((other, _))) => anyhow!("it holds the account of {other}"),
+            Ok(Err(why)) => why,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                warn!(path = %path.display(), error = %e, "account file can't be opened; login refused");
+                return Err(REFUSED.into());
+            }
+        };
+        drop(accounts);
+        put_aside(&path, &why).map(|()| None).map_err(|_| REFUSED.into())
+    }
+
     fn save(&self, a: &Account) {
-        let path = self.dir.join("accounts").join(format!("{}.json", a.xpid));
+        let path = self.account_file(&a.xpid);
         if let Ok(data) = serde_json::to_vec_pretty(a) {
             drop(self.write_tx.send((path, data)));
         }
@@ -293,7 +364,10 @@ impl Store {
         if self.require_password && auth.is_none_or(|p| p == PLACEHOLDER_AUTH) {
             return Err("This server needs a password: set auth=... in loginservice_host (not CHANGE_ME)".into());
         }
-        let known = self.accounts.lock().get(xpid);
+        let mut known = self.accounts.lock().get(xpid);
+        if known.is_none() {
+            known = self.account_from_file(xpid)?;
+        }
         let stored = match known {
             Some(a) => {
                 if let Some(until) = a.banned_until {
@@ -667,20 +741,64 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn an_unreadable_account_file_is_skipped_and_its_player_starts_anew() {
+    async fn an_unreadable_account_file_is_put_aside_and_its_player_starts_anew() {
         let dir = std::env::temp_dir().join(format!("ers-store-broken-{}", std::process::id()));
         let accounts = dir.join("accounts");
         std::fs::create_dir_all(&accounts).expect("folder");
-        std::fs::write(accounts.join(format!("{}.json", X.token())), r#"{"xpid": "OVR"#).expect("half a file");
+        let file = accounts.join(format!("{}.json", X.token()));
+        let kept = |end: &str| std::fs::read_to_string(accounts.join(format!("{}.json.unreadable{end}", X.token())));
+        std::fs::write(&file, r#"{"xpid": "OVR"#).expect("half a file");
+        std::fs::write(accounts.join(format!("{}.json.unreadable", X.token())), "an earlier one").expect("file");
         let mut other = Account::new("OVR_ORG-78".into());
         other.display_name = "other".into();
         // A file that isn't named after its player counts too.
         std::fs::write(accounts.join("renamed.json"), serde_json::to_vec(&other).unwrap()).expect("file");
         let s = Store::open(&dir, true, false).expect("open");
-        assert!(s.account_count() == 1 && !s.exists(X));
+        assert!(s.account_count() == 1 && !s.exists(X) && !file.exists());
+        // Broken while the server runs, before its player ever logged in.
+        std::fs::write(&file, "\u{feff}{}").expect("file");
         assert_eq!(s.login(XpId { account: 78, ..X }, "", None).expect("login").display_name, "other");
         s.login(X, "fresh", None).expect("login");
         written(&dir, "fresh").await;
+        assert_eq!(kept("").unwrap(), "an earlier one");
+        assert_eq!(kept("-2").unwrap(), r#"{"xpid": "OVR"#);
+        assert_eq!(kept("-3").unwrap(), "\u{feff}{}");
+        assert_eq!(Store::open(&dir, true, false).expect("open again").account_count(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_account_file_is_never_written_over() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (first, dir) = store(false);
+        drop(first);
+        let file = dir.join("accounts").join(format!("{}.json", X.token()));
+        let rt = tokio::runtime::Builder::new_current_thread().build().expect("runtime");
+        let _g = rt.enter();
+        let lock = |share: u32| std::fs::OpenOptions::new().read(true).share_mode(share).open(&file).expect("lock");
+
+        let mut a = Account::new(X.token());
+        a.display_name = "old friend".into();
+        a.auth_hash = Some(hash_secret("pw"));
+        std::fs::write(&file, serde_json::to_vec(&a).unwrap()).expect("file");
+        let locked = lock(0);
+        let s = Store::open(&dir, true, false).expect("open");
+        assert!(s.login(X, "", Some("pw")).is_err_and(|e| e.contains("can't read")) && !s.exists(X));
+        drop(locked);
+        assert!(s.login(X, "", None).is_err_and(|e| e.contains("password protected")));
+        assert_eq!(s.login(X, "", Some("pw")).expect("login").display_name, "old friend");
+
+        // Broken, and another program lets nobody rename it (it shares reading only).
+        std::fs::write(&file, "broken").expect("file");
+        let locked = lock(1);
+        let s = Store::open(&dir, true, false).expect("open");
+        assert!(s.login(X, "new", None).is_err_and(|e| e.contains("can't read")) && !s.exists(X));
+        drop(locked);
+        assert_eq!(std::fs::read(&file).unwrap(), b"broken");
+        assert_eq!(std::fs::read_dir(dir.join("accounts")).unwrap().count(), 1, "no empty file is left");
+        s.login(X, "new", None).expect("put aside now");
+        assert_eq!(std::fs::read(dir.join("accounts").join(format!("{}.json.unreadable", X.token()))).unwrap(), b"broken");
         let _ = std::fs::remove_dir_all(dir);
     }
 }
