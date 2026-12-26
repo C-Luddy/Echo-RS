@@ -1,6 +1,6 @@
 //! Accounts and server-provided resources.
 //!
-//! Accounts live in memory and are written to `<data-dir>/accounts/<XPID>.json`
+//! Accounts live in memory (packed, see `packed`) and are written to `<data-dir>/accounts/<XPID>.json`
 //! off the hot path. Resources (config documents, EULA, channel info, login
 //! settings) are embedded defaults that a file of the same name in
 //! `<data-dir>/resources/` overrides.
@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tracing::{debug, warn};
 
+use crate::packed::{Packed, Packer};
 use crate::sns::{XpId, symbol};
 
 const DEFAULT_CLIENT_PROFILE: &str = include_str!("../data/default_client_profile.json");
@@ -50,9 +51,38 @@ pub struct Account {
     pub banned_until: Option<u64>,
 }
 
+impl Account {
+    /// A new player's account.
+    pub fn new(xpid: String) -> Self {
+        Self {
+            xpid,
+            display_name: String::new(),
+            auth_hash: None,
+            client_profile: serde_json::from_str(DEFAULT_CLIENT_PROFILE).unwrap_or(json!({})),
+            server_profile: serde_json::from_str(DEFAULT_SERVER_PROFILE).unwrap_or(json!({})),
+            banned_until: None,
+        }
+    }
+}
+
+struct Accounts {
+    packed: HashMap<XpId, Packed>,
+    packer: Packer,
+}
+
+impl Accounts {
+    fn get(&mut self, xpid: XpId) -> Option<Account> {
+        self.packed.get(&xpid).map(|p| self.packer.unpack(p))
+    }
+
+    fn put(&mut self, xpid: XpId, a: &Account) {
+        self.packed.insert(xpid, self.packer.pack(a));
+    }
+}
+
 pub struct Store {
     dir: PathBuf,
-    accounts: Mutex<HashMap<XpId, Account>>,
+    accounts: Mutex<Accounts>,
     resources: Mutex<HashMap<String, Arc<Vec<u8>>>>,
     unlock_all: bool,
     /// Cosmetic symbol hash → item name, for loadouts reported by game servers.
@@ -164,14 +194,14 @@ impl Store {
     pub fn open(dir: &Path, unlock_all: bool, require_password: bool) -> Result<Arc<Self>> {
         std::fs::create_dir_all(dir.join("accounts"))?;
         std::fs::create_dir_all(dir.join("resources"))?;
-        let mut accounts = HashMap::new();
+        let mut accounts = Accounts { packed: HashMap::new(), packer: Packer::new(&Account::new(String::new()))? };
         for entry in std::fs::read_dir(dir.join("accounts"))? {
             let path = entry?.path();
             if path.extension().is_some_and(|e| e == "json") {
                 match std::fs::read(&path).map_err(anyhow::Error::from).and_then(|b| Ok(serde_json::from_slice::<Account>(&b)?)) {
                     Ok(a) => {
                         if let Some(id) = XpId::parse(&a.xpid) {
-                            accounts.insert(id, a);
+                            accounts.put(id, &a);
                         }
                     }
                     Err(e) => warn!(path = %path.display(), error = %e, "skipping unreadable account file"),
@@ -212,11 +242,11 @@ impl Store {
     }
 
     pub fn account_count(&self) -> usize {
-        self.accounts.lock().len()
+        self.accounts.lock().packed.len()
     }
 
     pub fn exists(&self, xpid: XpId) -> bool {
-        self.accounts.lock().contains_key(&xpid)
+        self.accounts.lock().packed.contains_key(&xpid)
     }
 
     /// Raw resource bytes (JSON), override file first. Only plain names
@@ -263,20 +293,18 @@ impl Store {
         if self.require_password && auth.is_none_or(|p| p == PLACEHOLDER_AUTH) {
             return Err("This server needs a password: set auth=... in loginservice_host (not CHANGE_ME)".into());
         }
-        let stored = {
-            let accounts = self.accounts.lock();
-            match accounts.get(&xpid) {
-                Some(a) => {
-                    if let Some(until) = a.banned_until {
-                        let now = now_secs();
-                        if until > now {
-                            return Err(format!("Account banned for {} more minutes", (until - now) / 60 + 1));
-                        }
+        let known = self.accounts.lock().get(xpid);
+        let stored = match known {
+            Some(a) => {
+                if let Some(until) = a.banned_until {
+                    let now = now_secs();
+                    if until > now {
+                        return Err(format!("Account banned for {} more minutes", (until - now) / 60 + 1));
                     }
-                    a.auth_hash.clone()
                 }
-                None => None,
+                a.auth_hash
             }
+            None => None,
         };
         let mut new_hash = None;
         match (&stored, auth) {
@@ -299,14 +327,7 @@ impl Store {
         }
 
         let mut accounts = self.accounts.lock();
-        let a = accounts.entry(xpid).or_insert_with(|| Account {
-            xpid: xpid.token(),
-            display_name: String::new(),
-            auth_hash: None,
-            client_profile: serde_json::from_str(DEFAULT_CLIENT_PROFILE).unwrap_or(json!({})),
-            server_profile: serde_json::from_str(DEFAULT_SERVER_PROFILE).unwrap_or(json!({})),
-            banned_until: None,
-        });
+        let mut a = accounts.get(xpid).unwrap_or_else(|| Account::new(xpid.token()));
         // Another login set or changed the password while this one checked.
         if a.auth_hash != stored {
             return Err("Another login for this account got there first; try again".into());
@@ -320,10 +341,10 @@ impl Store {
         } else if a.display_name.is_empty() {
             a.display_name = format!("Player{}", xpid.account % 100_000);
         }
-        let out = a.clone();
+        accounts.put(xpid, &a);
         drop(accounts);
-        self.save(&out);
-        Ok(out)
+        self.save(&a);
+        Ok(a)
     }
 
     /// How much longer this account refuses passwords, if it does.
@@ -352,9 +373,8 @@ impl Store {
 
     /// `{"client": ..., "server": ...}` for the logged-in user.
     pub fn profiles_json(&self, xpid: XpId, login: &Value) -> Option<Vec<u8>> {
-        let accounts = self.accounts.lock();
-        let a = accounts.get(&xpid)?;
-        let mut client = a.client_profile.clone();
+        let mut a = self.accounts.lock().get(xpid)?;
+        let mut client = a.client_profile.take();
         let c = as_object(&mut client);
         c.insert("displayname".into(), json!(a.display_name));
         c.insert("xplatformid".into(), json!(a.xpid));
@@ -363,13 +383,12 @@ impl Store {
     }
 
     pub fn server_profile_json(&self, xpid: XpId) -> Option<Vec<u8>> {
-        let accounts = self.accounts.lock();
-        let a = accounts.get(&xpid)?;
+        let a = self.accounts.lock().get(xpid)?;
         serde_json::to_vec(&self.server_profile_value(a, &Value::Null)).ok()
     }
 
-    fn server_profile_value(&self, a: &Account, login: &Value) -> Value {
-        let mut s = a.server_profile.clone();
+    fn server_profile_value(&self, a: Account, login: &Value) -> Value {
+        let mut s = a.server_profile;
         let o = as_object(&mut s);
         o.insert("displayname".into(), json!(a.display_name));
         o.insert("xplatformid".into(), json!(a.xpid));
@@ -398,11 +417,11 @@ impl Store {
         o.remove("xplatformid");
         o.insert("modifytime".into(), json!(now_secs()));
         let mut accounts = self.accounts.lock();
-        if let Some(a) = accounts.get_mut(&xpid) {
+        if let Some(mut a) = accounts.get(xpid) {
             a.client_profile = profile;
-            let out = a.clone();
+            accounts.put(xpid, &a);
             drop(accounts);
-            self.save(&out);
+            self.save(&a);
         }
         true
     }
@@ -415,7 +434,7 @@ impl Store {
     pub fn apply_stats(&self, xpid: XpId, update: &Value) {
         let Some(groups) = update.get("stats").and_then(Value::as_object) else { return };
         let mut accounts = self.accounts.lock();
-        let Some(a) = accounts.get_mut(&xpid) else { return };
+        let Some(mut a) = accounts.get(xpid) else { return };
         let all = object_at(&mut a.server_profile, &["stats"]);
         for (group, stats) in groups {
             let Some(stats) = stats.as_object() else { continue };
@@ -442,16 +461,16 @@ impl Store {
                 *cur = json!({"cnt": cnt, "op": op, "val": val});
             }
         }
-        let out = a.clone();
+        accounts.put(xpid, &a);
         drop(accounts);
-        self.save(&out);
+        self.save(&a);
     }
 
     /// A loadout reported by a game server: slot name → item symbol, and the
     /// jersey number if it changed. What it does not name stays as it is.
     pub fn save_loadout(&self, xpid: XpId, slots: &[(&str, u64)], number: Option<u32>) {
         let mut accounts = self.accounts.lock();
-        let Some(a) = accounts.get_mut(&xpid) else { return };
+        let Some(mut a) = accounts.get(xpid) else { return };
         let target = object_at(&mut a.server_profile, &["loadout", "instances", "unified", "slots"]);
         let mut changed = false;
         for (slot, hash) in slots {
@@ -466,20 +485,20 @@ impl Store {
             object_at(&mut a.server_profile, &["loadout"]).insert("number".into(), json!(n));
             changed = true;
         }
+        accounts.put(xpid, &a);
+        drop(accounts);
         if changed {
-            let out = a.clone();
-            drop(accounts);
-            self.save(&out);
+            self.save(&a);
         }
     }
 
     pub fn ban(&self, xpid: XpId, minutes: u64) -> bool {
         let mut accounts = self.accounts.lock();
-        let Some(a) = accounts.get_mut(&xpid) else { return false };
+        let Some(mut a) = accounts.get(xpid) else { return false };
         a.banned_until = (minutes > 0).then(|| now_secs() + minutes * 60);
-        let out = a.clone();
+        accounts.put(xpid, &a);
         drop(accounts);
-        self.save(&out);
+        self.save(&a);
         true
     }
 }
@@ -511,6 +530,13 @@ mod tests {
 
     const X: XpId = XpId { platform: 4, account: 77 };
 
+    fn change(s: &Store, f: impl FnOnce(&mut Account)) {
+        let mut accounts = s.accounts.lock();
+        let mut a = accounts.get(X).expect("acct");
+        f(&mut a);
+        accounts.put(X, &a);
+    }
+
     #[test]
     fn resource_names_cannot_leave_the_resources_folder() {
         for bad in ["../accounts/OVR_ORG-1", "..", "a/b", r"a\b", "C:x", "/etc/passwd", "", "eula.json"] {
@@ -541,11 +567,11 @@ mod tests {
     fn stats_and_loadouts_survive_odd_profiles() {
         let (s, dir) = store(false);
         s.login(X, "a", None).expect("login");
-        s.accounts.lock().get_mut(&X).expect("acct").server_profile = json!({"stats": [1], "loadout": 3});
+        change(&s, |a| a.server_profile = json!({"stats": [1], "loadout": 3}));
         s.apply_stats(X, &json!({"stats": {"g": {"n": {"op": "add", "val": 2}}}}));
         let first = s.cosmetic_names.iter().next().map(|(h, _)| *h).expect("a cosmetic");
         s.save_loadout(X, &[("banner", first)], None);
-        let a = s.accounts.lock().get(&X).cloned().expect("acct");
+        let a = s.accounts.lock().get(X).expect("acct");
         assert_eq!(a.server_profile["stats"]["g"]["n"]["val"], json!(2));
         assert!(a.server_profile["loadout"]["instances"]["unified"]["slots"]["banner"].is_string());
         let _ = std::fs::remove_dir_all(dir);
@@ -566,9 +592,9 @@ mod tests {
         let (s, dir) = store(false);
         s.login(X, "a", Some("right")).expect("first login sets it");
         // A legacy hash is upgraded on the next good login.
-        s.accounts.lock().get_mut(&X).expect("acct").auth_hash = Some(legacy_hash("right"));
+        change(&s, |a| a.auth_hash = Some(legacy_hash("right")));
         s.login(X, "a", Some("right")).expect("legacy ok");
-        assert!(s.accounts.lock().get(&X).and_then(|a| a.auth_hash.clone()).is_some_and(|h| h.starts_with("pbkdf2$")));
+        assert!(s.accounts.lock().get(X).and_then(|a| a.auth_hash).is_some_and(|h| h.starts_with("pbkdf2$")));
         for _ in 0..MAX_FAILURES {
             assert!(s.login(X, "a", Some("wrong")).is_err());
         }
@@ -583,6 +609,78 @@ mod tests {
         assert!(s.login(X, "a", None).is_err());
         assert!(s.login(X, "a", Some(PLACEHOLDER_AUTH)).is_err());
         assert!(s.login(X, "a", Some("real")).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Waits until the account's file holds `text`.
+    async fn written(dir: &Path, text: &str) {
+        let file = dir.join("accounts").join(format!("{}.json", X.token()));
+        for _ in 0..500 {
+            if std::fs::read_to_string(&file).is_ok_and(|t| t.contains(text)) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{text} was never written");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_player_who_comes_back_finds_his_data_also_after_a_restart() {
+        let dir = std::env::temp_dir().join(format!("ers-store-back-{}", std::process::id()));
+        let s = Store::open(&dir, true, false).expect("open");
+        s.login(X, "a", Some("pw")).expect("login");
+        assert!(s.update_client_profile(X, json!({"z": 0.1 + 0.2, "a": {"volume": 0.30000001192092896}})));
+        s.apply_stats(X, &json!({"stats": {"g": {"wins": {"op": "add", "val": 2.5}}}}));
+        s.save_loadout(X, &[], Some(4711));
+        let before = s.profiles_json(X, &Value::Null).expect("profile");
+        s.login(X, "a", Some("pw")).expect("comes back");
+        assert_eq!(s.profiles_json(X, &Value::Null), Some(before.clone()));
+        written(&dir, "4711").await;
+        drop(s);
+
+        let s = Store::open(&dir, true, false).expect("open again");
+        assert_eq!(s.account_count(), 1);
+        assert!(s.login(X, "a", None).is_err(), "still behind its password");
+        s.login(X, "a", Some("pw")).expect("login");
+        let after: Value = serde_json::from_slice(&s.profiles_json(X, &Value::Null).expect("profile")).unwrap();
+        assert_eq!(after, serde_json::from_slice::<Value>(&before).unwrap());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn logins_and_saves_of_one_player_at_once_lose_nothing() {
+        let (s, dir) = store(false);
+        std::thread::scope(|t| {
+            for _ in 0..4 {
+                t.spawn(|| (0..50).for_each(|_| drop(s.login(X, "a", None).expect("login"))));
+            }
+            s.login(X, "a", None).expect("login");
+            for _ in 0..4 {
+                t.spawn(|| (0..50).for_each(|_| s.apply_stats(X, &json!({"stats": {"g": {"n": {"op": "add", "val": 1}}}}))));
+            }
+            t.spawn(|| (0..50).for_each(|i| assert!(s.update_client_profile(X, json!({"i": i})))));
+        });
+        let p: Value = serde_json::from_slice(&s.profiles_json(X, &Value::Null).expect("profile")).unwrap();
+        assert_eq!(p["server"]["stats"]["g"]["n"], json!({"cnt": 200, "op": "add", "val": 200}));
+        assert_eq!(p["client"]["i"], json!(49));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unreadable_account_file_is_skipped_and_its_player_starts_anew() {
+        let dir = std::env::temp_dir().join(format!("ers-store-broken-{}", std::process::id()));
+        let accounts = dir.join("accounts");
+        std::fs::create_dir_all(&accounts).expect("folder");
+        std::fs::write(accounts.join(format!("{}.json", X.token())), r#"{"xpid": "OVR"#).expect("half a file");
+        let mut other = Account::new("OVR_ORG-78".into());
+        other.display_name = "other".into();
+        // A file that isn't named after its player counts too.
+        std::fs::write(accounts.join("renamed.json"), serde_json::to_vec(&other).unwrap()).expect("file");
+        let s = Store::open(&dir, true, false).expect("open");
+        assert!(s.account_count() == 1 && !s.exists(X));
+        assert_eq!(s.login(XpId { account: 78, ..X }, "", None).expect("login").display_name, "other");
+        s.login(X, "fresh", None).expect("login");
+        written(&dir, "fresh").await;
         let _ = std::fs::remove_dir_all(dir);
     }
 }
