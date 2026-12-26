@@ -421,11 +421,13 @@ struct GunHeat {
     /// A manual vent: draining at `vent_rate` (`heat_venting_rate`) until 0.
     vent_rate: f32,
     manual_vent: bool,
+    /// The last shot's damage (which gun it is, for the log).
+    damage: f32,
 }
 
 impl Default for GunHeat {
     fn default() -> Self {
-        Self { level: 0.0, last_shot: None, last_tick: Instant::now(), delay: Duration::from_secs(1), cooling: 0.2, venting: 0.4, overheated: false, vent_rate: 0.6, manual_vent: false }
+        Self { level: 0.0, last_shot: None, last_tick: Instant::now(), delay: Duration::from_secs(1), cooling: 0.2, venting: 0.4, overheated: false, vent_rate: 0.6, manual_vent: false, damage: 0.0 }
     }
 }
 
@@ -1774,9 +1776,11 @@ impl Gear {
         h.delay = Duration::from_secs_f32(wp("heat_cooldown_delay", 1.0).clamp(0.0, 10.0));
         h.last_shot = Some(now);
         h.last_tick = now;
+        h.damage = damage;
         if !h.overheated {
             h.level = (h.level + per_shot / 100.0).min(1.0);
             if h.level >= 1.0 {
+                tracing::info!(%from, gun = %weapon, "gun overheated by the server's count");
                 h.overheated = true;
             }
         }
@@ -1788,7 +1792,7 @@ impl Gear {
             VENT_START_A | VENT_START_B => {
                 let h = self.heat.entry(from).or_default();
                 if !h.overheated {
-                    tracing::debug!(%from, level = h.level, "gun venting");
+                    tracing::info!(%from, level = h.level, damage = h.damage, "gun venting: overheated");
                 }
                 h.level = 1.0;
                 h.overheated = true;
@@ -1803,7 +1807,7 @@ impl Gear {
                 // PULSAR's especially, the gun whose shots all come inside
                 // its cooldown delay.
                 if h.level > 0.0 {
-                    tracing::debug!(%from, level = h.level, rate = h.vent_rate, counted_overheat = h.overheated, "gun vented by hand");
+                    tracing::info!(%from, level = h.level, damage = h.damage, rate = h.vent_rate, counted_overheat = h.overheated, "gun vented by hand");
                     h.overheated = false;
                     h.manual_vent = true;
                     h.last_tick = now;

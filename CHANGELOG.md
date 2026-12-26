@@ -20,6 +20,8 @@ launcher share one version number.
   as before.
 - The "player left" log line has `told_us`: updates that player's game could not
   use because a packet to them was lost.
+- The log says when a gun is vented by hand or overheats, and when the payload
+  stops and who was at it, to track down PULSAR not venting and payload stutter.
 - "Faster player updates" is off by default again, and off for every host who
   had it on: other players' movement and the disc go out with the server frame
   only, as on the game's own server. It sent about 40% more packets, some of

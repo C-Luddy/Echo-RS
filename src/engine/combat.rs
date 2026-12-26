@@ -2210,6 +2210,10 @@ impl Combat {
                     Some(-(REVERSE_BASE + REVERSE_PER_DEFENDER * f32::from(def)) * max)
                 }
             };
+            if target.is_none() && p.speed != 0.0 {
+                // For "it stutters": the log shows each stop and why.
+                tracing::info!(dist = p.dist, speed = p.speed, attackers = att, defenders = def, "payload stopped");
+            }
             match target {
                 None => p.speed = 0.0,
                 Some(t) if p.speed > t => p.speed = (p.speed - PAYLOAD_ACCEL * dt).max(t),
