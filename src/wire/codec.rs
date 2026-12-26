@@ -18,11 +18,13 @@
 //! same id (or from zero), optionally skipping unchanged runs (`partial`) or
 //! as an offset from a minimum (`smode`).
 //!
-//! We send every message under a fresh id, as a whole (non-relative) payload,
-//! so the encoder is the simple half; the decoder reads everything clients send.
+//! As native, we send only what changed in a message since the last one of the
+//! same type and key. The peer names the ids it could not decode (a frame was
+//! lost), and those go whole again.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The mailbox key of reliable-channel messages.
 pub const RELIABLE_KEY: u64 = u64::MAX;
@@ -469,19 +471,61 @@ impl<K: Eq + Hash, V> TwoGen<K, V> {
 
 // ─── Encoder ────────────────────────────────────────────────────────────────
 
+/// Every message whole, as before 0.8.8 (`--whole-updates`).
+static WHOLE_UPDATES: AtomicBool = AtomicBool::new(false);
+
+pub fn set_whole_updates(on: bool) {
+    WHOLE_UPDATES.store(on, Ordering::Relaxed);
+}
+
+/// Message ids both ends remember; the one announced first goes first
+/// (native, 0x00f8c230).
+const MAX_IDS: usize = 0x3ff;
+/// After this frame a message takes a new id (native, 0x00f750d0).
+const LAST_FRAME: u32 = 62;
+
+/// What the encoder remembers of an id.
+struct Sent {
+    type_: u64,
+    key: u64,
+    /// The next frame number, and the payload of the last one: `None` when
+    /// the next goes whole.
+    frame: u32,
+    last: Option<Vec<u32>>,
+}
+
 pub struct MessageEncoder {
     encoded: bool,
     encode_next: bool,
     mailbox: bool,
     next_id: u64,
-    /// `(id, type, key, data)`.
-    staged: Vec<(u64, u64, u64, Vec<u8>)>,
+    ids: HashMap<u64, Sent>,
+    /// Type + key -> id: the game tells two pairs apart by their sum alone.
+    sums: HashMap<u64, u64>,
+    /// Ids, the one announced first in front (gone ones are skipped).
+    order: VecDeque<u64>,
+    /// Raw frames: `(type, key, data)`.
+    raw: Vec<(u64, u64, Vec<u8>)>,
+    staged: Vec<(Record, BitWriter)>,
+    /// About how many bits the frame has so far.
+    staged_bits: usize,
 }
 
 impl MessageEncoder {
     /// A reliable-channel (`false`) or mailbox-channel (`true`) encoder.
     pub fn new(mailbox: bool) -> Self {
-        Self { encoded: false, encode_next: false, mailbox, next_id: 0, staged: Vec::new() }
+        Self {
+            encoded: false,
+            encode_next: false,
+            mailbox,
+            next_id: 0,
+            ids: HashMap::new(),
+            sums: HashMap::new(),
+            order: VecDeque::new(),
+            raw: Vec::new(),
+            staged: Vec::new(),
+            staged_bits: 0,
+        }
     }
 
     /// Encode from the next frame on (the frame announcing it goes raw).
@@ -493,82 +537,297 @@ impl MessageEncoder {
         if std::mem::take(&mut self.encode_next) {
             self.encoded = true;
         }
+        self.raw.clear();
         self.staged.clear();
+        self.staged_bits = 0;
+    }
+
+    /// Whether a message of `len` bytes still fits a frame of `max` bytes,
+    /// even if it has to go whole. An empty frame takes any.
+    pub fn fits(&self, len: usize, max: usize) -> bool {
+        let n = self.raw.len() + self.staged.len();
+        n == 0 || n < MAX_MESSAGES && 40 + self.staged_bits.div_ceil(8) + len * 5 / 4 + 26 <= max
+    }
+
+    /// The peer could not use a message with this id
+    /// (`SBroadcasterMsgEncodingFailEvent`): the next goes whole, under a new id.
+    pub fn forget(&mut self, id: u64) {
+        if let Some(s) = self.ids.remove(&id) {
+            self.sums.remove(&s.type_.wrapping_add(s.key));
+        }
+    }
+
+    /// Everything goes whole again, under new ids. Returns the first of them.
+    pub fn reset(&mut self) -> u64 {
+        self.ids.clear();
+        self.sums.clear();
+        self.order.clear();
+        self.next_id
+    }
+
+    /// The id this message goes under, and whether it is a new one.
+    fn id_for(&mut self, type_: u64, key: u64) -> (u64, bool) {
+        let sum = type_.wrapping_add(key);
+        if let Some(&id) = self.sums.get(&sum) {
+            if !WHOLE_UPDATES.load(Ordering::Relaxed) && self.ids.get(&id).is_some_and(|s| s.type_ == type_ && s.key == key && s.frame <= LAST_FRAME) {
+                return (id, false);
+            }
+            self.forget(id);
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        self.ids.insert(id, Sent { type_, key, frame: 0, last: None });
+        self.sums.insert(sum, id);
+        self.order.push_back(id);
+        while self.ids.len() > MAX_IDS {
+            let Some(old) = self.order.pop_front() else { break };
+            self.forget(old);
+        }
+        // Forgotten ids leave the order late: not without end.
+        if self.order.len() > 4 * MAX_IDS {
+            self.order.retain(|i| self.ids.contains_key(i));
+        }
+        (id, true)
     }
 
     /// Stage one message; `false` once the frame holds 256.
     pub fn encode(&mut self, type_: u64, key: u64, data: &[u8]) -> bool {
-        if self.staged.len() >= MAX_MESSAGES {
+        if self.raw.len() + self.staged.len() >= MAX_MESSAGES {
             return false;
         }
-        // Every message takes the next id, raw frames included.
-        self.staged.push((self.next_id, type_, key, data.to_vec()));
-        self.next_id = self.next_id.wrapping_add(1);
+        let key = if self.mailbox { key } else { RELIABLE_KEY };
+        if !self.encoded {
+            self.staged_bits += (data.len() + 32) * 8;
+            self.raw.push((type_, key, data.to_vec()));
+            return true;
+        }
+        let (id, fresh) = self.id_for(type_, key);
+        let words: Vec<u32> = data
+            .chunks(4)
+            .map(|c| {
+                let mut w = [0u8; 4];
+                w[..c.len()].copy_from_slice(c);
+                u32::from_le_bytes(w)
+            })
+            .collect();
+        let sent = self.ids.get_mut(&id).expect("just looked up");
+        let (frame, prev) = (sent.frame, sent.last.take().unwrap_or_default());
+        let form = Form::cheapest(&words, &prev);
+        let mut payload = BitWriter::default();
+        form.write(&mut payload, &words, &prev);
+        let (sub_min, sub_off) = form.sub.unwrap_or((0, 0));
+        let rec = Record {
+            id,
+            fresh,
+            type_,
+            key,
+            frame,
+            size: data.len() as u32,
+            bits: payload.len as u32,
+            relative: !prev.is_empty(),
+            partial: form.runs,
+            smode: form.sub.is_some(),
+            xmode: form.flips,
+            sub_min,
+            sub_off,
+        };
+        sent.frame += 1;
+        // Native: after a message of zeros the next one stands alone.
+        sent.last = words.iter().any(|&w| w != 0).then_some(words);
+        self.staged_bits += payload.len + if fresh { 26 * 8 } else { 10 * 8 };
+        self.staged.push((rec, payload));
         true
     }
 
     pub fn end_frame(&mut self) -> Vec<u8> {
-        let staged = std::mem::take(&mut self.staged);
         if !self.encoded {
             let mut out = Vec::new();
-            for (_, type_, key, data) in &staged {
+            for (type_, key, data) in self.raw.drain(..) {
                 out.extend_from_slice(&type_.to_le_bytes());
-                let key = if self.mailbox { *key } else { RELIABLE_KEY };
                 if key != RELIABLE_KEY {
                     out.extend_from_slice(&key.to_le_bytes());
                 }
                 out.extend_from_slice(&(data.len() as u64).to_le_bytes());
-                out.extend_from_slice(data);
+                out.extend_from_slice(&data);
                 out.resize(out.len().div_ceil(8) * 8, 0);
             }
             return out;
         }
+        let staged = std::mem::take(&mut self.staged);
         if staged.is_empty() {
             return Vec::new();
         }
-        let mut h = Ranges {
-            count: staged.len() as u32,
-            id: (u64::MAX, 0),
-            size: (u32::MAX, 0),
-            bits: (u32::MAX, 0),
-            mailbox: self.mailbox,
-            ..Ranges::default()
-        };
-        let mut items = Vec::with_capacity(staged.len());
-        for (id, type_, key, data) in staged {
-            let mut payload = BitWriter::default();
-            for chunk in data.chunks(4) {
-                let mut w = [0u8; 4];
-                w[..chunk.len()].copy_from_slice(chunk);
-                write_word(&mut payload, u32::from_le_bytes(w));
-            }
-            let rec = Record {
-                id,
-                fresh: true,
-                type_,
-                key,
-                frame: 0,
-                size: data.len() as u32,
-                bits: payload.len as u32,
-                relative: false,
-                partial: false,
-                smode: false,
-                xmode: false,
-                sub_min: 0,
-                sub_off: 0,
-            };
-            h.id = (h.id.0.min(id), h.id.1.max(id));
-            h.size = (h.size.0.min(rec.size), h.size.1.max(rec.size));
-            h.bits = (h.bits.0.min(rec.bits), h.bits.1.max(rec.bits));
-            items.push((rec, payload));
+        fn range<T: Ord + Copy + Default>(v: impl Iterator<Item = T> + Clone) -> (T, T) {
+            (v.clone().min().unwrap_or_default(), v.max().unwrap_or_default())
         }
+        let recs = staged.iter().map(|(r, _)| r);
+        let h = Ranges {
+            count: staged.len() as u32,
+            id: range(recs.clone().map(|r| r.id)),
+            frame: range(recs.clone().map(|r| r.frame)),
+            size: range(recs.clone().map(|r| r.size)),
+            bits: range(recs.clone().map(|r| r.bits)),
+            sub_min: range(recs.clone().filter(|r| r.smode).map(|r| r.sub_min)),
+            sub_off: range(recs.filter(|r| r.smode).map(|r| r.sub_off)),
+            mailbox: self.mailbox,
+        };
         let mut w = BitWriter::default();
         h.write(&mut w);
-        for (rec, payload) in &items {
+        for (rec, payload) in &staged {
             rec.write(&mut w, &h);
             w.append(payload);
         }
         w.into_bytes()
+    }
+}
+
+/// How a payload's words are written against the ones before (native's six
+/// forms, `EchoDecomp` `transport/blocks.rs`).
+struct Form {
+    /// Unchanged words are counted, not written.
+    runs: bool,
+    /// Changed bits are named (with `sub`: a bit per word says which).
+    flips: bool,
+    /// The difference is written, as an offset (up to the second) from the first.
+    sub: Option<(i32, u32)>,
+}
+
+/// Differences written as an offset in a range that grows with them.
+#[derive(Clone, Copy)]
+struct Span {
+    low: i32,
+    high: i32,
+    count: usize,
+}
+
+impl Span {
+    const EMPTY: Self = Self { low: i32::MAX, high: i32::MIN, count: 0 };
+
+    fn with(self, d: i32) -> Self {
+        Self { low: self.low.min(d), high: self.high.max(d), count: self.count + 1 }
+    }
+
+    /// Bits of one offset, its length prefix included.
+    fn width(self) -> usize {
+        let n = width(u64::from(self.high.wrapping_sub(self.low) as u32));
+        if n > 5 { n + width(n as u64) } else { n }
+    }
+
+    fn cost(self) -> usize {
+        if self.count == 0 { 0 } else { self.count * self.width() }
+    }
+
+    fn sub(self) -> Option<(i32, u32)> {
+        (self.count > 0).then(|| (self.low, self.high.wrapping_sub(self.low) as u32))
+    }
+}
+
+/// Bits [`write_word`] takes for these changed bits.
+fn word_cost(mut v: u32) -> usize {
+    if v == 0 {
+        return 7;
+    }
+    let (mut cost, mut n, mut any) = (0, 5, false);
+    while v != 0 {
+        let at = v.trailing_zeros();
+        v &= v - 1;
+        cost += n;
+        if at == 31 && any {
+            break;
+        }
+        cost += 1;
+        any = true;
+        n = step_width(at + 1);
+    }
+    cost
+}
+
+impl Form {
+    fn mixed_as_sub((low, off): (i32, u32), prev: u32, cur: u32) -> bool {
+        let d = cur.wrapping_sub(prev) as i32;
+        let v = i64::from(d) - i64::from(low);
+        let n = width(u64::from(off));
+        let bits = if n > 5 { width(n as u64) + width(v.max(0) as u64) } else { n };
+        (0..=i64::from(off)).contains(&v) && bits < word_cost(prev ^ cur)
+    }
+
+    /// The form with the fewest bits, counted as native counts them (one bit
+    /// a word for the runs), the price of its range in the headers included.
+    fn cheapest(cur: &[u32], prev: &[u32]) -> Self {
+        const RANGE_BITS: usize = 24;
+        let (mut all, mut changed, mut mixed) = (Span::EMPTY, Span::EMPTY, Span::EMPTY);
+        // Bits of the words named by their changed bits: all changed ones, and
+        // those the mixed form leaves to it.
+        let (mut flips, mut rest) = (0, 0);
+        for (i, &c) in cur.iter().enumerate() {
+            let p = prev.get(i).copied().unwrap_or(0);
+            let d = c.wrapping_sub(p) as i32;
+            all = all.with(d);
+            if c != p {
+                changed = changed.with(d);
+                let cost = word_cost(c ^ p);
+                flips += cost;
+                let wider = mixed.with(d);
+                if wider.width() < cost {
+                    mixed = wider;
+                } else {
+                    rest += cost;
+                }
+            }
+        }
+        let same = cur.len() - changed.count;
+        let mut best = (usize::MAX, Self { runs: true, flips: true, sub: None });
+        for runs in [true, false] {
+            let (span, over) = if runs { (changed, cur.len()) } else { (all, 0) };
+            let unchanged = if runs { 0 } else { same * 7 };
+            let words = if runs { changed.count } else { cur.len() };
+            let forms = [
+                (over + unchanged + flips, true, None),
+                (over + RANGE_BITS + span.cost(), false, span.sub()),
+                (over + RANGE_BITS + unchanged + words + rest + mixed.cost(), true, mixed.sub()),
+            ];
+            for (k, (cost, flips, sub)) in forms.into_iter().enumerate() {
+                if cost < best.0 && (k == 0 || sub.is_some()) {
+                    best = (cost, Self { runs, flips, sub });
+                }
+            }
+        }
+        best.1
+    }
+
+    fn write(&self, w: &mut BitWriter, cur: &[u32], prev: &[u32]) {
+        let n = cur.len();
+        let before = |i: usize| prev.get(i).copied().unwrap_or(0);
+        let mut i = 0;
+        while i < n {
+            let (c, p) = (cur[i], before(i));
+            if self.runs {
+                if c == p {
+                    let run = (i..n).take_while(|&j| cur[j] == before(j)).count();
+                    w.bit(false);
+                    let rest = n - i - 1;
+                    let more = (run - 1) as u64;
+                    w.bits(width(more) as u64, if rest > 0 { width(width(rest as u64) as u64) } else { 0 });
+                    w.bits(more, width(more));
+                    i += run;
+                    continue;
+                }
+                w.bit(true);
+            }
+            let as_sub = self.sub.filter(|&s| {
+                if !self.flips {
+                    return true;
+                }
+                let yes = Self::mixed_as_sub(s, p, c);
+                w.bit(yes);
+                yes
+            });
+            match as_sub {
+                Some((low, off)) => w.ranged(u64::from(c.wrapping_sub(p).wrapping_sub(low as u32)), 0, u64::from(off)),
+                None => write_word(w, c ^ p),
+            }
+            i += 1;
+        }
     }
 }
 
@@ -658,9 +917,10 @@ impl MessageDecoder {
         let mut r = BitReader { words: &words, pos: 0, end: words.len() * 64 };
         let h = Ranges::read(&mut r, self.mailbox);
         // Bounds from the frame's own size: at least a byte per message, and
-        // at most 64 bytes out per byte in (deltas can grow).
+        // at most 64 bytes out per byte in, or 64 KB: a long message with
+        // nothing changed takes a few bytes.
         let max_msgs = (data.len()).clamp(1, 4_096);
-        let max_total = data.len().saturating_mul(64).clamp(4_096, 1 << 20);
+        let max_total = data.len().saturating_mul(64).clamp(1 << 16, 1 << 20);
         if h.count as usize > max_msgs {
             return;
         }
@@ -832,6 +1092,172 @@ pub(crate) mod tests {
                 assert_eq!((m.type_, &m.data), (*t, d));
                 assert_eq!(m.mailbox, if mailbox { *k } else { RELIABLE_KEY });
             }
+        }
+    }
+
+    fn frame(enc: &mut MessageEncoder, msgs: &[(u64, u64, &[u8])]) -> Vec<u8> {
+        enc.begin_frame();
+        for (t, k, d) in msgs {
+            assert!(enc.encode(*t, *k, d));
+        }
+        enc.end_frame()
+    }
+
+    fn encoded_pair() -> (MessageEncoder, MessageDecoder) {
+        let (mut enc, mut dec) = (MessageEncoder::new(true), MessageDecoder::new(true));
+        enc.enable_ece();
+        dec.encoded = true;
+        (enc, dec)
+    }
+
+    /// Every form comes back as it went in: small and large steps, single
+    /// bits, zeros, sizes that change, extreme values, well past the 63
+    /// frames of one id and the 1,023 ids remembered.
+    #[test]
+    fn changes_only_round_trip() {
+        let (mut enc, mut dec) = encoded_pair();
+        let mut seed = 0x9e37_79b9_u32;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let mut state: Vec<Vec<u32>> = (0..1_100).map(|_| (0..16).map(|_| rnd()).collect()).collect();
+        for round in 0..400usize {
+            let mut msgs = Vec::new();
+            for i in 0..12usize {
+                let k = if i < 6 { i } else { (round * 6 + i) % state.len() };
+                if msgs.iter().any(|(j, _)| *j == k) {
+                    continue;
+                }
+                for w in 0..16 {
+                    let r = rnd();
+                    let v = state[k][w];
+                    state[k][w] = match r % 9 {
+                        0 => v.wrapping_add(r >> 24),
+                        1 => v.wrapping_sub(r >> 20),
+                        2 => v ^ (1 << (r >> 27)),
+                        3 => r,
+                        4 => 0,
+                        5 => [0x7fff_ffff, 0x8000_0000, u32::MAX][(r >> 8) as usize % 3],
+                        _ => v,
+                    };
+                }
+                if round % 50 == 49 {
+                    state[k].iter_mut().for_each(|v| *v = 0);
+                }
+                let mut d: Vec<u8> = state[k].iter().flat_map(|w| w.to_le_bytes()).collect();
+                d.truncate(64 - (rnd() as usize % 4) * (round % 3) * 5);
+                msgs.push((k, d));
+            }
+            let refs: Vec<(u64, u64, &[u8])> = msgs.iter().map(|(k, d)| (0x1234, *k as u64, d.as_slice())).collect();
+            let mut out = Vec::new();
+            dec.decode(&frame(&mut enc, &refs), &mut out);
+            let got: Vec<(u64, &[u8])> = out.iter().map(|m| (m.mailbox, m.data.as_slice())).collect();
+            let want: Vec<(u64, &[u8])> = msgs.iter().map(|(k, d)| (*k as u64, d.as_slice())).collect();
+            assert_eq!(got, want, "round {round}");
+        }
+        assert_eq!(dec.undecoded, 0);
+    }
+
+    /// A lost frame costs the next update of the same message too; the peer
+    /// names it, and the one after goes whole.
+    #[test]
+    fn a_lost_change_is_sent_whole_again_once_the_peer_says_so() {
+        let (mut enc, mut dec) = encoded_pair();
+        let take = |dec: &mut MessageDecoder, body: Vec<u8>| {
+            let mut out = Vec::new();
+            dec.decode(&body, &mut out);
+            out.first().map(|m| m.data[0])
+        };
+        let first = frame(&mut enc, &[(7, 3, &[1; 64])]);
+        assert_eq!(take(&mut dec, first), Some(1));
+        let _lost = frame(&mut enc, &[(7, 3, &[2; 64])]);
+        let third = frame(&mut enc, &[(7, 3, &[3; 64])]);
+        assert_eq!(take(&mut dec, third), None);
+        for id in std::mem::take(&mut dec.failed) {
+            enc.forget(id);
+        }
+        let fourth = frame(&mut enc, &[(7, 3, &[4; 64])]);
+        assert_eq!(take(&mut dec, fourth), Some(4));
+        // The same after a reset, which the peer asks for when it lost a lot.
+        let _lost = frame(&mut enc, &[(7, 3, &[5; 64])]);
+        enc.reset();
+        let whole = frame(&mut enc, &[(7, 3, &[6; 64])]);
+        assert_eq!(take(&mut dec, whole), Some(6));
+    }
+
+    /// Two messages whose type and key add up the same: the game keeps one
+    /// id for both, so each goes whole under a new one.
+    #[test]
+    fn equal_sums_of_type_and_key_are_not_mixed_up() {
+        let (mut enc, mut dec) = encoded_pair();
+        for i in 1..5u8 {
+            let mut out = Vec::new();
+            dec.decode(&frame(&mut enc, &[(10, 5, &[i; 8]), (11, 4, &[i + 100; 8])]), &mut out);
+            let got: Vec<_> = out.iter().map(|m| (m.type_, m.mailbox, m.data[0])).collect();
+            assert_eq!(got, [(10, 5, i), (11, 4, i + 100)]);
+        }
+    }
+
+    /// Native's own traffic (`ERS_CAPTURE=<msgs.csv>`), whole and as changes:
+    /// it comes back the same, and how many bytes each takes; then with 1% of
+    /// the frames lost, and the peer's reports 100 ms late.
+    #[test]
+    #[ignore = "needs a capture"]
+    fn native_traffic_as_changes() {
+        let text = std::fs::read_to_string(std::env::var("ERS_CAPTURE").expect("ERS_CAPTURE")).expect("capture");
+        let mut frames: Vec<(f64, Vec<(u64, u64, Vec<u8>)>)> = Vec::new();
+        // A server's recording holds every player's stream: one is taken.
+        let mut peer = None;
+        for l in text.lines().skip(1) {
+            let f: Vec<&str> = l.split(',').collect();
+            if f[0] != "s2c" || f[2] == "rel" {
+                continue;
+            }
+            if *peer.get_or_insert(f[8]) != f[8] {
+                continue;
+            }
+            let t: f64 = f[1].parse().unwrap();
+            let hex = |s: &str| u64::from_str_radix(s.trim_start_matches("0x"), 16).unwrap();
+            let data = (0..f[7].len() / 2).map(|i| u8::from_str_radix(&f[7][i * 2..i * 2 + 2], 16).unwrap()).collect();
+            if frames.last().is_none_or(|(at, m)| t - at > 0.002 || m.len() >= 200) {
+                frames.push((t, Vec::new()));
+            }
+            frames.last_mut().unwrap().1.push((hex(f[3]), hex(f[5]), data));
+        }
+        for loss in [0usize, 100] {
+            let (mut enc, mut dec) = encoded_pair();
+            let (mut whole, mut changes, mut lost, mut sent) = (0, 0, 0, 0);
+            let mut spent = std::time::Duration::ZERO;
+            let mut told: VecDeque<(f64, Vec<u64>)> = VecDeque::new();
+            for (i, (t, msgs)) in frames.iter().enumerate() {
+                while told.front().is_some_and(|(at, _)| at <= t) {
+                    told.pop_front().unwrap().1.into_iter().for_each(|id| enc.forget(id));
+                }
+                let refs: Vec<_> = msgs.iter().map(|(t, k, d)| (*t, *k, d.as_slice())).collect();
+                let (mut alone, _) = encoded_pair();
+                whole += frame(&mut alone, &refs).len();
+                let began = std::time::Instant::now();
+                let body = frame(&mut enc, &refs);
+                spent += began.elapsed();
+                changes += body.len();
+                sent += msgs.len();
+                if loss > 0 && i * 7919 % loss == 0 {
+                    lost += msgs.len();
+                    continue;
+                }
+                let mut out = Vec::new();
+                dec.decode(&body, &mut out);
+                if !dec.failed.is_empty() {
+                    told.push_back((t + 0.1, std::mem::take(&mut dec.failed)));
+                }
+                if loss == 0 {
+                    assert!(out.iter().map(|m| (m.type_, m.mailbox, &m.data)).eq(msgs.iter().map(|(t, k, d)| (*t, *k, d))));
+                }
+            }
+            println!("frames {} messages {sent}: whole {whole} B, changes {changes} B ({:.0}%); lost with their frame {lost}, not decodable after {}; {:.2} us a message", frames.len(), changes as f64 * 100.0 / whole as f64, dec.undecoded, spent.as_secs_f64() * 1e6 / sent as f64);
         }
     }
 

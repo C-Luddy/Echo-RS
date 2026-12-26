@@ -332,6 +332,12 @@ struct Args {
     #[arg(long, env = "ERS_PROP_TAKEBACK")]
     prop_takeback: bool,
 
+    /// Send every update whole instead of only what changed since the last one.
+    /// More traffic; only to rule the smaller updates out when tracking down a
+    /// problem (`whole-updates on|off` changes it live).
+    #[arg(long, env = "ERS_WHOLE_UPDATES")]
+    whole_updates: bool,
+
     /// Match replays: every arena match is written to this folder as a
     /// `.butter` file (Spark ButterReplays v3) the Demo Viewer opens. Off when unset.
     #[arg(long, env = "ERS_REPLAY_DIR")]
@@ -568,6 +574,11 @@ async fn main() -> Result<()> {
             if let (Some("disc-fill"), Some(v @ ("on" | "off"))) = (line.split_whitespace().next(), line.split_whitespace().nth(1)) {
                 engine::session::set_disc_fill(v == "on");
                 tracing::info!(on = v == "on", "held-disc gap filling");
+                continue;
+            }
+            if let (Some("whole-updates"), Some(v @ ("on" | "off"))) = (line.split_whitespace().next(), line.split_whitespace().nth(1)) {
+                wire::codec::set_whole_updates(v == "on");
+                tracing::info!(on = v == "on", "every update sent whole");
                 continue;
             }
             if let (Some("prop-takeback"), Some(v @ ("on" | "off"))) = (line.split_whitespace().next(), line.split_whitespace().nth(1)) {
@@ -815,6 +826,7 @@ async fn main() -> Result<()> {
     let pool_task = tokio::spawn(pool.clone().run(wake_rx));
     engine::session::set_disc_fill(args.disc_fill && !args.no_disc_fill);
     engine::session::set_prop_takeback(args.prop_takeback);
+    wire::codec::set_whole_updates(args.whole_updates);
     if let Some(port) = args.god_voice_port {
         tokio::spawn(engine::god::listen(port));
     }

@@ -243,6 +243,9 @@ pub struct LinkStats {
     pub undecoded: u64,
     /// Messages sent telling the peer of them (`report_undecoded`).
     pub told: u64,
+    /// Our own records the peer said it could not decode: a frame to it was
+    /// lost. The one sign here of loss on the way to a player.
+    pub told_us: u64,
 }
 
 /// A gap between two of a peer's mailbox frames this long or longer is a
@@ -844,6 +847,21 @@ impl Transport {
         self.queue_mailbox(ty, ty, &ids);
     }
 
+    /// The peer could not decode these records of ours: they go whole next time.
+    pub fn on_encoding_fail(&mut self, ids: &[u8]) {
+        for id in ids.chunks_exact(8) {
+            self.stats.told_us += 1;
+            self.mb_enc.forget(u64::from_le_bytes(id.try_into().expect("8 bytes")));
+        }
+    }
+
+    /// The peer lost too much and wants everything whole again (native:
+    /// answered with the first id used from here on).
+    pub fn on_encoding_reset_request(&mut self) {
+        let first = self.mb_enc.reset();
+        self.queue_reliable(crate::engine::msg::ENCODING_RESET, &first.to_le_bytes());
+    }
+
     /// One mailbox message in a frame of its own, sent now instead of with
     /// the next server frame (the disc in flight: everything else queued
     /// keeps its place and its timing).
@@ -880,20 +898,14 @@ impl Transport {
             self.mb_enc.begin_frame();
             // Whole messages up to one datagram's worth: a fragmented
             // mailbox frame is lost whole if any piece is.
-            let mut size = 0;
-            let take = self
-                .queued_mailbox
-                .iter()
-                .take(256)
-                .take_while(|(_, _, d)| {
-                    size += d.len() + 24;
-                    size <= MAX_CHUNK
-                })
-                .count()
-                .max(1);
-            for (ty, key, data) in self.queued_mailbox.drain(..take) {
-                self.mb_enc.encode(ty, key, &data);
+            let mut take = 0;
+            for (ty, key, data) in &self.queued_mailbox {
+                if !self.mb_enc.fits(data.len(), MAX_CHUNK) || !self.mb_enc.encode(*ty, *key, data) {
+                    break;
+                }
+                take += 1;
             }
+            self.queued_mailbox.drain(..take);
             let body = self.mb_enc.end_frame();
             let frame = self.mb_next;
             self.mb_next = ring_add(self.mb_next, 1);
@@ -1172,6 +1184,42 @@ mod tests {
         tx.mb_next = 701;
         assert_eq!(send(&mut tx, &mut rx, 5), 0, "repeated");
         assert_eq!(send(&mut tx, &mut rx, 6), 1);
+    }
+
+    /// The whole way round: a frame to the player is lost, their game names
+    /// what it could not decode, and it gets that whole. And a reset.
+    #[test]
+    fn a_lost_change_reaches_the_player_whole() {
+        use crate::engine::msg::{ENABLE_COMPRESSION, ENCODING_FAIL, ENCODING_RESET};
+        let (mut server, mut player) = pair();
+        let mut out = Vec::new();
+        server.queue_reliable(ENABLE_COMPRESSION, &[]);
+        server.flush(&mut out);
+        for p in out.drain(..) {
+            player.receive(&p);
+        }
+        let state = |server: &mut Transport, player: &mut Transport, b: u8, arrives: bool| -> Option<u8> {
+            let mut out = Vec::new();
+            server.queue_mailbox(0x1234, 7, &[b; 64]);
+            server.flush(&mut out);
+            let got: Vec<u8> = out.iter().filter(|_| arrives).filter_map(|p| player.receive(p)).flat_map(|r| r.mailbox).map(|m| m.data[0]).collect();
+            got.first().copied()
+        };
+        assert_eq!(state(&mut server, &mut player, 1, true), Some(1));
+        assert_eq!(state(&mut server, &mut player, 2, true), Some(2));
+        assert_eq!(state(&mut server, &mut player, 3, false), None);
+        assert_eq!(state(&mut server, &mut player, 4, true), None, "a change on one that never came");
+        let mut back = Vec::new();
+        player.flush(&mut back);
+        let told: Vec<_> = back.iter().filter_map(|p| server.receive(p)).flat_map(|r| r.mailbox).filter(|m| m.type_ == ENCODING_FAIL).collect();
+        assert_eq!(told.len(), 1);
+        server.on_encoding_fail(&told[0].data);
+        assert_eq!(server.stats.told_us, 1);
+        assert_eq!(state(&mut server, &mut player, 5, true), Some(5), "whole");
+        assert_eq!(state(&mut server, &mut player, 6, true), Some(6), "changes again");
+        server.on_encoding_reset_request();
+        assert!(server.queued_reliable.iter().any(|(ty, d)| *ty == ENCODING_RESET && d.len() == 8));
+        assert_eq!(state(&mut server, &mut player, 7, true), Some(7));
     }
 
     /// Event drive: a reliable frame waiting for its ack sets a resend

@@ -6,6 +6,15 @@ launcher share one version number.
 ## 0.8.8 (2026-12-26)
 
 ### Changed
+- The server sends only what changed in a player's, the disc's or a prop's state
+  since it last sent it, as the game's own server does, instead of all of it
+  every time. Replaying recorded matches, that took 59% less traffic in an arena
+  match and 22% to 53% less in Combat. When a packet is lost and a player's game
+  says it could not use the next change, that one goes whole again.
+  `--whole-updates` (or `whole-updates on` while running) sends everything whole
+  as before.
+- The "player left" log line has `told_us`: updates that player's game could not
+  use because a packet to them was lost.
 - "Faster player updates" is off by default again, and off for every host who
   had it on: other players' movement and the disc go out with the server frame
   only, as on the game's own server. It sent about 40% more packets, some of

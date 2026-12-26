@@ -12,6 +12,8 @@ const fn h(name: &str) -> u64 {
 pub const CONNECT: u64 = h("SBroadcasterConnectEvent");
 pub const ENCODING_SUPPORT: u64 = h("SBroadcasterMsgEncodingSupportEvent_1");
 pub const ENCODING_FAIL: u64 = h("SBroadcasterMsgEncodingFailEvent");
+pub const ENCODING_RESET_REQUEST: u64 = h("SBroadcasterRequestEncodingResetEvent");
+pub const ENCODING_RESET: u64 = h("SBroadcasterResetEncodingEvent");
 pub const ENABLE_COMPRESSION: u64 = h("SBroadcasterEnableCompressionEvent_1");
 pub const PING_UPDATE: u64 = h("SBroadcasterPingUpdate");
 pub const KEEPALIVE: u64 = 0;

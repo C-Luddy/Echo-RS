@@ -3282,7 +3282,16 @@ impl Session {
                     }
                 }
             }
-            ENCODING_FAIL => debug!(%from, "client reported a decode failure"),
+            ENCODING_FAIL => {
+                if let Some(p) = self.peers.get_mut(&from) {
+                    p.t.on_encoding_fail(d);
+                }
+            }
+            msg::ENCODING_RESET_REQUEST if reliable => {
+                if let Some(p) = self.peers.get_mut(&from) {
+                    p.t.on_encoding_reset_request();
+                }
+            }
             _ if stage != Stage::Joined => {}
             IDS_REQUEST => {
                 let level = d.get(..8).map(|b| u64::from_le_bytes(b.try_into().unwrap_or([0; 8]))).unwrap_or(0);
@@ -5144,7 +5153,7 @@ impl Session {
             self.departed.insert(x, Departed { at: now, team: p.team, stats: p.stats, extra: p.extra, cstats: p.cstats });
         }
         let l = p.t.stats;
-        info!(%addr, slot = p.slot, players = self.player_count(), ping_ms = ?p.t.ping_us().map(|u| (u + 500) / 1000), loss_pct = format_args!("{:.1}", l.loss_pct()), net_loss_pct = format_args!("{:.1}", l.net_loss_pct()), late = l.mb_late, resends = l.resends, dropped_here = l.bad_mac + l.bad_iv + l.bad_decrypt, stalls_50ms = l.mb_stalls, undecoded = l.undecoded, told = l.told, stalled_ms = l.mb_stall_ms, same_pose_pct = format_args!("{:.1}", same_pct(p.poses_same, p.poses)), "player left");
+        info!(%addr, slot = p.slot, players = self.player_count(), ping_ms = ?p.t.ping_us().map(|u| (u + 500) / 1000), loss_pct = format_args!("{:.1}", l.loss_pct()), net_loss_pct = format_args!("{:.1}", l.net_loss_pct()), late = l.mb_late, resends = l.resends, dropped_here = l.bad_mac + l.bad_iv + l.bad_decrypt, stalls_50ms = l.mb_stalls, undecoded = l.undecoded, told = l.told, told_us = l.told_us, stalled_ms = l.mb_stall_ms, same_pose_pct = format_args!("{:.1}", same_pct(p.poses_same, p.poses)), "player left");
         self.last_activity = Instant::now();
         // The last one out of a finished match: now the backend hears Ended
         // (after their own removal, which is queued above).
