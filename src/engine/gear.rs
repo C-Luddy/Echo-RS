@@ -404,6 +404,10 @@ pub const VENT_MANUAL: u64 = 0x7a89_1445_f2ac_8220;
 /// sets its heat to 0 then (2026-11-16, 0.52 and 0.91 to 0).
 pub const GUN_TAKEN: u64 = 0x635d_09de_ff71_64c0;
 
+/// Bullets of one gun this close together are one pull of a gun that fires
+/// several at once (NOVA, which fires twice a second at most).
+const SAME_PULL: Duration = Duration::from_millis(100);
+
 #[derive(Clone, Copy)]
 struct GunHeat {
     level: f32,
@@ -1769,7 +1773,14 @@ impl Gear {
         // Ours cooled at `heat_venting_rate`, three to four times faster:
         // only PULSAR, firing inside its delay, ever reached an overheat.
         let per_shot = wp("heat_per_shot", 10.0) * 2.0 / wp("fire_count", 2.0).max(2.0);
+        // NOVA's pull is nine bullets, each its own message, in one frame: one
+        // shot's heat (native Combustion server recording: +0.13 a pull, 43 of
+        // 46). Ours heated for every bullet, so one pull filled the meter.
+        let cone = w.pointer(&format!("/weapon_properties/{weapon}/volume_damage")).is_some();
         let h = self.heat.entry(from).or_default();
+        if cone && h.damage == damage && h.last_shot.is_some_and(|s| now.saturating_duration_since(s) < SAME_PULL) {
+            return;
+        }
         h.cooling = wp("heat_cooling_rate", 20.0) / 100.0;
         h.venting = wp("heat_overheat_venting_rate", 40.0) / 100.0;
         h.vent_rate = wp("heat_venting_rate", 60.0) / 100.0;
@@ -4539,6 +4550,21 @@ mod tests {
 
     /// A manual vent (native 2026-11-16: 0.42, the client's vent events, then
     /// full and down at 0.4/s; its end event, 0): PULSAR vents at 0.3/s.
+    /// NOVA's nine bullets a pull heat it once, as native: 0.13 a pull.
+    #[test]
+    fn a_nova_pull_heats_once() {
+        let me: SocketAddr = "10.0.0.1:1".parse().expect("addr");
+        let mut g = Gear::default();
+        let heat = |g: &Gear| f32::from_bits(g.heat_vars(&[(me, 0)])[0].1 as u32);
+        let t = Instant::now();
+        for pull in 0..3u64 {
+            for bullet in 0..9 {
+                g.heat_shot(me, 2.0, t + Duration::from_millis(500 * pull + bullet));
+            }
+            assert!((heat(&g) - 0.13 * (pull + 1) as f32).abs() < 0.001, "pull {pull}: {}", heat(&g));
+        }
+    }
+
     /// Shots while venting add nothing; taking a gun from a station is 0.
     #[test]
     fn client_vent_events_drive_the_meter() {

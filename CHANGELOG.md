@@ -30,6 +30,8 @@ launcher share one version number.
   defaults to 0.
 
 ### Fixed
+- NOVA no longer overheats from a single shot. The server added heat for each of
+  its nine bullets, so one pull filled the meter; native adds 13% a pull.
 - Players with a ping over about 60 ms no longer get reliable messages (stuns,
   grabs, health) two or three times over when nothing was lost. 0.8.7 did that:
   resends went up more than tenfold for them. A lost message is now sent again
