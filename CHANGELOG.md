@@ -3,6 +3,25 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## Unreleased
+
+### Changed
+- "Faster player updates" is off by default again, and off for every host who
+  had it on: other players' movement and the disc go out with the server frame
+  only, as on the game's own server. It sent about 40% more packets, some of
+  them between frames. The launcher still has it, marked experimental. On the
+  command line, `--drive event` alone no longer does it: `--relay-hold-us` now
+  defaults to 0.
+
+### Fixed
+- Players with a ping over about 60 ms no longer get reliable messages (stuns,
+  grabs, health) two or three times over when nothing was lost. 0.8.7 did that:
+  resends went up more than tenfold for them. A lost message is now sent again
+  as soon as its answer is overdue, still sooner than before 0.8.7.
+- A player whose game or wifi stalls no longer gets everything unanswered again
+  every few milliseconds. Each further resend waits twice as long, up to a
+  quarter of a second.
+
 ## 0.8.7 (2026-12-26)
 
 The rules below now follow the game's own server, read from its code.

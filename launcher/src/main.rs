@@ -167,10 +167,11 @@ struct Setup {
     /// Off by default: on a busy server they are most of its work and log.
     #[serde(default)]
     debug_log: bool,
-    /// Event drive (`--drive event`): other players' movement goes out as it
-    /// arrives instead of with the next server frame. On by default (saved
-    /// under a new name, so setups saved while it was off by default get it).
-    #[serde(default = "yes", rename = "faster_player_updates")]
+    /// Event drive with early sends (`--relay-hold-us`): other players'
+    /// movement goes out as it arrives instead of with the next server frame,
+    /// which the game's own server never does. Off by default (saved under a
+    /// new name, so setups saved while it was on by default lose it).
+    #[serde(default, rename = "early_player_updates")]
     event_drive: bool,
     /// Up to 8 players a team instead of 5 (`--allow-8v8`).
     #[serde(default)]
@@ -222,7 +223,7 @@ impl Default for Setup {
             auto_update: true,
             start_with_windows: false,
             debug_log: false,
-            event_drive: true,
+            event_drive: false,
             allow_8v8: false,
             xmas_lobby: false,
             theme: Theme::Dark,
@@ -357,7 +358,7 @@ impl Setup {
         };
         a.extend(["--cheat-checks".into(), checks.into()]);
         if self.event_drive {
-            a.extend(["--drive".into(), "event".into()]);
+            a.extend(["--drive".into(), "event".into(), "--relay-hold-us".into(), "500".into()]);
         }
         if self.allow_8v8 {
             a.push("--allow-8v8".into());
@@ -1985,7 +1986,7 @@ impl App {
                     ui.indent(title, |ui| hint(ui, help));
                 };
                 opt(ui, &mut s.echocombat, "EchoCombat", "Answers the EchoCombat mod. Off, players with the mod get stock Combat: its new gear is hidden.");
-                opt(ui, &mut s.event_drive, "Faster player updates", "Sends other players' movement as it arrives instead of waiting for the next game frame: about half the delay, and more even. Each player gets about 40% more packets.");
+                opt(ui, &mut s.event_drive, "Faster player updates (experimental)", "Sends other players' movement as it arrives instead of with the next game frame, a few milliseconds sooner. Each player gets about 40% more packets, and the game's own server never does this. Leave it off if anyone reports lag, packet loss, or grabs and the disc looking wrong.");
                 opt(ui, &mut s.allow_8v8, "Allow 8v8", "Up to 8 players a team instead of 5. The 6th to 8th share their team's five spawn points, and the in-game scoreboard may only list five a team.");
                 opt(ui, &mut s.xmas_lobby, "Christmas lobby for everyone", "Off, players whose game asks for the christmas lobby get it, and the others in the same lobby get the stock one. On, everyone is taken to have the christmas map, for games that have it but cannot ask: players without it see its objects in the wrong places.");
                 opt(ui, &mut s.debug_log, "Debug logging", "Logs everything: every grab, shot, explosion, gear use, ping and packet summary. Off, the log keeps to what matters: players joining and leaving, matches, goals, kills, the backend and errors. Only for tracking down a problem: it fills the log fast.");

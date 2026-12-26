@@ -214,11 +214,12 @@ struct Args {
     #[arg(long, env = "ERS_DRIVE", value_enum, default_value_t = engine::Drive::Tick)]
     drive: engine::Drive,
 
-    /// With `--drive event`: microseconds relayed player state is held to
-    /// gather what else arrives before it goes out ahead of the next server
-    /// frame (at most one such packet per client frame). 0 keeps it for the
-    /// frame.
-    #[arg(long, env = "ERS_RELAY_HOLD_US", default_value_t = 500, value_parser = clap::value_parser!(u64).range(0..=20_000))]
+    /// Experimental, with `--drive event`: other players' movement goes out
+    /// ahead of the next server frame, this many microseconds after it
+    /// arrives (at most one such packet per client frame, about 40% more
+    /// packets). 0, the default, keeps it for the frame, as the game's own
+    /// server does.
+    #[arg(long, env = "ERS_RELAY_HOLD_US", default_value_t = 0, value_parser = clap::value_parser!(u64).range(0..=20_000))]
     relay_hold_us: u64,
 
     /// Host only these game modes (comma-separated game-type names, e.g.
