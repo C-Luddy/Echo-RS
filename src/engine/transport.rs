@@ -119,6 +119,8 @@ pub struct Received {
 }
 
 pub struct Transport {
+    /// What this client calls a map file's level and disc.
+    pub alias: Option<std::sync::Arc<super::map_file::Alias>>,
     out: Outbound,
     inb: Inbound,
     rel_enc: MessageEncoder,
@@ -153,6 +155,7 @@ pub struct Transport {
     dstid: u8,
     pub queued_reliable: Vec<(u64, Vec<u8>)>,
     pub queued_mailbox: Vec<(u64, u64, Vec<u8>)>,
+    from_scripts: super::script_gate::Share,
     /// Join trace: every message type queued to this peer (type, mailbox, len) -> count.
     pub trace: bool,
     pub sent_types: HashMap<(u64, bool, usize), u32>,
@@ -319,7 +322,9 @@ impl Transport {
             dstid: 0xff,
             queued_reliable: Vec::new(),
             queued_mailbox: Vec::new(),
+            from_scripts: Default::default(),
             trace: false,
+            alias: None,
             sent_types: HashMap::new(),
             ack_owed: false,
             srtt: Duration::from_millis(30),
@@ -590,18 +595,47 @@ impl Transport {
         self.rel_acked = ack;
     }
 
+    fn for_client(&self, ty: u64, data: &[u8]) -> Vec<u8> {
+        let mut data = data.to_vec();
+        if let Some(alias) = &self.alias {
+            alias.outgoing(ty, &mut data);
+        }
+        data
+    }
+
     pub fn queue_reliable(&mut self, ty: u64, data: &[u8]) {
+        if let Some(now) = super::script_gate::running()
+        {
+            if !self.from_scripts.takes(now, ty, data, self.queued_reliable.len()) {
+                return;
+            }
+        } else {
+            self.from_scripts.outdated(ty, data);
+        }
+        self.push_reliable(ty, data);
+    }
+
+    /// What a map's scripts sent too fast (`script_gate`), as far as there is room now.
+    pub fn queue_waiting_states(&mut self) {
+        while let Some(now) = super::script_gate::running()
+            && let Some((ty, data)) = self.from_scripts.next_waiting(now, self.queued_reliable.len())
+        {
+            self.push_reliable(ty, &data);
+        }
+    }
+
+    fn push_reliable(&mut self, ty: u64, data: &[u8]) {
         if self.trace {
             *self.sent_types.entry((ty, false, data.len())).or_default() += 1;
         }
-        self.queued_reliable.push((ty, data.to_vec()));
+        self.queued_reliable.push((ty, self.for_client(ty, data)));
     }
 
     pub fn queue_mailbox(&mut self, ty: u64, key: u64, data: &[u8]) {
         if self.trace {
             *self.sent_types.entry((ty, true, data.len())).or_default() += 1;
         }
-        self.queued_mailbox.push((ty, key, data.to_vec()));
+        self.queued_mailbox.push((ty, key, self.for_client(ty, data)));
     }
 
     /// A record another player sent, relayed to this one: queued like any

@@ -29,11 +29,11 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::wire::symbol::mat_sym;
-use serde_json::Value;
+use super::gear_table::{GearTable, Parts};
 use tracing::{debug, info};
 
 const fn h(name: &str) -> u64 {
@@ -156,7 +156,7 @@ const DET_DAMAGE: f32 = 65.0;
 /// 45, which is `det_falloff` at 2.0 m, and in 21 recordings' 103 hits players
 /// were hit out to about 2.4 m from their middle (this was 1.5: a quarter of
 /// native's hits missed).
-const DET_RADIUS: f64 = 2.0;
+const DET_RADIUS: f32 = 2.0;
 /// How far a body part's surface is from its middle, for a det: with it,
 /// `det_falloff` gives native's damage on players to within 2.6.
 const DET_PART_RADIUS: f32 = 0.4;
@@ -234,23 +234,33 @@ use super::msg::{ACTOR_DESTROY, COMPONENT_EVENT};
 /// A level's damageable net components (`tools/gen_combat_maps.py`): pool
 /// slot, net handle, max health, respawn seconds (0: stays down).
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Barrier {
+pub struct Barrier {
     /// The space its damageable is in: the level's, or a sublevel's (Fission's
     /// climax).
-    space: [u8; 8],
-    pool: u16,
-    handle: u16,
-    max: f32,
-    respawn: f32,
+    pub space: [u8; 8],
+    pub pool: u16,
+    pub handle: u16,
+    pub max: f32,
+    pub respawn: f32,
     /// The actor's place and rotation (x, y, z, w), and its box in that
     /// frame: half extents, centred `off_z` along its z (none: no splash).
-    pos: [f32; 3],
-    rot: [f32; 4],
-    half: [f32; 3],
-    off_z: f32,
+    pub pos: [f32; 3],
+    pub rot: [f32; 4],
+    pub half: [f32; 3],
+    pub off_z: f32,
+    /// One of Fission's end-game pillars, or on a map by its own scripts an object that moves like them when hit.
+    pub pillar: bool,
 }
 
 impl Barrier {
+    /// Its id in the damage messages.
+    fn target(&self) -> [u8; 8] {
+        let mut t = [0u8; 8];
+        t[..2].copy_from_slice(&self.pool.to_le_bytes());
+        t[4] = 1;
+        t
+    }
+
     /// The point of the barrier's box nearest `at`, and how far it is.
     fn nearest(&self, at: [f32; 3]) -> Option<([f32; 3], f32)> {
         if self.half.iter().all(|h| *h <= 0.0) {
@@ -318,7 +328,7 @@ fn rotate(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
     [v[0] + w * t[0] + c[0], v[1] + w * t[1] + c[1], v[2] + w * t[2] + c[2]]
 }
 
-fn barriers_of(space: [u8; 8]) -> Vec<Barrier> {
+pub fn barriers_of(space: [u8; 8]) -> Vec<Barrier> {
     use super::combat::{LEVEL_COMBUSTION, LEVEL_DYSON, LEVEL_FISSION, LEVEL_GAUSS};
     let text = match u64::from_le_bytes(space) {
         LEVEL_GAUSS => include_str!("data/combat_gauss_barriers.txt"),
@@ -332,7 +342,8 @@ fn barriers_of(space: [u8; 8]) -> Vec<Barrier> {
     // Fission's climax sublevel has its own damageables (1000 health; native
     // dealt them damage in their own space, pool slot 2 = handle 258).
     if u64::from_le_bytes(space) == LEVEL_FISSION {
-        v.extend(parse_barriers(super::msg::LEVEL_FISSION_CLIMAX.to_le_bytes(), include_str!("data/combat_fission_climax_barriers.txt")));
+        let climax = parse_barriers(super::msg::LEVEL_FISSION_CLIMAX.to_le_bytes(), include_str!("data/combat_fission_climax_barriers.txt"));
+        v.extend(climax.into_iter().map(|b| Barrier { pillar: true, ..b }));
     }
     v
 }
@@ -353,6 +364,7 @@ fn parse_barriers(space: [u8; 8], text: &str) -> Vec<Barrier> {
                 rot: if f.len() > 10 { [n(7), n(8), n(9), n(10)] } else { [0.0, 0.0, 0.0, 1.0] },
                 half: [n(11), n(12), n(13)],
                 off_z: n(14),
+                pillar: false,
             })
         })
         .collect()
@@ -430,27 +442,11 @@ impl Default for GunHeat {
 }
 
 /// OVERCHARGE (the user's spec, 2026-11-16): the user and linked teammates
-/// take 25% less damage; linked teammates cannot die for `cheat_death()` from their first
+/// take 25% less damage; linked teammates cannot die for its `cheat_death` from their first
 /// link, until the link breaks or they leave.
 const OVERCHARGE_DR: f32 = 0.25;
 /// DOT FIELD's time on the ground (the user's choice, 2026-11-16; stock 8 s).
 const DOT_LIFETIME: Duration = Duration::from_secs(11);
-/// OVERCHARGE's cheat death: `ability_properties.buff.cheat_death_seconds`
-/// (EchoCombat: 6.5) from a teammate's first link in a use, or none when
-/// `do_rez_buff` is 0.
-fn cheat_death() -> Duration {
-    let b = |k: &str| weapons().pointer(&format!("/ability_properties/buff/{k}")).and_then(Value::as_f64);
-    if b("do_rez_buff").is_some_and(|x| x == 0.0) {
-        return Duration::ZERO;
-    }
-    Duration::from_secs_f64(b("cheat_death_seconds").unwrap_or(5.0).clamp(0.0, 600.0))
-}
-
-/// How long an OVERCHARGE boost lasts (`ability_properties.buff.dr_duration`).
-fn overcharge_duration() -> Duration {
-    let secs = weapons().pointer("/ability_properties/buff/dr_duration").and_then(Value::as_f64).unwrap_or(10.0);
-    Duration::from_secs_f64(secs.clamp(1.0, 60.0))
-}
 /// A player's damageable id is this with its low byte xor the slot.
 const PLAYER_ID: [u8; 8] = [0xf2, 0x34, 0xd5, 0x09, 0x99, 0x74, 0x11, 0x3f];
 const NO_PLAYER: [u8; 8] = [0xff; 8];
@@ -624,6 +620,21 @@ struct Life {
     by: u32,
 }
 
+/// See [`Gear::script_life`].
+#[derive(Clone, Copy, Debug)]
+pub struct ScriptLife {
+    pub health: f32,
+    pub shield: f32,
+    pub dead: bool,
+    /// Who landed the last hit (`gen << 16 | slot`), or all bits set.
+    pub shooter: u32,
+}
+
+impl ScriptLife {
+    pub const MAX_HEALTH: f32 = FULL_CORE;
+    pub const MAX_SHIELD: f32 = FULL_HEALTH;
+}
+
 impl Life {
     fn full(&self) -> bool {
         self.health >= FULL_HEALTH && self.core >= FULL_CORE
@@ -664,6 +675,12 @@ fn health_body(owner: [u8; 8], slot: u32, life: &Life, entry: bool) -> Vec<u8> {
     }
     b.extend_from_slice(&cause);
     b
+}
+
+/// A health broadcast that isn't of a hit: with the regeneration flag for as
+/// long as they regenerate.
+fn healed_body(owner: [u8; 8], slot: u32, life: &Life) -> Vec<u8> {
+    if life.regen_at.is_some() { regen_tick_body(owner, slot, life) } else { health_body(owner, slot, life, false) }
 }
 
 /// Native's regen broadcast: the last hit kept (place, cause, flag 0) with
@@ -724,31 +741,26 @@ const BITS: usize = 120;
 /// as measured: DETONATOR 0.12 s, STUN FIELD 6 s, DOT FIELD 8 s.
 /// An ordnance's cooldown (`grenade_properties.<name>.cooldown`), after which
 /// the server refunds it (`CooldownRefund`).
-fn cooldown(item: [u8; 8]) -> Duration {
-    let name = match item {
-        ITEM_DET => "det",
-        ITEM_STUN => "stun",
-        ITEM_DOT => "dot",
-        ITEM_DRONE => "drone",
-        ITEM_ARC => "arc",
-        ITEM_BURST => "burst",
-        ITEM_LOC => "loc",
-        _ => "",
-    };
-    let secs = weapons().pointer(&format!("/grenade_properties/{name}/cooldown")).and_then(Value::as_f64).unwrap_or(30.0);
-    Duration::from_secs_f64(secs.clamp(1.0, 600.0))
+fn cooldown(table: &GearTable, item: [u8; 8]) -> Duration {
+    let of = &table.cooldowns;
+    match item {
+        ITEM_DET => of.det,
+        ITEM_STUN => of.stun,
+        ITEM_DOT => of.dot,
+        ITEM_DRONE => of.drone,
+        ITEM_ARC => of.arc,
+        ITEM_BURST => of.burst,
+        ITEM_LOC => of.loc,
+        _ => Duration::from_secs(30),
+    }
 }
 
-fn lifetime(item: [u8; 8]) -> Duration {
-    if item == ITEM_DRONE {
-        // Natively the drone flies its lifetime (20 s) before it is used up.
-        let secs = weapons().pointer("/grenade_properties/drone/lifetime").and_then(Value::as_f64).unwrap_or(20.0);
-        return Duration::from_secs_f64(secs.clamp(1.0, 600.0));
-    }
+fn lifetime(table: &GearTable, item: [u8; 8]) -> Duration {
     match item {
+        // Natively the drone flies its lifetime (20 s) before it is used up.
+        ITEM_DRONE => table.drone_life,
         [0xbe, 0x0b, 0x67, 0x29, 0x48, 0x3e, 0xc3, 0xc8] => Duration::from_secs(6),
-        // DOT FIELD: grenade_properties.dot.lifetime (11 s, the user's choice; stock 8).
-        ITEM_DOT => DOT_LIFETIME,
+        ITEM_DOT => table.dot_life,
         _ => Duration::from_millis(120),
     }
 }
@@ -789,10 +801,18 @@ pub struct Out {
     pub to: To,
     pub ty: u64,
     pub body: Vec<u8>,
+    /// Made while a map's scripts ran: it counts as theirs whenever it goes out.
+    pub by_script: bool,
+}
+
+impl Out {
+    pub fn new(to: To, ty: u64, body: Vec<u8>) -> Out {
+        Out { to, ty, body, by_script: super::script_gate::running().is_some() }
+    }
 }
 
 fn out(to: To, ty: u64, body: &[u8]) -> Out {
-    Out { to, ty, body: body.to_vec() }
+    Out::new(to, ty, body.to_vec())
 }
 
 #[derive(Clone, Copy)]
@@ -925,9 +945,55 @@ pub enum Credit {
     Heal { by: SocketAddr, amount: f32 },
 }
 
+/// What a map's scripts hear of a player's damage.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Told {
+    Damaged,
+    ShieldGone,
+    Killed,
+    Respawned,
+}
+
+/// The numbers of an explosion of a map's object. Its scripts set them; until then it does no damage.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Blast {
+    pub near: f32,
+    pub far: f32,
+    pub near_damage: f32,
+    pub far_damage: f32,
+    pub through_walls: bool,
+}
+
+impl Blast {
+    /// As native works it out, with the exponent 1 (the level has it, the map file doesn't).
+    fn damage(&self, distance: f32) -> f32 {
+        if self.near_damage <= 0.0 {
+            return 0.0;
+        }
+        let t = if self.far > self.near { ((distance - self.near) / (self.far - self.near)).clamp(0.0, 1.0) } else { 0.0 };
+        self.near_damage * (1.0 - t) + self.far_damage * t
+    }
+}
+
+/// Without scripts nobody takes what is told: it stops here.
+const MOST_TOLD: usize = 256;
+/// How often a match's scripts may break a breakable or bring one back in a second. Each is up to four messages, so all
+/// of them get through the scripts' gate.
+const SCRIPT_TURNS_A_SECOND: u16 = 128;
+
 pub struct Gear {
     /// Damage and kills since the session last took them (match stats).
     pub credits: Vec<Credit>,
+    /// For a map's scripts, since they last ran.
+    pub told: Vec<(SocketAddr, Told)>,
+    /// What happened to breakables (their handle), and whose doing it was. None: nobody asks.
+    pub told_barriers: Option<Vec<(u16, SocketAddr, Told)>>,
+    /// Since when, and how often scripts broke breakables or brought them back since then.
+    script_turns: Option<(Instant, u16)>,
+    /// A map's script lets a team's players hurt each other.
+    pub team_damage: bool,
+    /// The same for their shots alone.
+    pub team_shots: bool,
     bits: [[u8; 4]; BITS],
     mags: HashMap<[u8; 8], Mag>,
     later: Vec<(Instant, SocketAddr, Out)>,
@@ -1056,6 +1122,14 @@ pub struct Gear {
     space: [u8; 8],
     /// A combat match: everyone is in combat, and the server respawns the dead.
     in_match: bool,
+    /// See `MATCH_RESPAWN`.
+    respawn_wait: Duration,
+    /// The weapon settings of the match's map, if it changes any.
+    pub map_table: Option<Arc<GearTable>>,
+    /// The match's walls, if its map file has some.
+    pub map_walls: Option<Box<super::walls::doors::MapWalls>>,
+    /// Players a map's script keeps dead until it brings them back.
+    held: HashSet<SocketAddr>,
 }
 
 fn arr8(d: &[u8], o: usize) -> [u8; 8] {
@@ -1088,6 +1162,11 @@ impl Gear {
         }
         Self {
             credits: Vec::new(),
+            told: Vec::new(),
+            told_barriers: None,
+            script_turns: None,
+            team_damage: false,
+            team_shots: false,
             bits,
             mags: HashMap::new(),
             later: Vec::new(),
@@ -1143,21 +1222,48 @@ impl Gear {
             link_use: HashMap::new(),
             space: AREA,
             in_match: false,
+            respawn_wait: MATCH_RESPAWN,
+            map_table: None,
+            map_walls: None,
+            held: HashSet::new(),
         }
+    }
+
+    /// The map's settings let the dead wait up to `longest`: their own games ask only then.
+    pub fn dead_wait_up_to(&mut self, longest: Duration) {
+        self.respawn_wait = MATCH_RESPAWN.max(longest + RESPAWN_AFTER);
     }
 
     /// A combat match on `level`: its space, everyone in combat.
     pub fn set_match(&mut self, level: u64) {
+        self.set_match_with(level, barriers_of(level.to_le_bytes()));
+    }
+
+    #[cfg(test)]
+    pub fn stand(&mut self, who: SocketAddr, slot: u16, at: [f32; 3]) {
+        self.bodies.insert(who, (slot, at));
+    }
+
+    /// The same on a level with these barriers.
+    pub fn set_match_with(&mut self, level: u64, barriers: Vec<Barrier>) {
         self.space = level.to_le_bytes();
-        self.barriers = barriers_of(self.space);
+        self.barriers = barriers;
         self.walls.clear();
         self.in_match = true;
         // Load the map's walls now, not at the first DETONATOR.
         let _ = super::walls::of(level);
     }
 
+    /// The breakables of a map file whose scripts run the match. `everywhere`: no lobby, where players fight only in
+    /// their combat area.
+    pub fn set_fixtures(&mut self, level: u64, barriers: Vec<Barrier>, everywhere: bool) {
+        self.set_match_with(level, barriers);
+        self.in_match = everywhere;
+        self.told_barriers = Some(Vec::new());
+    }
+
     /// In combat: the lobby's combat area, or anywhere in a match.
-    fn in_combat(&self, who: &SocketAddr) -> bool {
+    pub fn in_combat(&self, who: &SocketAddr) -> bool {
         self.in_match || self.inside.contains(who)
     }
 
@@ -1193,7 +1299,7 @@ impl Gear {
         let space = self.space;
         let slot = self.slot_of(&from) as u16;
         let owner = self.id_of(&from, slot);
-        let life = weapons().pointer("/ability_properties/smoke/veil_cloud_lifetime").and_then(Value::as_f64).unwrap_or(8.0).clamp(0.5, 60.0);
+        let life = self.table().veil_secs;
         let puffs = (life / VEIL_PUFF_EVERY.as_secs_f64()).ceil().max(1.0) as u32;
         for k in 0..puffs {
             self.veil_mags = self.veil_mags.wrapping_add(1);
@@ -1239,7 +1345,7 @@ impl Gear {
                 let tac = self.tactical.get(&from).copied().unwrap_or(0);
                 let mut slot = [0; 4];
                 slot.copy_from_slice(&d[..4]);
-                self.tac_running.insert(from, (now + tac_overdue(tac), slot));
+                self.tac_running.insert(from, (now + tac_overdue(&self.table(), tac), slot));
             }
             // A respawn gives the tac mod back on the client's own.
             ABILITY_COOLDOWN | PLAYER_RESPAWN => {
@@ -1261,8 +1367,9 @@ impl Gear {
                     // refund followed (logs 2026-11-24 .. 11-27).
                     // A used state only moves a deadline already owed (after
                     // the refund it would owe one that never comes).
-                    let after = if state == MAG_USED { Duration::ZERO } else { lifetime(m.item) };
-                    let due = now + after + cooldown(m.item) + REFUND_OVERDUE_SLACK;
+                    let table = self.table();
+                    let after = if state == MAG_USED { Duration::ZERO } else { lifetime(&table, m.item) };
+                    let due = now + after + cooldown(&table, m.item) + REFUND_OVERDUE_SLACK;
                     if let Some(e) = self.owed_refund.get_mut(&m.thrower) {
                         e.0 = e.0.max(due);
                     } else if state != MAG_USED {
@@ -1338,7 +1445,8 @@ impl Gear {
             best = Some((*mag, t));
         }
         let Some((mag, _)) = best else { return Vec::new() };
-        let health = self.area_health.entry(mag).or_insert(ordnance_health(ITEM_DRONE));
+        let full = self.table().drone_health;
+        let health = self.area_health.entry(mag).or_insert(full);
         *health = (*health - damage).max(0.0);
         let left = *health;
         *self.drone_rays.entry((mag, from)).or_default() += 1;
@@ -1380,7 +1488,7 @@ impl Gear {
 
     /// Whether the level's own walls stand between `a` and `b`.
     fn level_blocked(&self, a: [f32; 3], b: [f32; 3], skip: f32) -> bool {
-        super::walls::of(u64::from_le_bytes(self.space)).is_some_and(|w| w.blocked(a, b, skip))
+        super::walls::doors::for_shots(self.map_walls.as_deref(), u64::from_le_bytes(self.space)).blocked(a, b, skip)
     }
 
     /// Whether level geometry or a standing barrier stands between `a` and `b`
@@ -1388,6 +1496,9 @@ impl Gear {
     fn line_blocked(&self, a: [f32; 3], b: [f32; 3], skip: f32) -> bool {
         if self.level_blocked(a, b, skip) {
             return true;
+        }
+        if let Some(walls) = &self.map_walls {
+            walls.look(LOOKS_A_BARRIER * self.barriers.len());
         }
         self.barriers.iter().any(|bar| {
             let mut target = [0u8; 8];
@@ -1439,12 +1550,28 @@ impl Gear {
     /// (shots), `exp_imm` (explosions, ordnance), `stun_imm`; and
     /// `disable_objectives` keeps its user off the objective.
     pub fn immune(&self, who: &SocketAddr, what: &str) -> bool {
-        self.phased(who) && weapons().pointer(&format!("/ability_properties/wraith/{what}")).and_then(Value::as_bool).unwrap_or(true)
+        if !self.phased(who) {
+            return false;
+        }
+        let phase = self.table().phase;
+        match what {
+            "dmg_imm" => phase.no_shots,
+            "exp_imm" => phase.no_blasts,
+            "stun_imm" => phase.no_stuns,
+            "disable_objectives" => phase.off_objective,
+            _ => true,
+        }
     }
 
-    /// The gear tables in use: a match's (EchoCombat's) or the lobby's.
-    fn weapons_table(&self) -> &'static Value {
-        if self.in_match { combat_weapons() } else { weapons() }
+    /// The gear settings in use: the map's own, else this server's.
+    fn table(&self) -> Arc<GearTable> {
+        self.map_table.clone().unwrap_or_else(weapons)
+    }
+
+    /// The same for hits: without a map's own, a match goes by EchoCombat's.
+    fn hit_table(&self) -> Arc<GearTable> {
+        let servers = || if self.in_match { combat_weapons().clone() } else { weapons() };
+        self.map_table.clone().unwrap_or_else(servers)
     }
 
     /// A stun for `victim` (a player id, else the lobby's training dummy).
@@ -1491,7 +1618,6 @@ impl Gear {
     }
 
     /// A punch stuns only when the puncher is in the combat area.
-    #[cfg(test)]
     pub fn stun_allowed(&self, from: SocketAddr, _d: &[u8]) -> bool {
         self.inside.contains(&from)
     }
@@ -1615,6 +1741,7 @@ impl Gear {
         self.mag_at.retain(|k, _| mags.get(k).is_some_and(|m| m.thrower != who));
         self.bubble_owner.remove(&who);
         self.lives.remove(&who);
+        self.held.remove(&who);
         self.drains.retain(|d| d.who != who);
         self.matrices.retain(|m| m.who != who);
         self.oc_heals.retain(|h| h.who != who);
@@ -1647,7 +1774,7 @@ impl Gear {
             return false;
         }
         match by.filter(|a| *a != victim).and_then(|a| self.teams.get(&a)) {
-            Some(&bt) => bt != vt,
+            Some(&bt) => bt != vt || self.team_damage,
             None => true,
         }
     }
@@ -1659,12 +1786,11 @@ impl Gear {
     /// tracked here, so the parts stand at fixed heights below it. `head` is
     /// where the victim was hit, which with lag compensation is not where they
     /// are now: worked out from there, a blast that hit could do no damage.
-    fn part_damage(&self, head: [f32; 3], at: [f32; 3], falloff: &dyn Fn(f32) -> f32, table: &str) -> (f32, &'static str) {
-        let w = if self.in_match { combat_weapons() } else { weapons() };
-        let mult = |part: &str| w.pointer(&format!("/damage_table/{table}/{part}")).and_then(Value::as_f64).map_or(1.0, |m| m as f32);
+    fn part_damage(&self, head: [f32; 3], at: [f32; 3], falloff: &dyn Fn(f32) -> f32, parts: Parts) -> (f32, &'static str) {
         BODY_PARTS
             .iter()
-            .map(|(part, drop)| (falloff(dist(at, [head[0], head[1] - drop, head[2]])) * mult(part), *part))
+            .zip([parts.head, parts.arm, parts.torso, parts.leg])
+            .map(|((part, drop), times)| (falloff(dist(at, [head[0], head[1] - drop, head[2]])) * times, *part))
             .fold((0.0, "torso"), |best, x| if x.0 > best.0 { x } else { best })
     }
 
@@ -1754,28 +1880,16 @@ impl Gear {
     /// A shot's heat on its shooter's gun (the weapon told by its damage, as
     /// `multiplier` does; a COMET's charged damage is SCOUT's).
     fn heat_shot(&mut self, from: SocketAddr, damage: f32, now: Instant) {
-        let w = weapons();
-        let props = w.get("weapon_properties").and_then(Value::as_object);
-        let weapon = props
-            .and_then(|m| m.iter().find(|(_, v)| v.get("projectile_damage").and_then(Value::as_f64).is_some_and(|p| (p as f32 - damage).abs() < 0.01)).map(|(k, _)| k.clone()))
-            .unwrap_or_else(|| "scout".to_owned());
-        let wp = |k: &str, def: f64| w.pointer(&format!("/weapon_properties/{weapon}/{k}")).and_then(Value::as_f64).unwrap_or(def) as f32;
-        // Native (social lobby recording 2026-11-16, every gun): each shot
-        // adds `heat_per_shot`, except a burst gun's burst adds two of them
-        // (RIFLE: 4 shots, +0.055); after `heat_cooldown_delay` it cools at
-        // `heat_cooling_rate` (RIFLE 0.522 -> 0.316 in 1 s, drone gun 0.3/s).
-        // Ours cooled at `heat_venting_rate`, three to four times faster:
-        // only PULSAR, firing inside its delay, ever reached an overheat.
-        let per_shot = wp("heat_per_shot", 10.0) * 2.0 / wp("fire_count", 2.0).max(2.0);
+        let gun = self.table().heat_of(damage);
         let h = self.heat.entry(from).or_default();
-        h.cooling = wp("heat_cooling_rate", 20.0) / 100.0;
-        h.venting = wp("heat_overheat_venting_rate", 40.0) / 100.0;
-        h.vent_rate = wp("heat_venting_rate", 60.0) / 100.0;
-        h.delay = Duration::from_secs_f32(wp("heat_cooldown_delay", 1.0).clamp(0.0, 10.0));
+        h.cooling = gun.cooling;
+        h.venting = gun.overheat_venting;
+        h.vent_rate = gun.venting;
+        h.delay = gun.delay;
         h.last_shot = Some(now);
         h.last_tick = now;
         if !h.overheated {
-            h.level = (h.level + per_shot / 100.0).min(1.0);
+            h.level = (h.level + gun.per_shot).min(1.0);
             if h.level >= 1.0 {
                 h.overheated = true;
             }
@@ -1907,10 +2021,10 @@ impl Gear {
     /// it (enforce mode). The damage capped at the most any gun does.
     fn check_shot(&mut self, from: SocketAddr, d: &[u8], now: Instant) -> Option<Vec<u8>> {
         use super::checks::{Flag, Mode, mode};
-        let w = if self.in_match { combat_weapons() } else { weapons() };
+        let w = self.hit_table();
         let damage = f32_at(d, 48);
-        let in_rate = self.checks.fired(w, from, d[0], damage, now);
-        let most = super::checks::most_damage(w, 0);
+        let in_rate = self.checks.fired(&w, from, d[0], damage, now);
+        let most = super::checks::most_damage(&w, 0);
         let mut d = d.to_vec();
         if !damage.is_finite() || damage > most + 0.01 {
             self.checks.flag(from, Flag::Damage, &format!("a shot claiming {damage} damage (most {most})"));
@@ -1929,9 +2043,8 @@ impl Gear {
         if mode() == Mode::Off {
             return d;
         }
-        let w = if self.in_match { combat_weapons() } else { weapons() };
         let gun = u64::from_le_bytes(arr8(&d, 0));
-        let most = super::checks::most_damage(w, gun);
+        let most = super::checks::most_damage(&self.hit_table(), gun);
         let base = f32_at(&d, 44);
         if !base.is_finite() || base > most + 0.01 {
             self.checks.flag(from, Flag::Damage, &format!("a hit claiming {base} damage (its gun's most {most})"));
@@ -1950,10 +2063,9 @@ impl Gear {
         if mode() == Mode::Off {
             return true;
         }
-        let w = if self.in_match { combat_weapons() } else { weapons() };
         // A drone's shots come from the drone's own aim, not the thrower's:
         // only hand guns are checked.
-        if !super::checks::hand_gun(w, gun) {
+        if !super::checks::hand_gun(&self.hit_table(), gun) {
             return true;
         }
         let Some(&(_, head)) = self.bodies.get(&victim) else { return true };
@@ -1995,8 +2107,8 @@ impl Gear {
         if !self.boosted.get(&shooter).is_some_and(|t| *t > now) || self.links.contains_key(&shooter) {
             return 0.0;
         }
-        let b = |k: &str, def: f64| weapons().pointer(&format!("/ability_properties/buff/{k}")).and_then(Value::as_f64).unwrap_or(def) as f32;
-        if part == 5 { b("damage_bonus_head", 2.0) } else { b("damage_bonus_body", 1.0) }
+        let boost = self.table().overcharge;
+        if part == 5 { boost.bonus_head } else { boost.bonus_body }
     }
 
     /// A client's `DamageableDamageDealt`: `[space 8][target id 8][amount f32]
@@ -2037,9 +2149,10 @@ impl Gear {
             return;
         }
         let link = (2_000_000..3_000_000).contains(&m) || (4_000_000..5_000_000).contains(&m);
+        let boost = self.table().overcharge;
         // This use of the user's: its start (a use marker, else the first
         // link once the last use is over).
-        let fresh = |t: &Instant| now.saturating_duration_since(*t) > overcharge_duration() + Duration::from_secs(1);
+        let fresh = |t: &Instant| now.saturating_duration_since(*t) > boost.lasts + Duration::from_secs(1);
         if self.oc_use.get(&from).is_none_or(fresh) {
             self.oc_use.insert(from, now);
         }
@@ -2051,7 +2164,7 @@ impl Gear {
             // one kept for the teammate, two users linking the same one took
             // turns starting it again, and that teammate could not be killed.
             if self.link_use.get(&(target, from)).is_none_or(|(start, _)| *start != use_start) {
-                self.link_use.insert((target, from), (use_start, now + cheat_death()));
+                self.link_use.insert((target, from), (use_start, now + boost.cheat_death));
             }
             let ends = self.link_ends(target).unwrap_or(now);
             debug!(%from, %target, cheat_death = ?ends.saturating_duration_since(now), "OVERCHARGE linked: damage cut, cannot die");
@@ -2060,7 +2173,7 @@ impl Gear {
         } else {
             debug!(%from, "OVERCHARGE use marker");
         }
-        self.boosted.insert(target, now + overcharge_duration());
+        self.boosted.insert(target, now + boost.lasts);
     }
 
     /// When the last of `target`'s cheat deaths ends.
@@ -2092,20 +2205,15 @@ impl Gear {
             v.push((anyone, out(To::All, COMPONENT_EVENT, &ev)));
             v.push((anyone, out(To::All, COMPONENT_EVENT, &ev)));
         }
-        let pillar = |b: &Barrier| u64::from_le_bytes(b.space) == super::msg::LEVEL_FISSION_CLIMAX;
-        let (pillars, all): (Vec<Barrier>, Vec<Barrier>) = self.barriers.iter().partition(|b| pillar(b));
-        let target = |b: &Barrier| {
-            let mut t = [0u8; 8];
-            t[..2].copy_from_slice(&b.pool.to_le_bytes());
-            t[4] = 1;
-            t
-        };
+        let (pillars, all): (Vec<Barrier>, Vec<Barrier>) = self.barriers.iter().partition(|b| b.pillar);
         for b in &all {
             v.push((anyone, out(To::All, COMPONENT_EVENT, &barrier_event(b.handle))));
         }
         for b in all.iter().chain(&pillars) {
-            self.area_health.insert(target(b), b.max);
-            v.push((anyone, self.deal_in(b.space, target(b), b.max)));
+            if self.area_health.insert(b.target(), b.max).is_some_and(|h| h <= 0.0) {
+                self.tell_barrier(b.handle, anyone, Told::Respawned);
+            }
+            v.push((anyone, self.deal_in(b.space, b.target(), b.max)));
         }
         let echo = self.clock() + RESPAWN_ECHO_AFTER;
         for b in &all {
@@ -2123,12 +2231,8 @@ impl Gear {
 
     /// The barriers that are down now (their net handles).
     pub fn barriers_down(&self) -> Vec<u16> {
-        let mut v: Vec<u16> = self
-            .area_health
-            .iter()
-            .filter(|(t, h)| **h <= 0.0 && t[4..8] == HANDLE_KIND)
-            .filter_map(|(t, _)| self.barrier(*t).filter(|b| b.space == self.space).map(|b| b.handle))
-            .collect();
+        let broken = |b: &&Barrier| !b.pillar && self.area_health.get(&b.target()).is_some_and(|h| *h <= 0.0);
+        let mut v: Vec<u16> = self.barriers.iter().filter(broken).map(|b| b.handle).collect();
         v.sort_unstable();
         v.dedup();
         v
@@ -2137,19 +2241,15 @@ impl Gear {
     /// The Fission pillar a hit at `at` landed on (its centre within
     /// `PILLAR_REACH`), with its target in the climax space.
     fn pillar_near(&self, at: [f32; 3]) -> Option<(Barrier, [u8; 8])> {
-        let climax = super::msg::LEVEL_FISSION_CLIMAX.to_le_bytes();
         let b = self
             .barriers
             .iter()
-            .filter(|b| b.space == climax)
+            .filter(|b| b.pillar)
             .map(|b| (dist(b.pos, at), b))
             .filter(|(d, _)| *d <= PILLAR_REACH)
             .min_by(|a, b| a.0.total_cmp(&b.0))?
             .1;
-        let mut target = [0u8; 8];
-        target[..2].copy_from_slice(&b.pool.to_le_bytes());
-        target[4] = 1;
-        Some((*b, target))
+        Some((*b, b.target()))
     }
 
     fn barrier(&self, target: [u8; 8]) -> Option<Barrier> {
@@ -2183,7 +2283,7 @@ impl Gear {
     /// (exactly 30 s in the Gauss and Dyson recordings). A broken one takes no
     /// more.
     fn hit_barrier(&mut self, from: SocketAddr, known: Option<Barrier>, target: [u8; 8], amount: f32, now: Instant) -> Vec<Out> {
-        if let Some(b) = known.filter(|b| u64::from_le_bytes(b.space) == super::msg::LEVEL_FISSION_CLIMAX) {
+        if let Some(b) = known.filter(|b| b.pillar) {
             return self.hit_pillar(from, b, target, amount, now);
         }
         let space = known.map_or(self.space, |b| b.space);
@@ -2195,12 +2295,16 @@ impl Gear {
         *health = (*health - amount).max(0.0);
         let left = *health;
         let v = vec![self.deal_in(space, target, left)];
+        if let Some(b) = known {
+            self.tell_barrier(b.handle, from, Told::Damaged);
+        }
         if left > 0.0 {
             debug!(%from, barrier = %hex8(target), amount, left, "barrier hit");
             return v;
         }
         debug!(%from, barrier = %hex8(target), "barrier destroyed");
         if let Some(b) = known {
+            self.tell_barrier(b.handle, from, Told::Killed);
             let ev = barrier_event(b.handle);
             let zero = self.deal_in(space, target, 0.0);
             self.later.push((now + break_event_after(), from, out(To::All, COMPONENT_EVENT, &ev)));
@@ -2213,6 +2317,84 @@ impl Gear {
         v
     }
 
+    fn tell_barrier(&mut self, handle: u16, by: SocketAddr, what: Told) {
+        if let Some(told) = self.told_barriers.as_mut().filter(|t| t.len() < MOST_TOLD) {
+            told.push((handle, by, what));
+        }
+    }
+
+    /// Whole again: native's respawn event and full health, for everyone.
+    fn bring_back(&mut self, target: [u8; 8], b: Barrier, now: Instant) -> [Out; 2] {
+        debug!(barrier = %hex8(target), "barrier respawned");
+        let anyone = SocketAddr::from(([0, 0, 0, 0], 0));
+        self.area_health.insert(target, b.max);
+        self.tell_barrier(b.handle, anyone, Told::Respawned);
+        let event = out(To::All, COMPONENT_EVENT, &barrier_event(b.handle));
+        self.later.push((now + RESPAWN_ECHO_AFTER, anyone, event.clone()));
+        [event, self.deal_in(b.space, target, b.max)]
+    }
+
+    fn barrier_at(&self, handle: u16) -> Option<Barrier> {
+        self.barriers.iter().find(|b| b.handle == handle).copied()
+    }
+
+    /// The health of the breakable with this handle, and the most it can have.
+    pub fn barrier_life(&self, handle: u16) -> Option<(f32, f32)> {
+        let b = self.barrier_at(handle)?;
+        Some((self.area_health.get(&b.target()).copied().unwrap_or(b.max), b.max))
+    }
+
+    /// One more break or return by a script, if there is one left in this second.
+    fn take_script_turn(&mut self) -> Option<()> {
+        let now = self.clock();
+        let (since, turns) = self.script_turns.get_or_insert((now, 0));
+        if now.saturating_duration_since(*since) >= Duration::from_secs(1) {
+            (*since, *turns) = (now, 0);
+        }
+        if *turns >= SCRIPT_TURNS_A_SECOND {
+            return None;
+        }
+        *turns += 1;
+        Some(())
+    }
+
+    /// A script sets a breakable's health: at 0 it breaks, above 0 a broken one is back. None: too often, nothing happens.
+    pub fn script_barrier_health(&mut self, handle: u16, health: f32) -> Option<Vec<Out>> {
+        let (Some(b), Some((current, max))) = (self.barrier_at(handle), self.barrier_life(handle)) else { return Some(Vec::new()) };
+        let target = b.target();
+        if health.is_nan() || health <= 0.0 {
+            if current <= 0.0 {
+                return Some(Vec::new());
+            }
+            self.take_script_turn()?;
+            return Some(self.hit_barrier(SocketAddr::from(([0, 0, 0, 0], 0)), Some(b), target, current, self.clock()));
+        }
+        let mut v = if current <= 0.0 && !b.pillar { self.script_barrier_back(handle, false)? } else { Vec::new() };
+        let health = health.min(max);
+        self.area_health.insert(target, health);
+        v.push(self.deal_in(b.space, target, health));
+        Some(v)
+    }
+
+    /// A script brings a breakable back, or with `hold` keeps a broken one away until it says so. None: too often,
+    /// nothing happens.
+    pub fn script_barrier_back(&mut self, handle: u16, hold: bool) -> Option<Vec<Out>> {
+        let (Some(b), Some((current, max))) = (self.barrier_at(handle), self.barrier_life(handle)) else { return Some(Vec::new()) };
+        let target = b.target();
+        if current > 0.0 || b.pillar {
+            if hold {
+                return Some(Vec::new());
+            }
+            self.area_health.insert(target, max);
+            return Some(vec![self.deal_in(b.space, target, max)]);
+        }
+        if !hold {
+            self.take_script_turn()?;
+        }
+        self.respawns.retain(|r| r.1 != target);
+        Some(if hold { Vec::new() } else { self.bring_back(target, b, self.clock()).into() })
+    }
+
     /// A hit on one of Fission's end-game pillars (`PILLAR_EVENT`).
     fn hit_pillar(&mut self, from: SocketAddr, b: Barrier, target: [u8; 8], amount: f32, now: Instant) -> Vec<Out> {
         if amount <= 0.0 {
@@ -2222,6 +2404,11 @@ impl Gear {
         *health = (*health - amount).max(0.0);
         let left = *health;
         let mut v = vec![self.deal_in(b.space, target, left)];
+        if self.told_barriers.is_some() {
+            // The pillar's own script raises and lowers it.
+            self.tell_barrier(b.handle, from, Told::Damaged);
+            return v;
+        }
         if left <= b.max - PILLAR_RAISE_DAMAGE && !self.pillars_up.iter().any(|(_, t, _)| *t == target) {
             debug!(%from, pillar = b.handle, left, "pillar raised");
             let ev = pillar_event(b.handle);
@@ -2235,11 +2422,9 @@ impl Gear {
     /// An explosion's reach into the barriers: native (Dyson's dets) sends each
     /// one it reaches its `DealDamage`, then `ExplosionPlayerDamage` with no
     /// victim at the barrier's point nearest the blast, the break a frame later
-    /// as for bullets. `table` is the damage table's entry (its `barrier`
-    /// multiplier: det 2.15, rocket 2), `damage` the blast's at a distance.
-    fn splash_barriers(&mut self, from: SocketAddr, kind: [u8; 8], id: [u8; 8], at: [f32; 3], reach: f32, table: &str, damage: &dyn Fn(f32) -> f32, now: Instant) -> Vec<Out> {
-        let w = if self.in_match { combat_weapons() } else { weapons() };
-        let scale = w.pointer(&format!("/damage_table/{table}/barrier")).and_then(Value::as_f64).unwrap_or(1.0) as f32;
+    /// as for bullets. `scale` is the damage table's `barrier` multiplier
+    /// (det 2.15, rocket 2), `damage` the blast's at a distance.
+    fn splash_barriers(&mut self, from: SocketAddr, kind: [u8; 8], id: [u8; 8], at: [f32; 3], reach: f32, scale: f32, damage: &dyn Fn(f32) -> f32, now: Instant) -> Vec<Out> {
         if scale <= 0.0 {
             return Vec::new();
         }
@@ -2251,16 +2436,14 @@ impl Gear {
         hit.sort_by(|a, b| a.2.total_cmp(&b.2));
         let mut v = Vec::new();
         for (b, p, d) in hit {
-            let mut target = [0u8; 8];
-            target[..2].copy_from_slice(&b.pool.to_le_bytes());
-            target[4] = 1;
+            let target = b.target();
             if self.area_health.get(&target).is_some_and(|h| *h <= 0.0) {
                 continue;
             }
             // Fission's climax barriers (their own space) take a blast as
             // anything else does: native, a METEOR's blast took 40 off one,
             // not the barrier multiplier's 80.
-            let amount = damage(d) * if b.space == self.space { scale } else { 1.0 };
+            let amount = damage(d) * if b.pillar { 1.0 } else { scale };
             if amount <= 0.0 {
                 continue;
             }
@@ -2269,7 +2452,7 @@ impl Gear {
             // Native Fission 2026-12-08: the level's space, a climax
             // pillar's too (its `DealDamage` is in the climax's), at the
             // pillar's own point.
-            let p = if u64::from_le_bytes(b.space) == super::msg::LEVEL_FISSION_CLIMAX { [b.pos[0], b.pos[1] - PILLAR_BLAST_DROP, b.pos[2]] } else { p };
+            let p = if b.pillar { [b.pos[0], b.pos[1] - PILLAR_BLAST_DROP, b.pos[2]] } else { p };
             v.push(out(To::All, EXPLOSION_PLAYER_DAMAGE, &player_damage(&self.space, kind, p, NO_PLAYER, id)));
         }
         // ENERGY BARRIER walls (native Fission: the wall's DealDamage, then
@@ -2303,7 +2486,7 @@ impl Gear {
         let q = [f32_at(d, 0), f32_at(d, 4), f32_at(d, 8), f32_at(d, 12)];
         let norm = q.iter().map(|x| x * x).sum::<f32>().sqrt();
         let rot = if norm > 0.5 && norm.is_finite() { q.map(|x| x / norm) } else { [0.0, 0.0, 0.0, 1.0] };
-        let bar = Barrier { space, pool: 0, handle: 0, max: WALL_HEALTH, respawn: 0.0, pos: f3(d, 16), rot, half: WALL_BOX, off_z: 0.0 };
+        let bar = Barrier { space, pool: 0, handle: 0, max: WALL_HEALTH, respawn: 0.0, pos: f3(d, 16), rot, half: WALL_BOX, off_z: 0.0, pillar: false };
         debug!(%from, wall = %hex8(actor), "ENERGY BARRIER wall up");
         self.walls.insert(actor, (bar, from));
         self.area_health.insert(actor, WALL_HEALTH);
@@ -2333,17 +2516,50 @@ impl Gear {
         v
     }
 
-    fn hurt(&mut self, who: SocketAddr, amount: f32, kind: u32, pos: [f32; 3], cause: [u8; 8], by: Option<SocketAddr>) -> Vec<Out> {
+    /// `d`: a `PLAYER_RESPAWN`, which goes out to all as it is.
+    fn respawn(&mut self, who: SocketAddr, d: &[u8]) -> Vec<Out> {
+        self.bubble_owner.insert(who, arr8(d, 0));
+        let life = self.lives.entry(who).or_default();
+        life.health = FULL_HEALTH;
+        life.core = FULL_CORE;
+        life.dead = false;
+        life.died_at = None;
+        // Native: the respawn broadcast keeps the killing hit's record.
+        life.lost_at = None;
+        life.regen_at = None;
+        let life = *life;
+        self.mark_respawned(who, self.clock());
+        self.tell(who, Told::Respawned);
+        debug!(%who, "player respawned");
+        // The row their hits go on. Under another handle, their dead row
+        // stayed in every later health list.
+        let asked = d.get(8..12).map(|b| u32::from_le_bytes(b.try_into().expect("4")));
+        let known = self.bodies.contains_key(&who) || self.slots.contains_key(&who);
+        let slot = if known { self.slot_of(&who) } else { asked.unwrap_or(self.slot_of(&who)) };
+        if let Some(a) = asked.filter(|a| *a != slot) {
+            self.health_rows.remove(&a);
+        }
+        vec![out(To::All, PLAYER_RESPAWN, d), out(To::All, HEALTH_BROADCAST, &health_body(arr8(d, 0), slot, &life, false))]
+    }
+
+    fn tell(&mut self, who: SocketAddr, what: Told) {
+        if self.told.len() < MOST_TOLD {
+            self.told.push((who, what));
+        }
+    }
+
+    pub(super) fn hurt(&mut self, who: SocketAddr, amount: f32, kind: u32, pos: [f32; 3], cause: [u8; 8], by: Option<SocketAddr>) -> Vec<Out> {
         let dir = self.shot_dir.take().unwrap_or([0.0; 3]);
         // The id is the same for every player; a client's own messages only confirm it.
         let owner = self.bubble_owner.get(&who).copied().unwrap_or(DAMAGEABLE);
         let slot = self.slot_of(&who);
         let killer = by.map_or(slot, |a| self.slot_of(&a));
-        if !self.may_hurt(by, who) {
+        let blast = matches!(kind, HURT_EXPLOSION | HURT_ORDNANCE);
+        let team_shot = self.team_shots && !blast && self.teams.get(&who).is_some_and(|t| *t <= 1);
+        if !team_shot && !self.may_hurt(by, who) {
             self.tally.entry(who).or_default().dropped_team += 1;
             return Vec::new();
         }
-        let blast = matches!(kind, HURT_EXPLOSION | HURT_ORDNANCE);
         if self.immune(&who, if blast { "exp_imm" } else { "dmg_imm" }) {
             self.tally.entry(who).or_default().dropped_immune += 1;
             return Vec::new();
@@ -2372,6 +2588,7 @@ impl Gear {
         life.health = (life.health - off_shield).max(0.0);
         life.core = (life.core - off_core).max(0.0);
         let landed = off_shield + off_core;
+        let shield_gone = off_shield > 0.0 && life.health <= 0.0;
         let died = life.core <= 0.0;
         life.hurt = Some((kind, pos, cause, dir));
         life.by = killer;
@@ -2389,6 +2606,13 @@ impl Gear {
             v.push(out(To::All, PLAYER_KILLED, &[owner.as_slice(), &cause, &slot.to_le_bytes(), &killer.to_le_bytes()].concat()));
         }
         let life = *life;
+        self.tell(who, Told::Damaged);
+        if shield_gone {
+            self.tell(who, Told::ShieldGone);
+        }
+        if died {
+            self.tell(who, Told::Killed);
+        }
         let t = self.tally.entry(who).or_default();
         t.damage_taken += landed;
         t.deaths += u32::from(died);
@@ -2548,16 +2772,14 @@ impl Gear {
             HEAL_BUBBLE_ACTIVATE if d.len() >= 16 && arr8(d, 8) == OVERCHARGE_BUBBLE => {
                 // OVERCHARGE: self-damage every tick for its duration (native:
                 // 112, 107, ... one health broadcast a second, 9 of them).
-                let b = |k: &str, def: f64| weapons().pointer(&format!("/ability_properties/buff/{k}")).and_then(Value::as_f64).unwrap_or(def) as f32;
-                let every = b("self_damage_tick_seconds", 1.0).max(0.1);
-                let left = ((b("dr_duration", 10.0) / every).ceil() as u32).saturating_sub(1);
+                let boost = self.table().overcharge;
                 self.drains.retain(|x| x.who != from);
-                self.drains.push(Drain { who: from, owner: arr8(d, 0), next: now + Duration::from_secs_f32(every), left });
-                self.boosted.insert(from, now + overcharge_duration());
+                self.drains.push(Drain { who: from, owner: arr8(d, 0), next: now + boost.drain_every, left: boost.drains });
+                self.boosted.insert(from, now + boost.lasts);
                 self.oc_heals.retain(|h| h.who != from);
                 self.oc_linked.retain(|_, u| *u != from);
-                self.oc_heals.push(OcHeal { who: from, until: now + overcharge_duration(), last: now, given: HashMap::new() });
-                debug!(%from, ticks = left, "OVERCHARGE on");
+                self.oc_heals.push(OcHeal { who: from, until: now + boost.lasts, last: now, given: HashMap::new() });
+                debug!(%from, ticks = boost.drains, "OVERCHARGE on");
                 vec![out(To::Others, ty, d)]
             }
             FIRE_GUN => {
@@ -2598,7 +2820,7 @@ impl Gear {
             HEAL_BUBBLE_ACTIVATE if d.len() >= 16 && arr8(d, 8) == REPAIR_BUBBLE => {
                 // Native heals everyone in it a little each frame (114 over
                 // 12 s: about 9.5 a second) and broadcasts their health.
-                let secs = heal_setting("heal_duration", 12.0).max(0.1);
+                let secs = self.table().matrix_secs;
                 self.matrices.retain(|m| m.who != from);
                 self.matrices.push(Matrix { who: from, until: now + Duration::from_secs_f32(secs), last: now });
                 self.tally.entry(from).or_default().repair_matrices += 1;
@@ -2616,29 +2838,10 @@ impl Gear {
                 debug!(%from, "respawn ask from a player who is not dead: dropped (already respawned)");
                 Vec::new()
             }
-            PLAYER_RESPAWN if d.len() >= 8 => {
-                self.bubble_owner.insert(from, arr8(d, 0));
-                let life = self.lives.entry(from).or_default();
-                life.health = FULL_HEALTH;
-                life.core = FULL_CORE;
-                life.dead = false;
-                life.died_at = None;
-                // Native: the respawn broadcast keeps the killing hit's record.
-                life.lost_at = None;
-                life.regen_at = None;
-                let life = *life;
-                self.mark_respawned(from, self.clock());
-                debug!(%from, "player respawned");
-                // The row their hits go on. Under another handle, their dead row
-                // stayed in every later health list.
-                let asked = d.get(8..12).map(|b| u32::from_le_bytes(b.try_into().expect("4")));
-                let known = self.bodies.contains_key(&from) || self.slots.contains_key(&from);
-                let slot = if known { self.slot_of(&from) } else { asked.unwrap_or(self.slot_of(&from)) };
-                if let Some(a) = asked.filter(|a| *a != slot) {
-                    self.health_rows.remove(&a);
-                }
-                vec![out(To::All, ty, d), out(To::All, HEALTH_BROADCAST, &health_body(arr8(d, 0), slot, &life, false))]
-            }
+            // Their game asks only once and shows the closed helmet until it is
+            // answered: `script_respawn` is the answer.
+            PLAYER_RESPAWN if self.held.contains(&from) && !self.alive(from) => Vec::new(),
+            PLAYER_RESPAWN if d.len() >= 8 => self.respawn(from, d),
             PLAYER_RESPAWN_COMPLETE => vec![out(To::Others, ty, d)],
             DEPOSIT_MAGAZINE if d.len() == 16 => {
                 debug!(%from, mag = %hex8(arr8(d, 8)), "ordnance put back");
@@ -2665,7 +2868,7 @@ impl Gear {
             // phased from on to off (or its duration, if off never comes).
             ABILITY_ACTIVATE if d.len() == 8 && self.tactical.get(&from) == Some(&TAC_WRAITH) => {
                 if d[4..8] != [0; 4] {
-                    let secs = wraith_setting("duration", 10.0).max(0.1) + WRAITH_SLACK;
+                    let secs = self.table().phase.secs + WRAITH_SLACK;
                     self.phased.insert(from, now + Duration::from_secs_f32(secs));
                     self.tally.entry(from).or_default().phase_shifts += 1;
                     debug!(%from, "PHASE SHIFT on");
@@ -2688,12 +2891,12 @@ impl Gear {
                 let at = f3(d, 20);
                 let target = arr8(d, 32);
                 let part = u64::from(d[48]);
-                let table = if self.in_match { combat_weapons() } else { weapons() };
-                let mut marker = tracked_damage(table, &space, d);
+                let mut marker = tracked_damage(&self.hit_table(), &space, d);
                 let amount = f32::from_le_bytes(marker[16..20].try_into().expect("4")) + self.overcharge_bonus(from, part, now);
                 marker[16..20].copy_from_slice(&amount.to_le_bytes());
                 if d[40..44] == WAR_ROOM_SPACE[..4] {
-                    return vec![out(To::Sender, TRACKED_DAMAGE, &tracked_damage(combat_weapons(), &WAR_ROOM_SPACE, d))];
+                    let table = self.map_table.as_ref().unwrap_or_else(|| combat_weapons());
+                    return vec![out(To::Sender, TRACKED_DAMAGE, &tracked_damage(table, &WAR_ROOM_SPACE, d))];
                 }
                 // In a match native marks nothing itself: the shooter's client does.
                 let mark = !self.in_match;
@@ -2732,7 +2935,7 @@ impl Gear {
                     // 40). The barrier one (x0.5, a blaster's cone x0) left
                     // them barely moving.
                     let plain = f32_at(d, 44) + self.overcharge_bonus(from, part, now);
-                    if let Some(b) = known.filter(|b| u64::from_le_bytes(b.space) == super::msg::LEVEL_FISSION_CLIMAX) {
+                    if let Some(b) = known.filter(|b| b.pillar) {
                         return self.hit_barrier(from, Some(b), target, plain, now);
                     }
                     // They live in the climax sublevel's space, but a hit on
@@ -2774,7 +2977,8 @@ impl Gear {
                         debug!(%from, mag = %hex8(target), "ARC MINE shot");
                         self.mines[i].shot_at.get_or_insert(now);
                     }
-                    let health = self.area_health.entry(target).or_insert(ordnance_health(item));
+                    let full = if item == ITEM_DRONE { self.table().drone_health } else { ORDNANCE_HEALTH };
+                    let health = self.area_health.entry(target).or_insert(full);
                     let was = *health;
                     *health = (*health - amount).max(0.0);
                     let left = *health;
@@ -2799,21 +3003,21 @@ impl Gear {
                 let kind = arr8(d, 8);
                 let at = f3(d, 16);
                 let id = arr8(d, 32);
-                let wp = |w: &str, k: &str, def: f64| weapons().pointer(&format!("/weapon_properties/{w}/{k}")).and_then(Value::as_f64).unwrap_or(def) as f32;
+                let (rocket_blast, comet_blast) = (self.table().rocket, self.table().comet);
                 // METEOR and COMET explode with the same kind; the shot says which.
                 let shot = self.shots.remove(&id);
                 let comet = shot.is_some_and(|(gun, _)| gun == GUN_SCOUT);
-                let own_scale = wp("rocket_aoe", "owner_damage_modifier", 0.5);
+                let own_scale = rocket_blast.own_scale;
                 // (radius, damage at distance d, marker)
                 let (radius, mark, damage): (f32, [u8; 8], Box<dyn Fn(f32) -> f32>) = if comet {
-                    let (lo, hi) = (wp("scout", "projectile_damage_min", 30.0), wp("scout", "projectile_damage_max", 60.0));
+                    let (lo, hi) = (comet_blast.shot_min, comet_blast.shot_max);
                     let charge = shot.map_or(0.0, |(_, p)| ((p - lo) / (hi - lo).max(0.01)).clamp(0.0, 1.0));
-                    let r = wp("scout_aoe", "min_charge_explosion_radius", 0.6) * (1.0 + (wp("scout_aoe", "full_charge_explosion_radius_ratio", 1.5) - 1.0) * charge);
-                    let top = wp("scout_aoe", "min_charge_explosion_damage", 7.0) + (wp("scout_aoe", "max_charge_explosion_damage", 21.0) - wp("scout_aoe", "min_charge_explosion_damage", 7.0)) * charge;
-                    let least = wp("scout_aoe", "min_explosion_damage", 1.0);
+                    let r = comet_blast.radius * (1.0 + (comet_blast.charged_radius_ratio - 1.0) * charge);
+                    let top = comet_blast.damage + (comet_blast.charged_damage - comet_blast.damage) * charge;
+                    let least = comet_blast.least_damage;
                     (r, MARK_SCOUT, Box::new(move |dd: f32| (top * (1.0 - dd / (r + BODY_RADIUS))).max(least)))
                 } else if kind == EX_ROCKET {
-                    let (far, near, full) = (wp("rocket_aoe", "explosion_radius_far", 1.75), wp("rocket_aoe", "explosion_radius_near", 1.0), wp("rocket_aoe", "explosion_damage", 40.0));
+                    let (far, near, full) = (rocket_blast.far, rocket_blast.near, rocket_blast.damage);
                     // Native: t = clamp((d - near) / (far - near)), damage =
                     // near_dmg (1 - t^e) + far_dmg t^e. The level gives far_dmg 0
                     // and e 1 unless its data says otherwise (not in the binaries).
@@ -2831,8 +3035,9 @@ impl Gear {
                 let (mut v, hits) = self.explode_on(kind, id, at, radius, from, body);
                 // Rockets break barriers too (rocket_aoe's barrier 2); COMET's
                 // blast does not (scout_aoe's 0).
-                let table = if comet { "scout_aoe" } else { "rocket_aoe" };
-                let walls = self.splash_barriers(from, kind, id, at, radius + BODY_RADIUS, table, &*damage, now);
+                let table = self.hit_table();
+                let parts = if comet { table.comet.parts } else { table.rocket.parts };
+                let walls = self.splash_barriers(from, kind, id, at, radius + BODY_RADIUS, parts.barrier, &*damage, now);
                 // Splash that deals damage (not an unknown blast's 0) takes mines down.
                 if damage(0.0) > 0.0 {
                     v.extend(self.blast_mines(from, at, radius, &*damage, now));
@@ -2844,18 +3049,18 @@ impl Gear {
                 for (_, pos, dd, who, code) in hits {
                     let own = who == Some(from);
                     let base = match who {
-                        Some(_) if !comet => self.part_damage(head_of(pos), at, &|d: f32| damage((d - ROCKET_PART_RADIUS).max(0.0)), table).0,
+                        Some(_) if !comet => self.part_damage(head_of(pos), at, &|d: f32| damage((d - ROCKET_PART_RADIUS).max(0.0)), parts).0,
                         // A dummy part in a COMET blast's radius takes its
                         // whole splash, 21 at the shot's full 60 and in step
                         // with the shot's damage (native: 10.5 off a 30, 10.913
                         // off a 31.18, at 0.41-0.59 m); one only grazed, the
                         // least (1 at 0.81 m).
                         None if comet => {
-                            let shot_damage = shot.map_or(wp("scout", "projectile_damage_min", 30.0), |(_, p)| p);
+                            let shot_damage = shot.map_or(comet_blast.shot_min, |(_, p)| p);
                             if dd + DUMMY_PART_RADIUS <= radius {
-                                wp("scout_aoe", "max_charge_explosion_damage", 21.0) * shot_damage / wp("scout", "projectile_damage_max", 60.0).max(0.01)
+                                comet_blast.charged_damage * shot_damage / comet_blast.shot_max.max(0.01)
                             } else {
-                                wp("scout_aoe", "min_explosion_damage", 1.0)
+                                comet_blast.least_damage
                             }
                         }
                         _ => damage(dd),
@@ -2884,13 +3089,14 @@ impl Gear {
                 if arr8(d, 24) == ITEM_ARC {
                     let cool = [arr8(d, 0), COOLDOWN_TAIL].concat();
                     v.push(out(To::All, COOLDOWN_ACTIVE, &cool));
-                    self.later.push((now + cooldown(ITEM_ARC), from, out(To::All, COOLDOWN_REFUND, &cool)));
+                    self.later.push((now + self.table().cooldowns.arc, from, out(To::All, COOLDOWN_REFUND, &cool)));
                 }
                 v
             }
             MAGAZINE_STATE if d.len() == 24 => {
                 let (id, state) = (arr8(d, 8), arr8(d, 16));
                 debug!(%from, mag = %hex8(id), state = %hex8(state), known = self.mags.contains_key(&id), "ordnance state");
+                let table = self.table();
                 let mut v = vec![out(To::Others, ty, d)];
                 // ARC MINE: its client's thrown state says it is armed
                 // (`arming_length` after it let go); from now an enemy near
@@ -2922,7 +3128,8 @@ impl Gear {
                         // for a det stuck to a surface.
                         // One blast event, at the nearest victim: one per victim
                         // drew several blasts.
-                        let radius = weapons().pointer("/grenade_properties/det/radius").and_then(Value::as_f64).unwrap_or(DET_RADIUS) as f32;
+                        let radius = table.det_radius.unwrap_or(DET_RADIUS);
+                        let parts = self.hit_table().det_parts;
                         let (mut o, mut hits) = self.explode_on(EX_DET, id, at, radius, thrower, DET_PART_RADIUS);
                         // Where the blast went off, as the server knows it:
                         // the DET's last position report, how old it is, and
@@ -2946,7 +3153,7 @@ impl Gear {
                         }
                         // Barriers: native's dets broke Dyson's 101s outright
                         // (65 x 2.15) and left one 2 m off at 4 (97 taken).
-                        let walls = self.splash_barriers(thrower, EX_DET, id, at, radius.max(DET_BARRIER_REACH), "det", &det_falloff, now);
+                        let walls = self.splash_barriers(thrower, EX_DET, id, at, radius.max(DET_BARRIER_REACH), parts.barrier, &det_falloff, now);
                         blast.extend(self.blast_mines(thrower, at, radius.max(DET_BARRIER_REACH), &det_falloff, now));
                         if !walls.is_empty() && hits.is_empty() {
                             o.retain(|x| x.ty != EXPLOSION_NOTHING_HIT);
@@ -2958,20 +3165,17 @@ impl Gear {
                                 blast.push(out(To::Sender, TRACKED_DAMAGE, &marker(&space, ITEM_DET, det_falloff(dd), pos, code)));
                             }
                             if let Some(a) = who {
-                                let amount = self.part_damage(head_of(pos), at, &|d: f32| det_falloff((d - DET_PART_RADIUS).max(0.0)), "det").0;
+                                let amount = self.part_damage(head_of(pos), at, &|d: f32| det_falloff((d - DET_PART_RADIUS).max(0.0)), parts).0;
                                 blast.extend(self.hurt(a, amount, HURT_ORDNANCE, pos, ITEM_DET, Some(thrower)));
                             }
                         }
                         self.later.extend(blast.into_iter().map(|o| (blast_at, thrower, o)));
                     } else if item == ITEM_STUN || item == ITEM_DOT {
                         let dot = item == ITEM_DOT;
-                        let g = |k: &str, def: f64| {
-                            weapons().pointer(&format!("/grenade_properties/{}/{k}", if dot { "dot" } else { "stun" })).and_then(Value::as_f64).unwrap_or(def) as f32
-                        };
-                        let every = if dot { Duration::from_secs_f32(1.0 / g("ticks_per_second", 3.0).max(0.5)) } else { Duration::from_millis(8) };
-                        let radius = if dot { g("radius", 2.5) } else { stun_reach(Duration::MAX) };
+                        let every = if dot { table.dot_every } else { Duration::from_millis(8) };
+                        let radius = if dot { table.dot_radius } else { table.stun_reach(Duration::MAX) };
                         let kind = if dot { EX_DOT } else { EX_STUN };
-                        self.fields.push(Field { kind, mag: id, at, thrower, until: now + lifetime(item), next: now, every, radius, start: now, hit: Vec::new(), moved: now, tracked: false });
+                        self.fields.push(Field { kind, mag: id, at, thrower, until: now + lifetime(&table, item), next: now, every, radius, start: now, hit: Vec::new(), moved: now, tracked: false });
                     }
                 }
                 // INSTANT REPAIR popping: heal where it is now (after any
@@ -2991,7 +3195,7 @@ impl Gear {
                     let cool = [owner, COOLDOWN_TAIL].concat();
                     self.later.push((used, from, out(To::All, MAGAZINE_STATE, &b)));
                     self.later.push((used, thrower, out(To::All, COOLDOWN_ACTIVE, &cool)));
-                    self.later.push((used + cooldown(item), thrower, out(To::All, COOLDOWN_REFUND, &cool)));
+                    self.later.push((used + cooldown(&table, item), thrower, out(To::All, COOLDOWN_REFUND, &cool)));
                     self.later.push((used + DESTROY_AFTER, from, out(To::All, DESTROY_MAGAZINE, &id)));
                     return v;
                 }
@@ -3001,14 +3205,14 @@ impl Gear {
                     if state == MAG_THROWN && m.item != ITEM_LOC {
                         m.ending = true;
                         // A det's used state: native, 110 ms after its blast.
-                        let used = now + if m.item == ITEM_DET { frame_dt() + DET_USED_AFTER } else { lifetime(m.item) };
+                        let used = now + if m.item == ITEM_DET { frame_dt() + DET_USED_AFTER } else { lifetime(&table, m.item) };
                         let mut b = d[..16].to_vec();
                         b.extend_from_slice(&MAG_USED);
                         let cool = [m.owner, COOLDOWN_TAIL].concat();
                         debug!(mag = %hex8(id), "ordnance used: cooldown follows");
                         self.later.push((used, from, out(To::All, MAGAZINE_STATE, &b)));
                         self.later.push((used, m.thrower, out(To::All, COOLDOWN_ACTIVE, &cool)));
-                        self.later.push((used + cooldown(m.item), m.thrower, out(To::All, COOLDOWN_REFUND, &cool)));
+                        self.later.push((used + cooldown(&table, m.item), m.thrower, out(To::All, COOLDOWN_REFUND, &cool)));
                         self.later.push((used + DESTROY_AFTER, from, out(To::All, DESTROY_MAGAZINE, &id)));
                     } else if state == MAG_USED {
                         m.ending = true;
@@ -3032,7 +3236,7 @@ impl Gear {
                             return v;
                         }
                         v.push(out(To::All, COOLDOWN_ACTIVE, &[m.owner, COOLDOWN_TAIL].concat()));
-                        self.later.push((now + cooldown(m.item), m.thrower, out(To::All, COOLDOWN_REFUND, &[m.owner, COOLDOWN_TAIL].concat())));
+                        self.later.push((now + cooldown(&table, m.item), m.thrower, out(To::All, COOLDOWN_REFUND, &[m.owner, COOLDOWN_TAIL].concat())));
                         self.later.push((now + DESTROY_AFTER, from, out(To::All, DESTROY_MAGAZINE, &id)));
                     }
                 }
@@ -3045,8 +3249,8 @@ impl Gear {
     /// INSTANT REPAIR popping at `at`: `grenade_properties.burst.heal_amount`
     /// (50) at once to its thrower and their teammates within `radius` (3.5 m).
     fn burst_heal(&mut self, thrower: SocketAddr, at: [f32; 3]) -> Vec<Out> {
-        let b = |k: &str, def: f64| weapons().pointer(&format!("/grenade_properties/burst/{k}")).and_then(Value::as_f64).unwrap_or(def) as f32;
-        let (amount, radius) = (b("heal_amount", 50.0), b("radius", 3.5));
+        let table = self.table();
+        let (amount, radius) = (table.burst_heal, table.burst_radius);
         let team = self.teams.get(&thrower).copied().filter(|t| *t < 2);
         let near: Vec<SocketAddr> = self
             .bodies
@@ -3098,9 +3302,114 @@ impl Gear {
             life.lost_at = None;
             life.regen_at = None;
         }
-        let b = if life.regen_at.is_some() { regen_tick_body(owner, slot, life) } else { health_body(owner, slot, life, false) };
+        let b = healed_body(owner, slot, life);
         self.credits.push(Credit::Heal { by, amount: got });
         Some(out(To::All, HEALTH_BROADCAST, &b))
+    }
+
+    /// A script heals a player. Only somebody else's heal counts for its healer.
+    pub fn script_heal(&mut self, who: SocketAddr, amount: f32, healer: Option<SocketAddr>) -> Vec<Out> {
+        let credits = self.credits.len();
+        let healed = self.give_health(who, amount, healer.unwrap_or(who));
+        if healer.is_none_or(|h| h == who) {
+            self.credits.truncate(credits);
+        }
+        healed.into_iter().collect()
+    }
+
+    /// A script sets a player's shield. As in native, that neither kills nor brings back.
+    pub fn script_set_shield(&mut self, who: SocketAddr, shield: f32) -> Vec<Out> {
+        if shield.is_nan() {
+            return Vec::new();
+        }
+        let slot = self.slot_of(&who);
+        let owner = self.bubble_owner.get(&who).copied().unwrap_or(DAMAGEABLE);
+        let life = self.lives.entry(who).or_default();
+        life.health = shield.clamp(0.0, FULL_HEALTH);
+        if life.full() {
+            life.lost_at = None;
+            life.regen_at = None;
+        }
+        vec![out(To::All, HEALTH_BROADCAST, &healed_body(owner, slot, life))]
+    }
+
+    /// A player as a map's scripts may ask about them.
+    pub fn script_life(&self, who: &SocketAddr) -> ScriptLife {
+        let life = self.lives.get(who).copied().unwrap_or_default();
+        ScriptLife {
+            health: if life.dead { 0.0 } else { life.core },
+            shield: if life.dead { 0.0 } else { life.health },
+            dead: life.dead,
+            shooter: if life.hurt.is_some() { life.by } else { u32::MAX },
+        }
+    }
+
+    /// A map's script sets a player's health; the shield over it stays. As in native, 0 doesn't kill but the next hit
+    /// does, and more than 0 brings a dead player to life without a respawn.
+    pub fn script_set_health(&mut self, who: SocketAddr, health: f32) -> Vec<Out> {
+        let slot = self.slot_of(&who);
+        let owner = self.bubble_owner.get(&who).copied().unwrap_or(DAMAGEABLE);
+        if health.is_nan() {
+            return Vec::new();
+        }
+        let life = self.lives.entry(who).or_default();
+        life.core = health.clamp(0.0, FULL_CORE);
+        if life.core > 0.0 {
+            life.dead = false;
+            life.died_at = None;
+        }
+        if life.full() {
+            life.lost_at = None;
+            life.regen_at = None;
+        }
+        vec![out(To::All, HEALTH_BROADCAST, &healed_body(owner, slot, life))]
+    }
+
+    /// A map's script keeps a player dead, now or from their next death on, until it brings them back.
+    pub fn script_hold(&mut self, who: SocketAddr) -> Vec<Out> {
+        self.held.insert(who);
+        Vec::new()
+    }
+
+    /// A map's script respawns a player, a living one too, as native does. Not yet seen in the real game: a second
+    /// respawn from a player's own late ask once left their body standing in the others' games (`on_message` drops
+    /// those), and this may do the same.
+    pub fn script_respawn(&mut self, who: SocketAddr) -> Vec<Out> {
+        self.held.remove(&who);
+        let ask = [DAMAGEABLE.as_slice(), &self.slot_of(&who).to_le_bytes(), &[0; 4]].concat();
+        self.watch_recharge(who, PLAYER_RESPAWN, &ask, self.clock());
+        self.respawn(who, &ask)
+    }
+
+    /// The players an explosion of a map's object reaches. It is nobody's, so either team's.
+    fn script_victims(&self, at: [f32; 3], blast: &Blast) -> Vec<Hit> {
+        let mut hits = self.victims_in(at, blast.near.max(blast.far), None, blast.through_walls);
+        hits.retain(|h| h.3.is_some_and(|a| self.present(a)));
+        hits
+    }
+
+    pub fn script_blast_count(&self, at: [f32; 3], blast: &Blast) -> usize {
+        self.script_victims(at, blast).len()
+    }
+
+    /// Sets off the explosion `part` of a map's object. `stun`: seconds, or 0. Also how many players it hit.
+    pub fn script_blast(&mut self, object: u64, part: u64, at: [f32; 3], blast: &Blast, stun: f32) -> (Vec<Out>, usize) {
+        let (space, kind, id) = (self.space, part.to_le_bytes(), object.to_le_bytes());
+        let hits = if blast.near_damage > 0.0 || stun > 0.0 { self.script_victims(at, blast) } else { Vec::new() };
+        if hits.is_empty() {
+            return (vec![out(To::All, EXPLOSION_NOTHING_HIT, &[space, kind, id].concat())], 0);
+        }
+        let mut v = Vec::new();
+        for &(victim, pos, _, who, _) in &hits {
+            let Some(who) = who else { continue };
+            v.push(out(To::All, EXPLOSION_PLAYER_DAMAGE, &player_damage(&space, kind, pos, victim, id)));
+            if stun > 0.0 && !self.immune(&who, "stun_imm") {
+                v.push(self.stun_out(&space, victim, true, stun, who));
+            }
+            let (amount, _) = self.part_damage(head_of(pos), at, &|d| blast.damage(d), Parts::PLAIN);
+            v.extend(self.hurt(who, amount, HURT_EXPLOSION, pos, kind, None));
+        }
+        (v, hits.len())
     }
 
     /// A tac mod's wall placed (`SR15NetPooledActorCreate`, 96 bytes:
@@ -3149,7 +3458,7 @@ impl Gear {
 
     fn arm_neutron(&mut self, from: SocketAddr, d: &[u8], placed: Instant) {
         let at = f3(d, 16);
-        let delay = Duration::from_secs_f32(point_setting("charge_up_time", 1.25).max(0.0));
+        let delay = self.table().point_charge;
         debug!(%from, ?at, "NEUTRON placed");
         // Its wall is the field itself, not an ENERGY BARRIER: it neither
         // blocks nor takes damage (native still removes it at 18 s).
@@ -3168,7 +3477,8 @@ impl Gear {
             return;
         }
         let space = self.space;
-        let radius = point_setting("radius", 2.5);
+        let table = self.table();
+        let radius = table.point_radius;
         let due: Vec<Neutron> = {
             let (go, wait): (Vec<Neutron>, Vec<Neutron>) = std::mem::take(&mut self.neutrons).into_iter().partition(|n| n.fire_at <= now);
             self.neutrons = wait;
@@ -3190,7 +3500,7 @@ impl Gear {
             for (victim, pos, _, _, _) in hits {
                 self.credits.push(Credit::Stun { by: n.thrower });
                 ready.push((n.thrower, out(To::All, EXPLOSION_PLAYER_DAMAGE, &player_damage(&space, EX_STUN, pos, victim, n.actor))));
-                ready.push((n.thrower, self.stun_out(&space, victim, true, point_setting("stun_duration", 1.25), n.thrower)));
+                ready.push((n.thrower, self.stun_out(&space, victim, true, table.point_stun_secs, n.thrower)));
             }
         }
     }
@@ -3207,9 +3517,8 @@ impl Gear {
             return;
         }
         let space = self.space;
-        let (detect, radius, chain) = (arc_setting("detect_radius", 3.5), arc_setting("radius", 4.5), arc_setting("chain_radius", 4.0));
-        let detect_delay = Duration::from_secs_f32(arc_setting("detect_delay_length", 1.0).max(0.0));
-        let chain_delay = Duration::from_secs_f32(arc_setting("chain_delay", 1.25).max(0.0));
+        let arc = self.table().arc;
+        let (detect, radius, chain, detect_delay, chain_delay) = (arc.detect_radius, arc.radius, arc.chain_radius, arc.detect_delay, arc.chain_delay);
         // Until it arms it may still be flying: follow the thrown position.
         for m in &mut self.mines {
             if (m.at.is_none() || now < m.armed_at)
@@ -3253,7 +3562,7 @@ impl Gear {
             }
             for (victim, pos, _, who, _) in hits {
                 ready.push((thrower, out(To::All, EXPLOSION_PLAYER_DAMAGE, &player_damage(&space, EX_ARC, pos, victim, mag))));
-                ready.push((thrower, self.stun_out(&space, victim, who.is_some(), arc_setting("stun_length", 2.0), thrower)));
+                ready.push((thrower, self.stun_out(&space, victim, who.is_some(), arc.stun_secs, thrower)));
                 if who.is_some() {
                     self.credits.push(Credit::Stun { by: thrower });
                     self.later.push((now + ARC_AFTER_DELAY, thrower, out(To::All, EXPLOSION_NOTHING_HIT, &[DAMAGEABLE.as_slice(), &EX_ARC_AFTER, &victim].concat())));
@@ -3316,7 +3625,8 @@ impl Gear {
             if d > reach || !self.may_hurt(Some(by), thrower) || self.blocked_in(at, p, through_walls) {
                 continue;
             }
-            let health = self.area_health.entry(mag).or_insert(ordnance_health(ITEM_DRONE));
+            let full = self.table().drone_health;
+            let health = self.area_health.entry(mag).or_insert(full);
             *health = (*health - damage(d).max(1.0)).max(0.0);
             let left = *health;
             debug!(%by, mag = %hex8(mag), left, "DRONE caught in a blast");
@@ -3342,7 +3652,7 @@ impl Gear {
         self.drone_rays.retain(|(d, _), _| *d != mag);
         debug!(mag = %hex8(mag), thrower = %m.thrower, "DRONE shot down: destroyed");
         let used = [self.space.as_slice(), &mag, &MAG_USED].concat();
-        self.later.push((now + cooldown(m.item), m.thrower, out(To::All, COOLDOWN_REFUND, &cool)));
+        self.later.push((now + cooldown(&self.table(), m.item), m.thrower, out(To::All, COOLDOWN_REFUND, &cool)));
         self.later.push((now + DRONE_DOWN_DESTROY, m.thrower, out(To::All, DESTROY_MAGAZINE, &mag)));
         self.later.push((now, m.thrower, out(To::All, COOLDOWN_ACTIVE, &cool)));
         vec![out(To::All, MAGAZINE_STATE, &used)]
@@ -3367,12 +3677,8 @@ impl Gear {
         if self.oc_heals.is_empty() {
             return;
         }
-        let b = |k: &str| weapons().pointer(&format!("/ability_properties/buff/{k}")).and_then(Value::as_f64).map(|x| x as f32);
-        let amount = b("heal_amt").unwrap_or_else(|| b("heal_amt_on_success").unwrap_or(60.0) * b("heal_fraction").unwrap_or(0.05));
-        let capped = weapons().pointer("/ability_properties/buff/cap_healing").and_then(Value::as_bool).unwrap_or(true);
-        let cap = if capped { b("max_healing").unwrap_or(amount) } else { f32::INFINITY };
-        let secs = b("heal_duration").or_else(|| b("dr_duration")).unwrap_or(10.0).max(0.1);
-        let rate = amount / secs;
+        let boost = self.table().overcharge;
+        let (rate, cap) = (boost.heal_rate, boost.heal_most);
         let mut hs = std::mem::take(&mut self.oc_heals);
         for h in &mut hs {
             let end = now.min(h.until);
@@ -3424,9 +3730,8 @@ impl Gear {
         if self.matrices.is_empty() {
             return;
         }
-        let rate = heal_setting("heal_amt", 114.0) / heal_setting("heal_duration", 12.0).max(0.1);
-        let radius = heal_setting("heal_radius", 8.0);
-        let self_mult = heal_setting("self_heal_mult", 1.0);
+        let table = self.table();
+        let (rate, radius, self_mult) = (table.matrix_heal / table.matrix_secs, table.matrix_radius, table.matrix_self);
         // Whoever stands in two gets the older one's only, whichever steps
         // now: they step at their own times, so a player in both had both.
         let mut covered: HashSet<SocketAddr> = HashSet::new();
@@ -3512,14 +3817,12 @@ impl Gear {
         let space = self.space;
         let mut ready = Vec::new();
         if !self.drains.is_empty() {
-            let w = weapons();
-            let lethal = w.pointer("/ability_properties/buff/self_damage_lethal").and_then(Value::as_bool).unwrap_or(false);
-            let tick = w.pointer("/ability_properties/buff/self_damage_per_tick").and_then(Value::as_f64).unwrap_or(5.0) as f32;
-            let every = w.pointer("/ability_properties/buff/self_damage_tick_seconds").and_then(Value::as_f64).unwrap_or(1.0).max(0.1);
+            let boost = self.table().overcharge;
+            let (lethal, tick) = (boost.drain_kills, boost.drain);
             for dr in &mut self.drains {
                 while dr.left > 0 && dr.next <= now {
                     dr.left -= 1;
-                    dr.next += Duration::from_secs_f64(every);
+                    dr.next += boost.drain_every;
                     let slot = player_handle(&self.bodies, &self.slots, &self.gens, &dr.who);
                     let life = self.lives.entry(dr.who).or_default();
                     if life.dead {
@@ -3540,9 +3843,13 @@ impl Gear {
         // A dead player whose client never asked to respawn (in a match,
         // `MATCH_RESPAWN`: the game's own ask normally comes first, as in
         // native, `PlayerRespawn [damageable 8][slot u32][0 u32]`).
-        let wait = if self.in_match { MATCH_RESPAWN } else { RESPAWN_AFTER };
-        let stuck: Vec<SocketAddr> =
-            self.lives.iter().filter(|(_, l)| l.dead && l.died_at.is_some_and(|t| now.duration_since(t) > wait)).map(|(a, _)| *a).collect();
+        let wait = if self.in_match { self.respawn_wait } else { RESPAWN_AFTER };
+        let stuck: Vec<SocketAddr> = self
+            .lives
+            .iter()
+            .filter(|(a, l)| l.dead && l.died_at.is_some_and(|t| now.duration_since(t) > wait) && !self.held.contains(*a))
+            .map(|(a, _)| *a)
+            .collect();
         for who in stuck {
             let slot = self.slot_of(&who);
             let owner = self.bubble_owner.get(&who).copied().unwrap_or(DAMAGEABLE);
@@ -3555,6 +3862,7 @@ impl Gear {
                     ready.push((who, out(To::All, PLAYER_RESPAWN, &b)));
                 }
                 ready.push((who, out(To::All, HEALTH_BROADCAST, &health_body(owner, slot, life, false))));
+                self.tell(who, Told::Respawned);
             }
         }
         // Health regeneration.
@@ -3628,10 +3936,11 @@ impl Gear {
             }
             while f.next <= now && f.next < f.until {
                 f.next += f.every;
+                let table = self.table();
                 // A DOT FIELD reaches exactly its radius (to the body's line, no
                 // body width added: the field players are shown is that size).
                 // A STUN FIELD grows to its full size (`stun_reach`), measured the same way.
-                let grown = stun_reach(f.next.saturating_duration_since(f.start));
+                let grown = table.stun_reach(f.next.saturating_duration_since(f.start));
                 let reach = if f.kind == EX_DOT { (f.radius - BODY_RADIUS).max(0.0) } else { (grown + STUN_BODY_PAD - BODY_RADIUS).max(0.0) };
                 // The DOT FIELD reaches through walls; a STUN FIELD does not.
                 let mut hits = self.victims_in(f.at, reach, Some(f.thrower), f.kind == EX_DOT);
@@ -3639,7 +3948,7 @@ impl Gear {
                     hits.retain(|h| h.3.is_some() || dist(f.at, h.1) <= grown - STUN_DUMMY_SLACK);
                 }
                 if f.kind == EX_DOT {
-                    let tick = weapons().pointer("/grenade_properties/dot/damage_per_tick").and_then(Value::as_f64).unwrap_or(4.0) as f32;
+                    let tick = table.dot_damage;
                     for (victim, pos, _, who, code) in &hits {
                         ready.push((f.thrower, out(To::All, EXPLOSION_PLAYER_DAMAGE, &player_damage(&space, f.kind, *pos, *victim, f.mag))));
                         if who.is_none() {
@@ -3676,7 +3985,7 @@ impl Gear {
                         self.credits.push(Credit::Stun { by: f.thrower });
                     }
                     ready.push((f.thrower, out(To::All, EXPLOSION_PLAYER_DAMAGE, &player_damage(&space, f.kind, pos, victim, f.mag))));
-                    let secs = self.weapons_table().pointer("/grenade_properties/stun/stun_length").and_then(Value::as_f64).unwrap_or(1.75) as f32;
+                    let secs = self.hit_table().stun_secs;
                     ready.push((f.thrower, self.stun_out(&space, victim, who.is_some(), secs, f.thrower)));
                 }
             }
@@ -3689,12 +3998,7 @@ impl Gear {
         // `To::All` goes to everyone whoever it is relative to.
         let anyone = SocketAddr::from(([0, 0, 0, 0], 0));
         for (target, b) in back {
-            debug!(barrier = %hex8(target), "barrier respawned");
-            self.area_health.insert(target, b.max);
-            let ev = barrier_event(b.handle);
-            ready.push((anyone, out(To::All, COMPONENT_EVENT, &ev)));
-            ready.push((anyone, self.deal_in(b.space, target, b.max)));
-            self.later.push((now + RESPAWN_ECHO_AFTER, anyone, out(To::All, COMPONENT_EVENT, &ev)));
+            ready.extend(self.bring_back(target, b, now).map(|o| (anyone, o)));
         }
         // Raised pillars whose time is up: down, then full health.
         let down: Vec<([u8; 8], Barrier)> = self.pillars_up.iter().filter(|(t, _, _)| *t <= now).map(|(_, t, b)| (*t, *b)).collect();
@@ -3740,68 +4044,61 @@ impl Gear {
 
 /// A combat match's weapon settings (the EchoCombat block every combat level gets).
 #[cfg(test)]
-pub fn combat_weapons_for_tests() -> &'static Value {
+pub fn combat_weapons_for_tests() -> &'static GearTable {
     combat_weapons()
 }
 
-fn combat_weapons() -> &'static Value {
-    static W: OnceLock<Value> = OnceLock::new();
-    W.get_or_init(|| serde_json::from_str(super::balance::ECHOCOMBAT_WEAPONS).unwrap_or_default())
+fn combat_weapons() -> &'static Arc<GearTable> {
+    static W: OnceLock<Arc<GearTable>> = OnceLock::new();
+    W.get_or_init(|| Arc::new(GearTable::of(&serde_json::from_str(super::balance::ECHOCOMBAT_WEAPONS).unwrap_or_default())))
 }
 
 /// The weapon settings this server sends (its social block, with the host's changes).
-/// Worked out again after a `rules-reload` (the old copy is kept: a few
-/// hundred KB per reload, which only the host makes).
-fn weapons() -> &'static Value {
-    static W: std::sync::RwLock<Option<(u64, &'static Value)>> = std::sync::RwLock::new(None);
+/// Worked out again after a `rules-reload`.
+fn weapons() -> Arc<GearTable> {
+    static W: std::sync::RwLock<Option<(u64, Arc<GearTable>)>> = std::sync::RwLock::new(None);
     let generation = super::balance::generation();
-    if let Some((g, w)) = *W.read().expect("weapons")
-        && g == generation
+    if let Some((g, w)) = W.read().expect("weapons").as_ref()
+        && *g == generation
     {
-        return w;
+        return w.clone();
     }
     // As clients get it: this server's base with the host's changes, so the
     // gear's reach and damage match what players are shown.
     let blocks = super::msg::blocks();
-    let w: Value = blocks
+    let settings = blocks
         .balance
         .iter()
         .find(|(l, _)| *l == super::msg::LEVEL_SOCIAL)
         .and_then(|(_, b)| super::balance::document(b, "mp_weapon_settings"))
         .unwrap_or_default();
-    let w: &'static Value = Box::leak(Box::new(w));
-    *W.write().expect("weapons") = Some((generation, w));
+    let w = Arc::new(GearTable { dot_life: DOT_LIFETIME, ..GearTable::of(&settings) });
+    *W.write().expect("weapons") = Some((generation, w.clone()));
     w
 }
 
 /// Damage-table multiplier for a hit: the weapon is the one whose
 /// `projectile_damage` is the shot's base damage (else SCOUT/COMET, whose
 /// damage falls off), the part from the collision (2 arm, 4 torso, 5 head).
-fn multiplier(w: &Value, gun: [u8; 8], base: f32, part: u64) -> f32 {
+fn multiplier(w: &GearTable, gun: [u8; 8], base: f32, part: u64) -> f32 {
     // The hit's first 8 bytes are its gun: the symbol of the weapon's name
     // (native: `assault`, `rifle`, `magnum`; drone shots `blaster`). Telling
     // the gun by damage alone took an uncharged COMET (30) for a METEOR:
     // barriers took x2 instead of x0.5.
-    let gun = u64::from_le_bytes(gun);
-    let props = w.get("weapon_properties").and_then(Value::as_object);
-    let weapon = props
-        .and_then(|m| m.keys().find(|k| crate::sns::symbol(k) == gun))
-        .or_else(|| props.and_then(|m| m.iter().find(|(_, v)| v.get("projectile_damage").and_then(Value::as_f64).is_some_and(|p| (p as f32 - base).abs() < 0.01)).map(|(k, _)| k)))
-        .map_or("scout", String::as_str);
+    let parts = w.gun_of(u64::from_le_bytes(gun), base).map_or(w.scout_parts, |g| g.parts);
     // Native's markers (blaster, scout): 0 and 1 legs, 2 and 3 arms, 4 torso, 5 head.
-    let part = match part {
-        0 | 1 => "leg",
-        2 | 3 => "arm",
-        5 => "head",
-        6 => "barrier",
-        _ => "torso",
-    };
-    w.pointer(&format!("/damage_table/{weapon}/{part}")).and_then(Value::as_f64).map_or(1.0, |m| m as f32)
+    match part {
+        0 | 1 => parts.leg,
+        2 | 3 => parts.arm,
+        5 => parts.head,
+        PART_BARRIER => parts.barrier,
+        _ => parts.torso,
+    }
 }
 
 /// `DamageableLocallyTrackedDamage` for a `DamageableBulletCollision`:
 /// `[area 8][target 8][damage f32][hit point 12][kind u32][count u32]`.
-fn tracked_damage(w: &Value, space: &[u8; 8], d: &[u8]) -> Vec<u8> {
+fn tracked_damage(w: &GearTable, space: &[u8; 8], d: &[u8]) -> Vec<u8> {
     let base = f32::from_le_bytes(d[44..48].try_into().expect("4"));
     let part = u64::from_le_bytes(d[48..56].try_into().expect("8"));
     let mut b = space.to_vec();
@@ -3832,28 +4129,6 @@ const BODY_PARTS: [(&str, f32); 4] = [("head", 0.0), ("arm", 0.45), ("torso", 0.
 
 /// Distance from `at` to a player's body: the vertical segment from the
 /// tracked head `head` down `BODY_HEIGHT`.
-/// A thrown ordnance's starting health: a DRONE's `grenade_properties.drone.
-/// health` (EchoVRCE: 70; native's DealDamage went 70, 40, 13, 11, 0 and it
-/// stopped firing), the rest native's 9999.
-fn ordnance_health(item: [u8; 8]) -> f32 {
-    if item == ITEM_DRONE {
-        return weapons().pointer("/grenade_properties/drone/health").and_then(Value::as_f64).unwrap_or(70.0) as f32;
-    }
-    ORDNANCE_HEALTH
-}
-
-/// A STUN FIELD's radius `t` after it went off (`grenade_properties.stun`):
-/// growing to `target_aoe_radius` (1 m) over `growth_time` (0.5 s), eased out
-/// by `growth_exponent` (3: fast first, then slowing). Native (social lobby
-/// 2026-12-08, a rolling field): a player 0.85-0.98 m off in its first 0.2 s
-/// and 1.19 m off at 0.58 s was left alone, then stunned at 1.16 m at 0.60 s;
-/// (2026-11-16) a dummy 0.99 m off at 0.41 s was not hit, at 0.92 m it was.
-fn stun_reach(t: Duration) -> f32 {
-    let g = |k: &str, def: f64| weapons().pointer(&format!("/grenade_properties/stun/{k}")).and_then(Value::as_f64).unwrap_or(def) as f32;
-    let (full, grow, exp) = (g("target_aoe_radius", 1.0), g("growth_time", 0.5).max(0.0), g("growth_exponent", 3.0).max(0.01));
-    let p = if grow <= 0.0 { 1.0 } else { (t.as_secs_f32() / grow).clamp(0.0, 1.0) };
-    full * (1.0 - (1.0 - p).powf(exp))
-}
 /// A STUN FIELD reaches a player this far past its radius, measured to the
 /// body's line (`body_dist`): native stunned at 1.16 m, not at 1.19 m.
 const STUN_BODY_PAD: f32 = 0.175;
@@ -3883,50 +4158,24 @@ const REFUND_OVERDUE_SLACK: Duration = Duration::from_secs(5);
 /// A tac mod's `AbilityCooldown` is overdue this long after its duration
 /// (a held ENERGY BARRIER hologram can wait a while before it is placed).
 const TAC_OVERDUE_SLACK: Duration = Duration::from_secs(30);
-/// The tac mods (`mp_equipment` names) whose `ability_properties` say how long they run.
-const TAC_NAMES: [&str; 8] = ["heal", "sensor", "shield", "wraith", "smoke", "buff", "point", "medigun"];
 
 /// When a tac mod switched on is overdue for its `AbilityCooldown`: its
 /// `duration` (or `effect_time`, NEUTRON's), 15 s when it has none, plus the slack.
-fn tac_overdue(tac: u64) -> Duration {
-    let name = TAC_NAMES.iter().find(|n| crate::wire::symbol::symbol(n) == tac);
-    let secs = name
-        .and_then(|n| {
-            let w = weapons();
-            ["duration", "effect_time"].iter().find_map(|k| w.pointer(&format!("/ability_properties/{n}/{k}")).and_then(Value::as_f64))
-        })
-        .unwrap_or(15.0);
+fn tac_overdue(table: &GearTable, tac: u64) -> Duration {
+    let secs = table.tac_secs.iter().find(|(name, _)| *name == tac).map_or(15.0, |(_, secs)| *secs);
     Duration::from_secs_f64(secs.clamp(1.0, 600.0)) + TAC_OVERDUE_SLACK
-}
-
-/// `ability_properties.point.<k>` (NEUTRON).
-fn point_setting(k: &str, def: f64) -> f32 {
-    weapons().pointer(&format!("/ability_properties/point/{k}")).and_then(Value::as_f64).unwrap_or(def) as f32
-}
-
-/// `grenade_properties.arc.<k>` (ARC MINE).
-fn arc_setting(k: &str, def: f64) -> f32 {
-    weapons().pointer(&format!("/grenade_properties/arc/{k}")).and_then(Value::as_f64).unwrap_or(def) as f32
-}
-
-/// `ability_properties.wraith.<k>` (PHASE SHIFT).
-fn wraith_setting(k: &str, def: f64) -> f32 {
-    weapons().pointer(&format!("/ability_properties/wraith/{k}")).and_then(Value::as_f64).unwrap_or(def) as f32
 }
 
 /// How long past its duration a PHASE SHIFT may run before the server ends
 /// it itself (its user's off normally comes first).
 const WRAITH_SLACK: f32 = 0.5;
 
-/// `ability_properties.heal.<k>` (REPAIR MATRIX).
-fn heal_setting(k: &str, def: f64) -> f32 {
-    weapons().pointer(&format!("/ability_properties/heal/{k}")).and_then(Value::as_f64).unwrap_or(def) as f32
-}
-
 /// A blast's line of sight leaves out 15 cm at each end (the surface the blast
 /// sits on, or the mine on one), and is tested to a player's head and to a
 /// point this far below it.
 const BLAST_SKIP: f32 = 0.15;
+/// A line's test against one of the map's barriers, as looks at its walls (`doors::MapWalls::look`).
+const LOOKS_A_BARRIER: usize = 4;
 /// A hit's wall check leaves this much out at each end: the gun is in the
 /// shooter's hand, not at their head, and the hit is on the victim's surface.
 const HIT_WALL_SKIP: f32 = 0.8;
@@ -4086,7 +4335,7 @@ mod tests {
             ("be4d8ed1d9c72de3e2ff524223c0d8bf454bebc120332f429d41b23f42a6cac1170000000100000026452bfc0000e0400500000000000000f234d5099974113f",
              "26452bfcf77799cbbe4d8ed1d9c72de30000e04020332f429d41b23f42a6cac11700000001000000"),
         ] {
-            assert_eq!(tracked_damage(weapons(), &AREA, &unhex(hit)), unhex(marker));
+            assert_eq!(tracked_damage(&weapons(), &AREA, &unhex(hit)), unhex(marker));
         }
     }
 
@@ -4153,6 +4402,9 @@ mod tests {
         assert!(!g.may_hurt(Some(a), b), "teammate");
         assert!(!g.may_hurt(Some(a), c), "social player");
         assert!(!g.may_hurt(Some(c), c), "social player's own blast");
+        g.team_damage = true;
+        assert!(g.may_hurt(Some(a), b) && !g.may_hurt(Some(a), c), "a teammate, if the map's script says so");
+        g.team_damage = false;
         assert!(g.may_hurt(Some(a), a), "own blast on a team");
         g.teams.insert(b, 1);
         assert!(g.may_hurt(Some(a), b), "opponent");
@@ -4215,7 +4467,7 @@ mod tests {
         // PULSAR head shot: 9 x 1.5 (both from the recording).
         let bc = unhex("9e5b615f8c9cd62f95b2924260e454bd12132ac2fb362f429749c23fcc77cac1170000000100000026452bfc000010410500000000000000f234d5099974113f");
         let want = unhex("26452bfcf77799cb9e5b615f8c9cd62f00005841fb362f429749c23fcc77cac11700000001000000");
-        assert_eq!(tracked_damage(weapons(), &AREA, &bc), want);
+        assert_eq!(tracked_damage(&weapons(), &AREA, &bc), want);
     }
 
     #[test]
@@ -4354,7 +4606,7 @@ mod tests {
     /// -> 1, 6 -> 3, STARBURST 11 -> 5.5, in EchoCombat's tables and stock's.
     #[test]
     fn surge_barrier_hits_take_natives_damage() {
-        let stock: Value = serde_json::from_str(include_str!("data/mp_weapon_settings_stock.json")).expect("stock json");
+        let stock = Arc::new(GearTable::of(&serde_json::from_str(include_str!("data/mp_weapon_settings_stock.json")).expect("stock json")));
         for w in [combat_weapons(), &stock] {
             for (sym, base, want) in [("9852604d9e83d52f", 2.0, 1.0), ("b54889d0c8c72de3", 11.0, 5.5), ("edef83a8b1d0e8c8", 6.0, 3.0)] {
                 let gun: [u8; 8] = unhex(sym).try_into().expect("8");
@@ -4778,7 +5030,7 @@ mod tests {
     fn overdue_tac_mod_is_recharged() {
         let (mut g, me, _, t0) = two_in_the_area();
         g.on_message(me, ABILITY_ACTIVATE, &unhex("0300000001000000"), t0);
-        let late = tac_overdue(0);
+        let late = tac_overdue(&weapons(), 0);
         assert!(g.due(t0 + late - Duration::from_secs(1)).iter().all(|(_, o)| o.ty != ABILITY_COOLDOWN));
         let v = g.due(t0 + late);
         let cools: Vec<_> = v.iter().filter(|(a, o)| *a == me && o.ty == ABILITY_COOLDOWN).collect();
@@ -4803,7 +5055,7 @@ mod tests {
         g.mags.insert(mag, Mag { owner, item: ITEM_DET, thrower: me, ending: true, at_spawn: None });
         let state = [g.space.as_slice(), &mag, &MAG_THROWN].concat();
         g.on_message(me, MAGAZINE_STATE, &state, t0);
-        let late = lifetime(ITEM_DET) + cooldown(ITEM_DET) + REFUND_OVERDUE_SLACK;
+        let late = lifetime(&weapons(), ITEM_DET) + cooldown(&weapons(), ITEM_DET) + REFUND_OVERDUE_SLACK;
         assert!(g.due(t0 + late - Duration::from_secs(1)).iter().all(|(_, o)| o.ty != COOLDOWN_REFUND));
         let v = g.due(t0 + late);
         assert!(v.iter().any(|(a, o)| *a == me && o.ty == COOLDOWN_REFUND && o.to == To::All && o.body == [owner, COOLDOWN_TAIL].concat()));
@@ -4830,7 +5082,7 @@ mod tests {
         g.on_message(me, MAGAZINE_STATE, &released, t0);
         let held = Duration::from_secs(20);
         g.on_message(me, MAGAZINE_STATE, &thrown, t0 + held);
-        let late = lifetime(ITEM_DET) + cooldown(ITEM_DET) + REFUND_OVERDUE_SLACK;
+        let late = lifetime(&weapons(), ITEM_DET) + cooldown(&weapons(), ITEM_DET) + REFUND_OVERDUE_SLACK;
         assert!(g.due(t0 + late).iter().all(|(_, o)| o.ty != COOLDOWN_REFUND), "not from the release");
         assert!(g.due(t0 + held + late - Duration::from_secs(1)).iter().all(|(_, o)| o.ty != COOLDOWN_REFUND));
         assert_eq!(g.due(t0 + held + late).iter().filter(|(a, o)| *a == me && o.ty == COOLDOWN_REFUND).count(), 1);
@@ -5005,6 +5257,30 @@ mod tests {
     /// (recording 2026-11-16: target `f334d5099974113f` in space `8ec21d00`).
     fn head_shot_on_slot_1() -> Vec<u8> {
         unhex("9e5b615f8c9cd62f2e5d68bf4c5a40c1332c9e420259d54146a4b040a36a38c2f334d5099974113f8ec21d00000010410500000000000000f234d5099974113f")
+    }
+
+    /// Guards a map with own weapons: its damage, blast, fire rate and cooldown are the ones the server plays by.
+    #[test]
+    fn a_maps_weapons_decide_what_hits_do() {
+        let (mut g, me, them, t0) = two_in_the_area();
+        let at = g.bodies[&them].1;
+        let blast = [g.space.as_slice(), &EX_ROCKET, &(at[0] + 4.0).to_le_bytes(), &at[1].to_le_bytes(), &at[2].to_le_bytes(), &[0; 4], &[7; 8]].concat();
+        let reached = |v: Vec<Out>| v.iter().any(|o| o.ty == EXPLOSION_PLAYER_DAMAGE);
+        assert!(!reached(g.on_message(me, ACTIVATE_EXPLOSION, &blast, t0)), "4 m off a METEOR");
+        let mut doc: serde_json::Value = serde_json::from_str(super::super::balance::ECHOCOMBAT_WEAPONS).unwrap();
+        doc["weapon_properties"]["assault"]["projectile_damage"] = 20.into();
+        doc["weapon_properties"]["assault"]["fire_delay"] = 0.5.into();
+        doc["weapon_properties"]["rocket_aoe"]["explosion_radius_far"] = 8.into();
+        doc["grenade_properties"]["det"]["cooldown"] = 5.into();
+        g.map_table = Some(Arc::new(GearTable::of(&doc)));
+        let mut hit = head_shot_on_slot_1();
+        hit[44..48].copy_from_slice(&20.0f32.to_le_bytes());
+        let v = g.on_message(me, BULLET_COLLISION, &hit, t0);
+        let health = v.iter().find(|o| o.ty == HEALTH_BROADCAST).expect("hurt");
+        assert_eq!(f32_at(&health.body, 12), 112.0 - 20.0 * 1.5);
+        assert!(reached(g.on_message(me, ACTIVATE_EXPLOSION, &blast, t0)), "the same with its 8 m");
+        assert_eq!(cooldown(&g.table(), ITEM_DET), Duration::from_secs(5));
+        assert_eq!((super::super::checks::shots_allowed(&g.hit_table(), 20.0), super::super::checks::shots_allowed(combat_weapons(), 9.0)), (9, 24));
     }
 
     #[test]
@@ -5378,6 +5654,7 @@ mod tests {
     #[test]
     fn two_overcharge_links_do_not_make_someone_immortal() {
         let (mut g, a, victim, t0) = two_in_the_area();
+        let cheat_death = || weapons().overcharge.cheat_death;
         let b: SocketAddr = "10.9.9.9:1".parse().expect("addr");
         let link = [space_and(player_id(1, 0)).as_slice(), &(-4_250_010.0f32).to_le_bytes(), &[0; 12]].concat();
         let mut k = 0;
@@ -5656,7 +5933,7 @@ mod tests {
             let (mut g, me, _them, t0) = two_in_the_area();
             g.set_match(super::super::combat::LEVEL_GAUSS);
             g.thrown_at.insert(me, near);
-            g.fields.push(Field { kind, mag: [0; 8], at: near, thrower: me, until: t0 + Duration::from_secs(6), next: t0, every: Duration::from_millis(250), radius: if kind == EX_DOT { 2.5 } else { stun_reach(Duration::MAX) }, start: t0, hit: Vec::new(), moved: t0, tracked: true });
+            g.fields.push(Field { kind, mag: [0; 8], at: near, thrower: me, until: t0 + Duration::from_secs(6), next: t0, every: Duration::from_millis(250), radius: if kind == EX_DOT { 2.5 } else { 1.0 }, start: t0, hit: Vec::new(), moved: t0, tracked: true });
             let v = g.due(t0 + Duration::from_secs(3));
             let hits = v.iter().filter(|(_, o)| o.ty == EXPLOSION_PLAYER_DAMAGE && o.body[32..40] == NO_PLAYER).count();
             assert!(hits >= 1, "{kind:?}: {v:?}");
@@ -5672,7 +5949,7 @@ mod tests {
         let mid = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, (a[2] + b[2]) / 2.0];
         if dist(a, mid) < 0.9 {
             g.thrown_at.insert(me, mid);
-            g.fields.push(Field { kind: EX_STUN, mag: [0; 8], at: mid, thrower: me, until: t0 + Duration::from_secs(6), next: t0, every: Duration::from_millis(250), radius: stun_reach(Duration::MAX), start: t0, hit: Vec::new(), moved: t0, tracked: true });
+            g.fields.push(Field { kind: EX_STUN, mag: [0; 8], at: mid, thrower: me, until: t0 + Duration::from_secs(6), next: t0, every: Duration::from_millis(250), radius: 1.0, start: t0, hit: Vec::new(), moved: t0, tracked: true });
             assert_eq!(dummy_stuns(&g.due(t0 + Duration::from_secs(3))), 2);
         }
         // An ARC MINE by a war room dummy, nobody else near.
@@ -5690,7 +5967,7 @@ mod tests {
         assert_eq!(dummy_stuns(&v), 1, "{v:?}");
         assert!(g.credits.is_empty(), "no stun credit for a dummy");
         // A DETONATOR blast there reaches it.
-        assert!(g.victims(near, DET_RADIUS as f32, Some(me)).iter().any(|h| h.3.is_none() && h.4 == WAR_ROOM_CODE));
+        assert!(g.victims(near, DET_RADIUS, Some(me)).iter().any(|h| h.3.is_none() && h.4 == WAR_ROOM_CODE));
     }
 
     /// Shooting an ARC MINE: health down from 9999 to everyone (native), and
@@ -5901,6 +6178,7 @@ mod tests {
     /// (native's: a player 1.19 m off at 0.58 s left alone, 1.16 m at 0.60 s stunned).
     #[test]
     fn stun_field_grows_to_its_settings_size() {
+        let stun_reach = |t| weapons().stun_reach(t);
         assert!(stun_reach(Duration::ZERO).abs() < 0.01);
         let early = stun_reach(Duration::from_millis(183)) + STUN_BODY_PAD;
         assert!(early < 0.98, "{early}");
@@ -5933,7 +6211,7 @@ mod tests {
     /// Cheat death follows the settings: EchoCombat's 5 s by default.
     #[test]
     fn cheat_death_is_the_settings_seconds() {
-        assert_eq!(cheat_death(), Duration::from_secs(5));
+        assert_eq!(weapons().overcharge.cheat_death, Duration::from_secs(5));
     }
 
     /// A DETONATOR on a wall hurts a player on its own side, not one behind the
@@ -5961,7 +6239,7 @@ mod tests {
             let mut hit = |head: [f32; 3]| {
                 g.history.clear();
                 g.bodies.insert(them, (1, head));
-                g.victims(at, DET_RADIUS as f32, Some(me)).iter().any(|h| h.3 == Some(them))
+                g.victims(at, DET_RADIUS, Some(me)).iter().any(|h| h.3 == Some(them))
             };
             assert!(hit(front), "its own side, {i}");
             assert!(!hit(back), "through the wall, {i}");
@@ -6095,7 +6373,7 @@ mod tests {
         let (a, b) = ([c[0] - n[0], c[1] - n[1], c[2] - n[2]], [c[0] + n[0], c[1] + n[1], c[2] + n[2]]);
         assert!(g.line_blocked(a, b, BLAST_SKIP), "through a wall");
         assert!(!g.line_blocked(b, [b[0] + n[0] * 0.3, b[1] + n[1] * 0.3, b[2] + n[2] * 0.3], BLAST_SKIP), "away from it");
-        let bar = Barrier { space: [0; 8], pool: 1, handle: 1, max: 100.0, respawn: 0.0, pos: [0.0; 3], rot: [0.0, 0.0, 0.0, 1.0], half: [1.0, 1.0, 0.1], off_z: 0.0 };
+        let bar = Barrier { space: [0; 8], pool: 1, handle: 1, max: 100.0, respawn: 0.0, pos: [0.0; 3], rot: [0.0, 0.0, 0.0, 1.0], half: [1.0, 1.0, 0.1], off_z: 0.0, pillar: false };
         assert!(bar.crosses([0.0, 0.0, -2.0], [0.0, 0.0, 2.0], 0.15));
         assert!(!bar.crosses([3.0, 0.0, -2.0], [3.0, 0.0, 2.0], 0.15));
     }
@@ -6183,7 +6461,7 @@ mod tests {
         g.on_message(me, HEAL_BUBBLE_ACTIVATE, &oc, t0);
         let v = g.on_message(me, BULLET_COLLISION, &head_shot_on_slot_1(), t0);
         let hb = v.iter().find(|o| o.ty == HEALTH_BROADCAST).expect("hurt");
-        let head = weapons().pointer("/ability_properties/buff/damage_bonus_head").and_then(Value::as_f64).unwrap_or(2.0) as f32;
+        let head = weapons().overcharge.bonus_head;
         assert_eq!(&hb.body[12..16], &(112.0f32 - (13.5 + head)).to_le_bytes(), "13.5 + the head bonus");
         // Slot 1 shoots back at the boosted user: 25% off.
         let mut back = head_shot_on_slot_1();
@@ -6204,7 +6482,7 @@ mod tests {
         }
         assert_eq!(g.lives.get(&them).map(|l| (l.health, l.core)), Some((0.0, 1.0)), "no shield, 1 health");
         // The same use linking them again and again: one cheat death only.
-        let five = t0 + cheat_death();
+        let five = t0 + weapons().overcharge.cheat_death;
         assert!(g.cheats_death(them, five - Duration::from_millis(500)));
         for k in 5..10 {
             g.on_message(me, DAMAGE_DEALT, &link, t0 + Duration::from_secs(k));
@@ -6225,8 +6503,8 @@ mod tests {
     /// so it blew up as it was thrown), and its shots reach everyone else.
     #[test]
     fn the_drone_lives_and_its_shots_are_relayed() {
-        assert_eq!(lifetime(ITEM_DRONE), Duration::from_secs(20));
-        assert_eq!(lifetime(ITEM_DOT), Duration::from_secs(11));
+        assert_eq!(lifetime(&weapons(), ITEM_DRONE), Duration::from_secs(20));
+        assert_eq!(lifetime(&weapons(), ITEM_DOT), Duration::from_secs(11));
         let mut g = Gear::new();
         let v = g.on_message(addr(), AUTO_TARGET_FIRE, &[1, 2, 3], Instant::now());
         assert_eq!(v, vec![out(To::Others, AUTO_TARGET_FIRE, &[1, 2, 3])]);
@@ -6266,6 +6544,27 @@ mod tests {
         assert_eq!(&hb.body[12..16], &112f32.to_le_bytes());
         assert_eq!(&hb.body[20..24], &HURT_EXPLOSION.to_le_bytes());
         assert!(g.due(t + Duration::from_secs(30)).iter().all(|(_, o)| o.ty != HEALTH_BROADCAST), "stops at full");
+    }
+
+    /// A map's own mine: full damage up to the near radius, less beyond it, none out of reach.
+    #[test]
+    fn a_script_s_explosion_hits_by_its_own_numbers() {
+        let (mut g, me, them, _) = two_in_the_area();
+        // 0.5 m in front of the first head, 0.8 m from the second's.
+        let at = [43.3, 1.87, -25.3];
+        let mut blast = Blast { near: 0.6, far: 1.0, near_damage: 40.0, far_damage: 0.0, through_walls: true };
+        assert_eq!(g.script_blast_count(at, &blast), 2);
+        let (v, hits) = g.script_blast(7, 9, at, &blast, 0.0);
+        assert_eq!((hits, v.iter().filter(|o| o.ty == EXPLOSION_PLAYER_DAMAGE).count()), (2, 2));
+        let lost = |g: &Gear, who| FULL_HEALTH - g.lives[&who].health;
+        assert_eq!(lost(&g, me), 40.0);
+        assert!((lost(&g, them) - 20.0).abs() < 0.5, "{}", lost(&g, them));
+        let (v, _) = g.script_blast(7, 9, [60.0, 1.87, -25.3], &blast, 0.0);
+        assert_eq!((v.len(), v[0].ty), (1, EXPLOSION_NOTHING_HIT));
+        blast.near_damage = 0.0;
+        let (v, hits) = g.script_blast(7, 9, at, &blast, 1.5);
+        assert_eq!((hits, v.iter().filter(|o| o.ty == STUN_PLAYER_MSG).count()), (2, 2), "one made to stun");
+        assert_eq!(lost(&g, me), 40.0);
     }
 
     /// A rejoined player (generation 1): the regen broadcasts carry the

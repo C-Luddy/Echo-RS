@@ -1004,7 +1004,7 @@ pub fn signature(secret: &str, key_id: &str, unix: u64, body: &[u8]) -> String {
     hex_lower(&mac.finalize().into_bytes())
 }
 
-fn hex_lower(b: &[u8]) -> String {
+pub fn hex_lower(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 

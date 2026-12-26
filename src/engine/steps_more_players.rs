@@ -1,0 +1,252 @@
+//! More steps about players: heals, shields, damage and stuns by a script, hits among teammates, whole teams, and where
+//! somebody's head is. (See `scripts` for how these files work.)
+
+use echo_script::{Act, Call, HostStep, Value};
+
+use super::steps_damage::{broken_or_not, change, life};
+use super::steps_objects::{four, numbers, own_if_unset};
+use super::steps_players::{in_seat, player_input, side, team_size};
+use super::*;
+use crate::engine::gear::{Out, ScriptLife, To};
+use crate::engine::replay::{Body, decode_body};
+
+const REMOVE_STUN: u64 = symbol("SR15RemoveStun");
+
+#[derive(Default)]
+pub struct State {
+    /// The players' guns hurt teammates too.
+    pub friendly_fire: bool,
+}
+
+pub fn steps() -> Vec<HostStep<Session>> {
+    const DAMAGEABLE: &[&str] = &["actor", "component"];
+    const PLAYER: &[&str] = &["actor"];
+    let mut rows = vec![
+        HostStep::act("R15NetDamageableHealNode", &["actor", "component", "healamt", "healer"], heal).price(4),
+        HostStep::act("R15NetDamageableSetCurrentShieldNode", &["actor", "arg1", "component"], |s, c| {
+            let shield = c.real(1);
+            change(s, c, |gear, who| gear.script_set_shield(who, shield), |_, _| Some(Vec::new()))
+        })
+        .price(4),
+        HostStep::act("R15NetDamageableDealDamageNode", &["actor", "bodypart", "componentname", "damageamount", "damagesource"], deal_damage).price(4),
+        HostStep::act("R15NetPunchableRemoveStunNode", DAMAGEABLE, remove_stun).price(4),
+        HostStep::act("R15NetEnableFriendlyFireNode", &["enable"], |s, c| {
+            s.scripts.state.more_players.friendly_fire = c.flag(0);
+            Act::Done
+        }),
+        HostStep::act("RemoveTagNode", &["actorname", "componentname", "tag"], |s, c| {
+            let tag = (own_if_unset(c, 0), c.symbol(2));
+            s.scripts.state.expr.tags.retain(|t| *t != tag);
+            Act::Done
+        }),
+        HostStep::ask("R15NetDamageableExpression", "currenthealth", DAMAGEABLE, |s, c| Value::Real(life(s, c).map_or(0.0, |l| l.health))),
+        HostStep::ask("R15NetDamageableExpression", "currentshield", DAMAGEABLE, |s, c| Value::Real(life(s, c).map_or(0.0, |l| l.shield))),
+        HostStep::ask("R15NetDamageableExpression", "maxhealth", DAMAGEABLE, |s, c| {
+            Value::Real(broken_or_not(s, c).map_or_else(|| life(s, c).map_or(0.0, |_| ScriptLife::MAX_HEALTH), |(_, max)| max))
+        }),
+        HostStep::ask("R15NetDamageableExpression", "maxshield", DAMAGEABLE, |s, c| {
+            let has_shield = broken_or_not(s, c).is_none() && life(s, c).is_some();
+            Value::Real(if has_shield { ScriptLife::MAX_SHIELD } else { 0.0 })
+        }),
+        HostStep::ask("R15NetDamageableExpression", "dead", DAMAGEABLE, |s, c| Value::Flag(life(s, c).is_some_and(|l| l.dead))),
+        HostStep::ask("R15NetTeamCountExpression", "teamcount", &["teamid"], |s, c| Value::Int(team_size(s, c.int(0)))),
+        HostStep::ask("R15NetTeamExpression", "teamcount", &["teamid"], |s, c| Value::Int(team_size(s, c.int(0)))),
+        HostStep::ask("R15NetTeamExpression", "teamalignment", &["teamid"], side),
+        HostStep::ask("R15NetTeamIndexToUserIdExpression", "userid", &["teamid", "teamidx"], in_seat),
+    ];
+    rows.extend(numbers!("R15NetPlayerExpression", "headpos", PLAYER, |s: &mut Session, c: &Call| body(s, c).map_or([0.0; 3], |b| b.pos)));
+    rows.extend(numbers!("R15NetPlayerExpression", "velocity", PLAYER, |s: &mut Session, c: &Call| body(s, c).map_or([0.0; 3], |b| b.vel)));
+    rows
+}
+
+/// From the last state the player's own game sent. Its place is the head's.
+fn body(s: &mut Session, c: &Call) -> Option<Body> {
+    let slot = player_input(s, c, 0)?.slot;
+    let peer = s.peers.get(s.slot_addr.get(slot)?.as_ref()?)?;
+    decode_body(peer.tape_body.as_deref()?)
+}
+
+/// Health first, then the shield. It brings nobody back to life.
+fn heal(s: &mut Session, c: &Call) -> Act {
+    let amount = c.real(2);
+    if amount.is_nan() || amount < 0.0 {
+        return Act::Dropped;
+    }
+    let healer = player_input(s, c, 3).and_then(|u| s.slot_addr.get(u.slot).copied().flatten());
+    change(
+        s,
+        c,
+        |gear, who| gear.script_heal(who, amount, healer),
+        |gear, wall| match gear.barrier_life(wall) {
+            Some((health, _)) if health > 0.0 => gear.script_barrier_health(wall, health + amount),
+            _ => Some(Vec::new()),
+        },
+    )
+}
+
+/// No player's doing: nobody gets the kill, and it asks for no team.
+fn deal_damage(s: &mut Session, c: &Call) -> Act {
+    let (part, amount, source) = (c.int(1) as u32, c.real(3), c.symbol(4));
+    if amount.is_nan() || amount <= 0.0 {
+        return Act::Done;
+    }
+    let at = body(s, c).map_or([0.0; 3], |b| b.pos);
+    change(
+        s,
+        c,
+        |gear, who| gear.hurt(who, amount, part, at, source.to_le_bytes(), None),
+        |gear, wall| match gear.barrier_life(wall) {
+            Some((health, _)) if health > 0.0 => gear.script_barrier_health(wall, health - amount),
+            _ => Some(Vec::new()),
+        },
+    )
+}
+
+fn remove_stun(s: &mut Session, c: &Call) -> Act {
+    let Some(player) = player_input(s, c, 0).filter(|u| u.stunned() && !s.scripts.silent) else {
+        return Act::Done;
+    };
+    let Some(addr) = s.slot_addr.get(player.slot).copied().flatten() else {
+        return Act::Done;
+    };
+    let mut message = s.info.level.to_le_bytes().to_vec();
+    message.extend(u64::from(player.id).to_le_bytes());
+    s.send_gear(addr, Out::new(To::All, REMOVE_STUN, message));
+    Act::Done
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::steps_damage::tests::own_map;
+    use super::super::steps_players::tests::{actor, answers, run};
+    use super::*;
+
+    fn on(slot: usize, more: &str) -> String {
+        format!(r#"{{"actor": {{"s": "{:016x}"}}{more}}}"#, actor(slot))
+    }
+
+    fn life_of(s: &mut Session, slot: usize) -> Vec<Value> {
+        let who = on(slot, "");
+        s.scripts.state.damage = Default::default();
+        answers(s, &["currenthealth", "currentshield", "dead"].map(|output| ("R15NetDamageableExpression", output, who.as_str())))
+    }
+
+    /// Guards the order in which damage and heals go through shield and health, and that the dead stay dead.
+    #[test]
+    fn a_script_hurts_and_heals() {
+        let (mut s, _, _) = own_map("mpl_more_damage_test");
+        let (health, shield) = (ScriptLife::MAX_HEALTH, ScriptLife::MAX_SHIELD);
+        let full = [Value::Real(health), Value::Real(shield), Value::Flag(false)];
+        assert_eq!(life_of(&mut s, 0), full);
+        run(&mut s, "R15NetDamageableSetCurrentShieldNode", &on(0, r#", "arg1": {"r": 10.0}"#));
+        assert_eq!(life_of(&mut s, 0), [Value::Real(health), Value::Real(10.0), Value::Flag(false)]);
+        run(&mut s, "R15NetDamageableDealDamageNode", &on(0, r#", "damageamount": {"r": 12.0}"#));
+        assert_eq!(life_of(&mut s, 0), [Value::Real(health), Value::Real(0.0), Value::Flag(false)], "the shield takes the hit that breaks it");
+        run(&mut s, "R15NetDamageableDealDamageNode", &on(0, r#", "damageamount": {"r": 2.0}"#));
+        assert_eq!(life_of(&mut s, 0), [Value::Real(health - 2.0), Value::Real(0.0), Value::Flag(false)]);
+        run(&mut s, "R15NetDamageableHealNode", &on(0, r#", "healamt": {"r": 5.0}"#));
+        assert_eq!(life_of(&mut s, 0), [Value::Real(health), Value::Real(3.0), Value::Flag(false)]);
+        run(&mut s, "R15NetDamageableDealDamageNode", &on(0, r#", "damageamount": {"r": 500.0}"#));
+        run(&mut s, "R15NetDamageableHealNode", &on(0, r#", "healamt": {"r": 500.0}"#));
+        assert_eq!(life_of(&mut s, 0), [Value::Real(0.0), Value::Real(0.0), Value::Flag(true)]);
+        assert_eq!(life_of(&mut s, 1), full);
+    }
+
+    /// Guards a script's hits and heals on a wall that breaks: never above its own full health, and a broken one stays broken.
+    #[test]
+    fn a_script_hurts_and_heals_a_wall() {
+        let (mut s, _, _) = own_map("mpl_more_wall_test");
+        let map = s.map.clone().unwrap();
+        let wall = map.object_at(map.map().target("wall")[0]).unwrap();
+        let on_wall = |more: &str| format!(r#"{{"actor": {{"s": "{wall:016x}"}}{more}}}"#);
+        let mut after = |step: &str, more: &str| {
+            run(&mut s, step, &on_wall(more));
+            answers(&mut s, &[("R15NetDamageableExpression", "currenthealth", &on_wall(""))])[0].real()
+        };
+        assert_eq!(after("R15NetDamageableDealDamageNode", r#", "damageamount": {"r": 30.0}"#), 20.0);
+        assert_eq!(after("R15NetDamageableHealNode", r#", "healamt": {"r": 5.0}"#), 25.0);
+        assert_eq!(after("R15NetDamageableHealNode", r#", "healamt": {"r": 500.0}"#), 50.0);
+        assert_eq!(after("R15NetDamageableDealDamageNode", r#", "damageamount": {"r": 50.0}"#), 0.0);
+        assert_eq!(after("R15NetDamageableHealNode", r#", "healamt": {"r": 5.0}"#), 0.0);
+    }
+
+    /// Guards what a script asks of one player's body, takes off him or ends for him: the other player's stays.
+    #[test]
+    fn a_players_body_tags_and_stun() {
+        let (mut s, players, _) = own_map("mpl_more_body_test");
+        for (k, player) in (0..).zip(players) {
+            let mut body = vec![0; 64];
+            crate::engine::replay::encode_body(&mut body, [k as f32, 2.0, 3.0], [0.0, 0.0, 0.0, 1.0], [0.0, 4.0 + k as f32, 0.0]);
+            s.peers.get_mut(&player).unwrap().tape_body = Some(body);
+        }
+        const STUNNED_AT: usize = 260;
+        let mut pose = vec![0; 64];
+        pose[STUNNED_AT / 8] = 1 << (STUNNED_AT % 8);
+        s.peers.get_mut(&players[1]).unwrap().tape_pose = Some(pose);
+
+        let who = on(1, "");
+        let got = answers(&mut s, &["headpos.x", "headpos.z", "velocity.y"].map(|output| ("R15NetPlayerExpression", output, who.as_str())));
+        for (value, expected) in got.iter().zip([1.0, 3.0, 5.0]) {
+            assert!((value.real() - expected).abs() < 0.01, "{got:?}");
+        }
+
+        let tag = |slot: usize, field: &str| format!(r#"{{"{field}": {{"s": "{:016x}"}}, "tag": {{"s": "00000000000000e5"}}}}"#, actor(slot));
+        run(&mut s, "AddTagNode", &tag(0, "actorname"));
+        run(&mut s, "AddTagNode", &tag(1, "actorname"));
+        run(&mut s, "RemoveTagNode", &tag(1, "actorname"));
+        let asked = [0, 1].map(|slot| tag(slot, "actor"));
+        let got = answers(&mut s, &[("ActorHasTagExpression", "output", &asked[0]), ("ActorHasTagExpression", "output", &asked[1])]);
+        assert_eq!(got, [Value::Flag(true), Value::Flag(false)]);
+
+        let ended = |s: &mut Session, slot: usize| {
+            run(s, "R15NetPunchableRemoveStunNode", &on(slot, ""));
+            let sent = std::mem::take(&mut s.peers.get_mut(&players[0]).unwrap().t.queued_reliable);
+            sent.into_iter().filter(|m| m.0 == REMOVE_STUN).count()
+        };
+        assert_eq!([ended(&mut s, 0), ended(&mut s, 1)], [0, 1], "only who is stunned");
+    }
+
+    /// Guards a map with "free for all": shots hurt teammates while its script says so, explosions don't, and only then.
+    #[test]
+    fn shots_among_teammates() {
+        const SHOT: u32 = 0;
+        const EXPLOSION: u32 = 4;
+        let (mut s, [first, second], _) = own_map("mpl_more_friendly_fire_test");
+        s.gear.teams.insert(first, 0);
+        s.gear.teams.insert(second, 0);
+        let hits = |s: &mut Session| {
+            steps_damage::before(s);
+            [SHOT, EXPLOSION].map(|kind| !s.gear.hurt(second, 1.0, kind, [0.0; 3], [0; 8], Some(first)).is_empty())
+        };
+        assert_eq!(hits(&mut s), [false, false]);
+        run(&mut s, "R15NetEnableFriendlyFireNode", r#"{"enable": {"b": true}}"#);
+        assert!(!steps_damage::settled(&s));
+        assert_eq!(hits(&mut s), [true, false]);
+        run(&mut s, "R15NetEnableFriendlyFireNode", r#"{"enable": {"b": false}}"#);
+        assert_eq!(hits(&mut s), [false, false]);
+    }
+
+    /// Guards the questions about teams against a team that doesn't exist.
+    #[test]
+    fn teams_as_a_whole() {
+        let (mut s, _, _) = own_map("mpl_more_teams_test");
+        let seat = |team: i32, seat: i32| format!(r#"{{"teamid": {{"i": {team}}}, "teamidx": {{"i": {seat}}}}}"#);
+        let (there, empty) = (seat(1, 0), seat(1, 3));
+        let got = answers(&mut s, &[("R15NetTeamIndexToUserIdExpression", "userid", &there), ("R15NetTeamIndexToUserIdExpression", "userid", &empty)]);
+        assert_eq!(got, [Value::Symbol(1), super::super::steps_players::NOBODY]);
+        assert_eq!([0, 1, 2, 9, -1, i32::MAX].map(|team| team_size(&mut s, team)), [1, 1, 0, 0, 0, 0]);
+    }
+
+    /// Guards maps that open and shut a goal by switching its object: it scored on while it was off.
+    #[test]
+    fn a_goal_that_is_off_takes_nothing() {
+        let (mut s, _, _) = own_map("mpl_more_goal_off_test");
+        s.arena.phase = Phase::Playing;
+        s.arena.goals_armed = true;
+        let goal = s.arena.goals[0].object;
+        for on in [false, true] {
+            run(&mut s, "EnableActorNode", &format!(r#"{{"actor": {{"s": "{goal:016x}"}}, "enable": {{"b": {on}}}}}"#));
+            assert_eq!([s.goal_takes(0, [0; 3]), s.goal_takes(1, [0; 3])], [on, true]);
+        }
+    }
+}

@@ -9,21 +9,32 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::wire::pb;
 use crate::wire::pb::envelope::Message as Em;
 use crate::wire::codec::DecodedMessage;
+use echo_server_map::Flow;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use super::body::Body;
 use super::goal;
+use super::map_file::MapFile;
 use super::msg::{self, *};
 use super::rules::{self, RULES, Rules, Target};
 use super::stats::{CombatStats, DiscTracker, Stat, Stats};
 use super::xmas::Season;
 use super::transport::{SessionCrypto, Transport, mac_matches, reliable_batch};
+use scripts::Scripts;
+
+// Here and not beside this file's other neighbours: its steps work on the
+// session's own fields.
+#[path = "scripts.rs"]
+pub mod scripts;
+#[path = "fixtures.rs"]
+pub mod fixtures;
 
 pub const MAX_SLOTS: usize = 16;
 /// Server frames per second (frame message, replication, rules): `--frame-hz`
@@ -243,8 +254,8 @@ const PIN_REBUMP: Duration = Duration::from_millis(500);
 const HOLDER_AHEAD_STATES: u8 = 6;
 const ENTRANT_HEADER: usize = 0x68;
 
-const TEAM_BLUE: u8 = 0;
-const TEAM_ORANGE: u8 = 1;
+pub(super) const TEAM_BLUE: u8 = 0;
+pub(super) const TEAM_ORANGE: u8 = 1;
 const TEAM_SPECTATOR: u8 = 2;
 const TEAM_SOCIAL: u8 = 3;
 const TEAM_MODERATOR: u8 = 4;
@@ -345,6 +356,8 @@ fn replay_goal_type(t: u16) -> u8 {
 
 struct Peer {
     t: Transport,
+    /// Its own hash of a map file's level: the first one it asked ids for (PC and Quest builds differ).
+    client_level: Option<u64>,
     stage: Stage,
     /// In the christmas lobby (`xmas.rs`)?
     xmas: bool,
@@ -473,6 +486,39 @@ struct Peer {
     reveal_at: Option<Instant>,
     /// When the game confirmed the match's vars (its loading screen's last wait).
     loaded_at: Option<Instant>,
+    /// The log has a line about this player's endless loading screen.
+    load_warned: bool,
+    /// What the map's scripts were last told of this player.
+    told: Option<scripts::Told>,
+    /// What their game told the scripts in this second.
+    said: super::script_gate::Said,
+    /// A map's script sent this player the event to return to the lobby.
+    sent_home: bool,
+}
+
+/// A map from a file: how long a player's game may load before the log says
+/// what it waits for.
+const LOADING_WARN: Duration = Duration::from_secs(60);
+/// Seconds until such a player is removed; 0: never.
+static LOADING_LIMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `--loading-limit`. Off unless the host sets it: nobody has seen yet that
+/// every game confirms the variables of a custom map.
+pub fn set_loading_limit(seconds: u64) {
+    LOADING_LIMIT.store(seconds, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn loading_limit() -> Option<Duration> {
+    let seconds = LOADING_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
+    (seconds > 0).then(|| Duration::from_secs(seconds))
+}
+
+/// `--custom-map-rewards`. Off unless the host sets it: whoever makes a map
+/// decides how fast a match on it is won.
+static CUSTOM_MAP_REWARDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_custom_map_rewards(on: bool) {
+    CUSTOM_MAP_REWARDS.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// A joust: the first grab after a centre launch, within this far of the
@@ -561,6 +607,9 @@ pub fn set_disc_fill(on: bool) {
 }
 
 const SPAWN_WAIT_MAX: Duration = Duration::from_secs(45);
+/// A map's scripts count a player whose game never says that it is in the level as there after this long, so that a mode
+/// that waits for everybody goes on. A slow PC or headset takes less.
+const SPAWN_ASSUMED: Duration = Duration::from_secs(180);
 
 /// The most other entrants a game is told of before it is in the match
 /// (arena and combat; the rest are introduced once it is, `reveal_unseen`).
@@ -633,6 +682,19 @@ impl Peer {
         self.equipment.is_some() || self.joined_at.is_some_and(|t| t.elapsed() > SPAWN_WAIT_MAX)
     }
 
+    /// What a map's scripts are told of him. A game that still loads loses what they do to him, so here his game has to have
+    /// shown that it is in the level: by his equipment, or by the variables, the last thing it waits for while loading.
+    fn in_level(&self) -> scripts::InLevel {
+        let long_ago = |t: Option<Instant>, wait| t.is_some_and(|t: Instant| t.elapsed() >= wait);
+        if self.equipment.is_some() || long_ago(self.loaded_at, REVEAL_LOADED_WAIT) {
+            scripts::InLevel::Yes
+        } else if long_ago(self.joined_at, SPAWN_ASSUMED) {
+            scripts::InLevel::Assumed
+        } else {
+            scripts::InLevel::No
+        }
+    }
+
     /// Whether it is settled which lobby this player is in: their game said,
     /// or is in the level by now and would have. Until then the objects that
     /// differ are not sent: a christmas player was given the stock ones for
@@ -658,6 +720,7 @@ impl Peer {
     fn new(t: Transport) -> Self {
         Self {
             t,
+            client_level: None,
             stage: Stage::Handshake,
             xmas: false,
             lobby_said: false,
@@ -723,6 +786,10 @@ impl Peer {
             in_match_at: None,
             reveal_at: None,
             loaded_at: None,
+            load_warned: false,
+            told: None,
+            said: Default::default(),
+            sent_home: false,
             ping_dirty: false,
             echo_ages: VecDeque::with_capacity(ECHO_SAMPLES),
             echo_logged: Instant::now(),
@@ -781,7 +848,7 @@ struct TouchEntry {
 // (the tube countdown, the doors) run on this clock.
 /// Goalie ping advantage: how far out from their goal's plane a defender's
 /// grab counts as the goalie's (mm).
-const GOALIE_ZONE_MM: i32 = 5_000;
+const GOALIE_ZONE_MM: f32 = 5_000.0;
 /// Echo ages kept per player for the ping estimate (native keeps 450).
 const ECHO_SAMPLES: usize = 450;
 
@@ -809,8 +876,6 @@ const EV_SD_CALLED: u64 = 0x0ae9_dc18_2d5a_c591;
 /// The overtime round being played (1, 2, ...; 0 outside overtime), set
 /// with sudden_death_new_round_enter (native private 2026-12-08).
 const VAR_OT_ROUND: u64 = 0x06cb_b12f_de97_0676;
-/// Native sits in sudden_death_new_round this long before the team-room walk.
-const SD_NEW_ROUND_SECS: f32 = 5.0;
 /// From a public match's return to lobby to the session's end, when
 /// everyone has gone by then.
 /// Players joining a public arena match within this of each other, for the
@@ -969,19 +1034,15 @@ enum Act {
 }
 
 // Public timings: the mp_arena_rules clients get (the host can change them).
-fn pre_match_secs() -> f32 {
-    super::msg::arena_public().pre_match_secs
-}
 fn launch_secs() -> f32 {
     super::msg::arena_public().launch_secs
 }
 /// The count native runs between round_start and pre_launch.
 const HOLD_SECS: f32 = 4.5;
-fn round_secs() -> f32 {
-    super::msg::arena_public().round_secs
+
+fn frames(secs: f32) -> u64 {
+    (secs * frame_hz() as f32) as u64
 }
-/// Private: the round_over count before the next round's walk.
-const ROUND_OVER_SECS: f32 = 10.0;
 
 /// A disc the server flies after its thrower's game went silent or left:
 /// what it needs to score should the disc go into a goal.
@@ -1012,6 +1073,8 @@ struct Arena {
     server_disc: bool,
     /// After the launch: the disc state word's high nibble reads 2.
     disc_live: bool,
+    /// When the disc last left a hand.
+    let_go: Option<Instant>,
     /// The disc was just launched: the first grab wins the joust.
     joust_open: bool,
     /// Last trusted disc position, for the goal-plane crossing.
@@ -1062,6 +1125,10 @@ struct Arena {
     granted: u32,
     /// The holder's last forwarded disc state (64 bytes, still moving).
     holder_state: Option<Vec<u8>>,
+    /// Speed (m/s) and spin (rad/s) of the disc as it last scored.
+    scored_with: ([f32; 3], [f32; 3]),
+    /// Runs of the scripts until a goal has reached all of them: one may pass it on to the next, a run each.
+    scored_runs: u64,
     /// The holder's disc in a hand, for filling gaps in it: see `fill_disc_gap`.
     disc_fill: Option<DiscFill>,
     /// The thrown disc, for filling the thrower's gaps: see `fill_flight_gap`.
@@ -1141,10 +1208,28 @@ struct Arena {
     /// Time ran out with the disc out of the goals: it stays in play (thrown,
     /// held, grabbed) until the next round's walk or the end of the match.
     disc_loose: bool,
+    /// A map's script moved the match on with the disc in play: the server
+    /// takes it from its last holder at the next launch.
+    disc_back_at_launch: bool,
+    /// For a map's scripts. A script that asks for one more goal gets its
+    /// points, as in the original: none before the first.
+    last_goal: Option<LastGoal>,
     rounds_played: u32,
-    /// The disc's last move touched each goal box ([blue goal, orange
-    /// goal]); a goal is the move that starts touching it.
-    goal_touch: [bool; 2],
+    /// The disc's last move touched these of `goals`, one bit
+    /// each; a goal is the move that starts touching it.
+    goal_touch: u64,
+    goals: Arc<[goal::Goal]>,
+    /// The map file's places for the disc, by the value of `VAR_DISC_SPAWN` (mm). Empty: the arena's.
+    spawns: Vec<(u8, (i32, i32, i32))>,
+}
+
+/// The two players as `slot | generation << 16`, all bits set for nobody.
+#[derive(Clone, Copy)]
+pub struct LastGoal {
+    pub team: u8,
+    pub points: u32,
+    pub scorer: u32,
+    pub assister: u32,
 }
 
 impl Arena {
@@ -1153,22 +1238,34 @@ impl Arena {
         self.own_public.unwrap_or_else(super::msg::arena_public)
     }
 
+    fn plan(&self) -> super::balance::Plan {
+        self.public().plan
+    }
+
+    #[cfg(test)]
     fn new(min_per_team: usize, private: bool) -> Self {
-        let rules = if private { super::msg::arena_private_rules() } else { Rules::default() };
-        let clock = if private { rules.round_secs() } else { round_secs() };
+        Self::with_rules(min_per_team, private.then(|| super::msg::blocks().arena_private.clone()), None)
+    }
+
+    /// `private`: a private match, and the rules it starts with.
+    fn with_rules(min_per_team: usize, private: Option<Rules>, own_public: Option<super::balance::ArenaPublic>) -> Self {
+        let public = own_public.unwrap_or_else(super::msg::arena_public);
+        let (private, rules) = (private.is_some(), private.unwrap_or_default());
+        let clock = if private { rules.round_secs() } else { public.round_secs };
         let mut a = Self {
-            own_public: None,
+            own_public,
             phase: Phase::Waiting,
             state: ST_PRE_MATCH,
             blue: 0,
             red: 0,
             clock,
-            countdown: if private { 0.0 } else { pre_match_secs() },
+            countdown: if private { 0.0 } else { public.pre_match_secs },
             countdown_running: false,
             disc_owner: u32::MAX,
             // Private: the disc is free to play with until the match starts.
             server_disc: !private,
             disc_live: false,
+            let_go: None,
             last_disc: None,
             frozen: None,
             parked: None,
@@ -1181,6 +1278,8 @@ impl Arena {
             disc_resets: 0,
             granted: u32::MAX,
             holder_state: None,
+            scored_with: Default::default(),
+            scored_runs: 0,
             parked_turn: None,
             disc_fill: None,
             flight_fill: None,
@@ -1204,7 +1303,7 @@ impl Arena {
             vars: Vec::new(),
             vars1: Vec::new(),
             s1_until: 0,
-            total_rounds: if private { rules.v[8] as u32 } else { 1 },
+            total_rounds: if private { rules.v[8] as u32 } else { public.plan.round_count },
             rules,
             blue_rounds: 0,
             red_rounds: 0,
@@ -1229,8 +1328,12 @@ impl Arena {
             overtime: false,
             ot_rounds: 0,
             disc_loose: false,
+            disc_back_at_launch: false,
+            last_goal: None,
             rounds_played: 0,
-            goal_touch: [false; 2],
+            goal_touch: 0,
+            goals: goal::stock(),
+            spawns: Vec::new(),
             disc_at: None,
             granted_at: Instant::now(),
             stuck_since: None,
@@ -1378,7 +1481,12 @@ impl Arena {
     /// Start (the disc is free to play with until the match starts).
     /// Where the server holds the disc while it publishes it.
     fn server_disc_pos(&self) -> (i32, i32, i32) {
-        self.frozen.or(self.parked).unwrap_or_else(|| disc_spawn_pos(self.flag(VAR_DISC_SPAWN).unwrap_or(2)))
+        self.frozen.or(self.parked).unwrap_or_else(|| self.spawn_place(self.flag(VAR_DISC_SPAWN).unwrap_or(2)))
+    }
+
+    fn spawn_place(&self, value: u8) -> (i32, i32, i32) {
+        let own = self.spawns.iter().find(|s| s.0 == value).or(self.spawns.first());
+        own.map_or_else(|| disc_spawn_pos(value), |s| s.1)
     }
 
     fn disc_free(&self) -> bool {
@@ -1572,7 +1680,7 @@ impl Arena {
         };
         self.sim_at = self.disc_heard;
         let handle = if self.granted != u32::MAX { self.granted } else { self.disc_owner };
-        let tracker = std::mem::take(&mut self.tracker);
+        let tracker = self.tracker.take();
         self.shot = self.sim.is_some().then_some(FlownShot { tracker, handle });
         self.server_disc = true;
         self.bump_resets();
@@ -1582,18 +1690,10 @@ impl Arena {
 
     /// The game's goal test (see goal.rs): the disc's move from `a` to `b`
     /// (mm) against each goal's trigger box, counted on the move that starts
-    /// touching it. Which goal (0 blue's, 1 orange's), and where it went in.
+    /// touching it. Which of `goals`, and where it went in.
     fn enters_goal(&mut self, a: Option<(i32, i32, i32)>, b: (i32, i32, i32)) -> Option<(usize, [i32; 3])> {
         let m = |(x, y, z): (i32, i32, i32)| [x, y, z].map(|v| v as f32 / 1000.0);
-        let mut entered = None;
-        for (i, g) in [&goal::BLUE_GOAL, &goal::ORANGE_GOAL].into_iter().enumerate() {
-            let hit = a.and_then(|a| g.hit(m(a), m(b)));
-            if !self.goal_touch[i] && entered.is_none() {
-                entered = hit.map(|h| (i, h.map(|c| (c * 1000.0).round() as i32)));
-            }
-            self.goal_touch[i] = hit.is_some();
-        }
-        entered
+        goal::entered(&self.goals, &mut self.goal_touch, |g| g.scored_by.main(), a.map(m), m(b))
     }
 
     /// Move the reset count past every client's, so they snap to the
@@ -1630,7 +1730,12 @@ impl Arena {
         // pre-match-done state with the round-start events, the tunnel doors
         // open, the graph walks round_start into a 4.5 s count, then
         // pre_launch runs the 15 s count in the tubes.
-        let r = f + (self.public().pre_match_secs as u64) * frame_hz();
+        self.round_start(f + (self.public().pre_match_secs as u64) * frame_hz());
+    }
+
+    /// The walk from pre-match-done to the launch.
+    fn round_start(&mut self, r: u64) {
+        let ev = |s, m, fl| Act::Event(s, m, fl);
         self.at(r, Act::Phase(Phase::Launch));
         self.at(r, Act::State(ST_PRE_MATCH_DONE));
         self.at(r, ev(EV_DISABLE_LOCAL_DISC, MOD_MATCH, FILTER_ALL));
@@ -1710,10 +1815,14 @@ impl Arena {
         self.shot_due = None;
         self.last_call = g;
         self.at(g + 1, ev13(call, MOD_ANNOUNCER));
-        let c = g + 1 + (celebrate * frame_hz() as f32) as u64;
-        self.at(c, Act::State(ST_GOAL[2]));
+        let replay = g + 1 + frames(celebrate);
+        self.at(replay, Act::State(ST_GOAL[2]));
+        self.at(replay + 1, Act::State(ST_GOAL[3]));
+        let c = self.celebration_end(g);
+        if c > replay {
+            self.at(replay + 1, Act::Countdown(self.plan().replay_secs));
+        }
         self.at(c, ev(EV_ROUND_RESTART));
-        self.at(c + 1, Act::State(ST_GOAL[3]));
         self.at(c + 1, ev(EV_DISABLE_LOCAL_DISC));
         self.at(c + 1, ev(EV_ROUND_START));
         self.at(c + 2, Act::State(ST_GOAL[4]));
@@ -1736,7 +1845,19 @@ impl Arena {
     /// After a goal: the score celebration before the team-room walk. In a
     /// private match it is the respawn time rule.
     fn celebration_secs(&self) -> f32 {
-        if self.private { self.rules.respawn_secs().max(1.0) } else { self.public().launch_secs }
+        if self.private {
+            return self.rules.respawn_secs().max(1.0);
+        }
+        let public = self.public();
+        public.plan.goal_secs.unwrap_or(public.launch_secs)
+    }
+
+    fn round_secs(&self) -> f32 {
+        if self.private { self.rules.round_secs() } else { self.public().round_secs }
+    }
+
+    fn best_of(&self) -> bool {
+        if self.private { self.rules.best_of() } else { self.plan().best_of }
     }
 
     /// The round counter var (the HUD shows it + 1): the rounds played.
@@ -1748,7 +1869,7 @@ impl Arena {
 
     /// Frame a goal scheduled at `g` hands over to the team-room walk.
     fn celebration_end(&self, g: u64) -> u64 {
-        g + 1 + (self.celebration_secs() * frame_hz() as f32) as u64
+        g + 1 + frames(self.celebration_secs()) + frames(self.plan().replay_secs)
     }
 
     /// Time up, tied, with overtime on: sudden death, as native sequenced
@@ -1810,7 +1931,7 @@ impl Arena {
             let draw = ["A", "B", "C", "D", "E", "F"][rand::random::<usize>() % 6];
             self.at(f + 2, say(crate::sns::symbol(&format!("MP_ANNOUNCER_0100{draw}_DRAW"))));
             self.at(f + 2, ev(EV_SD_CALLED));
-            f + 2
+            f + 2 + frames(rules.plan.sd_regulation_over_secs)
         };
         self.at(n + 1, Act::State(ST_SD_NEW_ROUND[0]));
         self.at(n + 1, Act::Var(VAR_OT_ROUND, Val::Lo32(self.ot_rounds)));
@@ -1818,9 +1939,9 @@ impl Arena {
             self.at(n + 1, Act::Flag(VAR_HOLD, 1));
         }
         self.at(n + 2, Act::State(ST_SD_NEW_ROUND[1]));
-        self.at(n + 2, Act::Countdown(SD_NEW_ROUND_SECS));
+        self.at(n + 2, Act::Countdown(rules.plan.sd_round_over_secs));
         // Then everyone goes back to the launchers, as after a goal.
-        let c = n + 2 + (SD_NEW_ROUND_SECS * frame_hz() as f32) as u64;
+        let c = n + 2 + frames(rules.plan.sd_round_over_secs);
         self.at(c, ev(EV_ROUND_RESTART));
         self.at(c, ev(EV_ROUND_START));
         self.at(c + 1, Act::Flag(VAR_LAUNCH_GATES, 0));
@@ -1845,8 +1966,11 @@ impl Arena {
     /// sudden_death_active off, then whatever ends the round. Returns the
     /// frame that comes next.
     fn leave_sudden_death(&mut self, f: u64) -> u64 {
-        self.at(f, Act::State(ST_GOAL[2]));
-        self.at(f, Act::State(ST_GOAL[3]));
+        // With a replay after the goal, these two came before it.
+        if frames(self.plan().replay_secs) == 0 {
+            self.at(f, Act::State(ST_GOAL[2]));
+            self.at(f, Act::State(ST_GOAL[3]));
+        }
         self.at(f, Act::Event(EV_RESTART_B, MOD_MATCH, FILTER_ALL));
         self.at(f + 1, Act::State(ST_POST_SUDDEN_DEATH[0]));
         self.at(f + 2, Act::State(ST_POST_SUDDEN_DEATH[1]));
@@ -1871,7 +1995,7 @@ impl Arena {
         }
         // Native: with a round count of 2, one round won ended the match.
         let need = self.total_rounds.div_ceil(2).max(1);
-        let majority = self.rules.best_of() && (self.blue_rounds >= need || self.red_rounds >= need);
+        let majority = self.best_of() && (self.blue_rounds >= need || self.red_rounds >= need);
         let decided = majority || self.rounds_played + 1 >= self.total_rounds;
         self.set_flag(VAR_MERCY_WIN, u8::from(mercy));
         // Out of overtime: native's post_sudden_death comes first.
@@ -1887,6 +2011,48 @@ impl Arena {
         if was_overtime {
             self.leave_sudden_death(f);
         }
+    }
+
+    /// The round's time is up: overtime if tied and allowed, else the round
+    /// (public: the match) is over.
+    fn time_up(&mut self, f: u64) {
+        if !self.private && self.blue == self.red && self.public().sudden_death {
+            let again = self.overtime;
+            self.start_sudden_death(f);
+            info!(score = self.blue, again, "time up, tied: sudden death");
+        } else if !self.private && self.total_rounds == 1 {
+            info!(blue = self.blue, orange = self.red, "match over");
+            self.end_match(f);
+        } else if !self.private {
+            info!(blue = self.blue, orange = self.red, "time up: round over");
+            self.end_round(f, false);
+        } else if self.blue == self.red && (self.overtime || self.rules.overtime(self.rounds_played + 1 >= self.total_rounds)) {
+            // Tied: the draw and overtime calls, everyone back to the
+            // launchers, then a launch; the next goal wins the round.
+            // A scoreless overtime round goes again.
+            let again = self.overtime;
+            self.start_sudden_death(f);
+            info!(score = self.blue, again, "time up, tied: overtime");
+        } else {
+            info!(blue = self.blue, orange = self.red, "time up: round over");
+            self.end_round(f, false);
+            info!(blue_rounds = self.blue_rounds, orange_rounds = self.red_rounds, over = self.phase == Phase::Over, "rounds");
+        }
+    }
+
+    /// A map's script starts the round anew: no points, and the walk to the
+    /// launch. The clock stays as it is, and players aren't put back.
+    fn force_start(&mut self, f: u64) {
+        self.schedule.clear();
+        self.goals_armed = false;
+        if !(self.private && self.rules.carry_points()) {
+            [self.blue, self.red] = [0; 2];
+        }
+        self.end_disc();
+        self.disc_back_at_launch = true;
+        self.phase = Phase::Goal;
+        self.at(f, Act::Flag(VAR_NOT_PLAYING, 1));
+        self.round_start(f);
     }
 
     /// Between rounds: round_over, then the same team-room walk a goal uses,
@@ -1906,8 +2072,9 @@ impl Arena {
         self.announce_result(f, self.blue.cmp(&self.red), false);
         self.at(f + 1, Act::State(ST_MATCH_END[1]));
         self.at(f + 1, Act::Flag(VAR_HOLD, 1));
-        self.at(f + 1, Act::Countdown(ROUND_OVER_SECS));
-        let r = f + 1 + (ROUND_OVER_SECS as u64) * frame_hz();
+        let round_over = if self.private { self.plan().private_round_over_secs } else { self.plan().round_over_secs };
+        self.at(f + 1, Act::Countdown(round_over));
+        let r = f + 1 + frames(round_over);
         // Back to the team rooms with the tunnel doors shut, then the same
         // start sequence the match began with: start_launch, round_begun
         // cleared, the ROUND WAIT TIME count, doors open, pre_launch.
@@ -1930,7 +2097,7 @@ impl Arena {
         self.at(l + 1, Act::Flag(VAR_LAUNCH_GATES, 0));
         self.at(l + 2, Act::State(ST_GOAL[5]));
         // ROUND WAIT TIME: the count in the team rooms before the launch.
-        let secs = self.rules.start_count();
+        let secs = if self.private { self.rules.start_count() } else { self.plan().team_room_secs };
         self.at(l + 2, Act::Countdown(secs));
         let e = l + 2 + (secs * frame_hz() as f32) as u64;
         self.at(e, Act::Phase(Phase::Launch));
@@ -1966,10 +2133,13 @@ impl Arena {
         // for a restart.
         self.end_disc();
         let ev = |s| Act::Event(s, MOD_MATCH, FILTER_ALL);
-        let hold = 15 * frame_hz();
-        let steps = [0, 1, hold, hold + 3 * frame_hz(), hold + 13 * frame_hz(), hold + 13 * frame_hz() + 1, hold + 28 * frame_hz()];
-        let winner = if self.blue >= self.red { VAR_BLUE_ROUND_SCORE } else { VAR_RED_ROUND_SCORE };
-        let result = if self.private && self.blue_rounds != self.red_rounds {
+        let times = self.plan();
+        let hold = frames(times.round_over_secs);
+        let podium = hold + frames(times.post_round_over_secs).max(1);
+        let stats = podium + frames(times.celebration_secs);
+        let lobby = stats + frames(times.personal_stats_secs);
+        let steps = [0, 1, hold, podium, stats, stats + 1, lobby];
+        let result = if self.blue_rounds != self.red_rounds {
             self.blue_rounds.cmp(&self.red_rounds)
         } else {
             self.blue.cmp(&self.red)
@@ -1978,14 +2148,18 @@ impl Arena {
         self.at(f, Act::Flag(VAR_END_DOORS, 1));
         self.at(f, Act::Flag(VAR_DISC_SPAWN, 2));
         self.at(f, Act::Flag(VAR_NOT_PLAYING, 1));
-        self.at(f, Act::Flag(winner, 1));
+        // In a public match of several rounds the rounds themselves are counted there.
+        if self.private || self.total_rounds == 1 {
+            let winner = if self.blue >= self.red { VAR_BLUE_ROUND_SCORE } else { VAR_RED_ROUND_SCORE };
+            self.at(f, Act::Flag(winner, 1));
+        }
         self.at(f, Act::Flag(VAR_LAUNCH_GATES, 0));
         self.at(f + 1, Act::Flag(VAR_HOLD, 1));
-        self.at(f + 1, Act::Countdown(15.0));
+        self.at(f + 1, Act::Countdown(times.round_over_secs));
         self.at(f + hold, Act::Flag(VAR_CELEBRATION, 1));
-        self.at(f + hold + 3 * frame_hz(), Act::Countdown(10.0));
-        self.at(f + hold + 3 * frame_hz() + 3, Act::Flag(VAR_POST_MATCH, 1));
-        self.at(f + hold + 13 * frame_hz() + 1, Act::Countdown(15.0));
+        self.at(f + podium, Act::Countdown(times.celebration_secs));
+        self.at(f + podium + 3, Act::Flag(VAR_POST_MATCH, 1));
+        self.at(f + stats + 1, Act::Countdown(times.personal_stats_secs));
         for (i, (at, st)) in steps.iter().zip(ST_MATCH_END).enumerate() {
             // A private match stays in personal stats (its podium up, the
             // count running on below zero) until Lobby is pressed (native
@@ -2008,7 +2182,7 @@ impl Arena {
             if let Some(e) = e {
                 // The return to the lobby goes a second before the count
                 // ends (42 s on, not 43 s): the games start back sooner.
-                let at = if e == EV_RETURN_TO_LOBBY { *at - RETURN_EARLY * frame_hz() } else { *at };
+                let at = if e == EV_RETURN_TO_LOBBY { (*at - RETURN_EARLY * frame_hz()).max(stats + 2) } else { *at };
                 self.at(f + at, ev(e));
             }
         }
@@ -2044,6 +2218,15 @@ impl SessionInfo {
     }
 }
 
+/// The full sets of replicated vars a session starts from: its map file's, or the ones recorded for its data.
+fn full_sets<'a>(map: Option<&'a MapFile>, info: &SessionInfo) -> Option<&'a [Vec<u8>]> {
+    match map {
+        // A map without variables: its players' games wait for none.
+        Some(m) => m.baseline(info.mode).filter(|sets| !sets.is_empty()),
+        None => baseline(info.data(), info.mode),
+    }
+}
+
 /// See [`SessionInfo::data`].
 pub fn data_level(mode: u64, level: u64) -> u64 {
     let c = captured();
@@ -2065,9 +2248,26 @@ pub fn data_level(mode: u64, level: u64) -> u64 {
 }
 
 pub struct Session {
+    /// The map file it is hosted from, if its level has one (`--maps`).
+    map: Option<Arc<MapFile>>,
+    /// The level whose rules and constants it runs on ([`SessionInfo::data`], or what the map file's mode says).
+    data: u64,
+    /// The map file's scripts.
+    scripts: Scripts,
+    /// What a map file has for a match by its scripts.
+    fixtures: Option<fixtures::Live>,
     pub info: SessionInfo,
     social: bool,
+    /// People meet here, by whatever rules: nobody is on a team and nothing ends it. The game's own lobby or a map file's.
+    lobby: bool,
+    /// The arena's own rules run.
     arena_level: bool,
+    /// The arena's own rules script runs the match, from a map file.
+    /// The map's scripts run the match and count points for the teams.
+    script_points: bool,
+    script_match: Arc<super::match_facts::MatchFacts>,
+    /// The map has a disc and the server follows it: always with the arena's rules, with others if its file names one.
+    follows_disc: bool,
     /// A combat match (Dyson, Combustion, Fission, Gauss): its round flow.
     combat: Option<super::combat::Combat>,
     combat_at: Option<Instant>,
@@ -2141,8 +2341,9 @@ pub struct Session {
     props_slot: Option<u64>,
     /// The last payload state's slot (`PROPS_HZ`), as `props_slot`.
     payload_slot: Option<u64>,
-    /// Someone's health changed since the last frame: the list's owner id.
-    health_due: Option<[u8; 8]>,
+    /// Someone's health changed since the last frame: the list's owner id, and
+    /// whether only a map's scripts changed it.
+    health_due: Option<([u8; 8], bool)>,
     /// `arena.server_disc` last frame: when the server takes the disc back
     /// (goal, match start, new round, restart) nobody owns it any more.
     server_disc_was: bool,
@@ -2219,6 +2420,9 @@ pub struct Session {
     /// arrives before it goes out ahead of the next server frame (`None`:
     /// it waits for the frame, the tick drive's way).
     relay_hold: Option<Duration>,
+    /// While the disc of a message with other objects is judged: nothing goes on yet. Inside: the count it goes on
+    /// under with them, if it was accepted.
+    disc_judged: Option<Option<u8>>,
     /// When the held relayed state goes out.
     relay_flush_at: Option<Instant>,
     /// When the last server frame went out.
@@ -2406,23 +2610,53 @@ fn hex_str(d: &[u8]) -> String {
 /// never returned to their pool.
 const POOLED_DESTROY_WINDOW: std::ops::Range<usize> = 40..56;
 
-/// The combat flow for a combat map, with the settings its clients get.
-fn combat_for(level: u64) -> Option<super::combat::Combat> {
+/// Whether this server's rules run the match. Not where a map file leaves it to scripts or to nobody, even if the level is
+/// the game's own: everything would count twice.
+pub(super) fn own_rules(flow: Option<Flow>) -> bool {
+    !matches!(flow, Some(Flow::Scripts | Flow::Relay))
+}
+
+/// The combat flow and the weapons for a match on `data`'s rules, on the map file's own objects if there is one.
+fn combat_on(map: Option<&MapFile>, mode: u64, data: u64, blocks: &Blocks) -> (Option<super::combat::Combat>, super::gear::Gear) {
+    let course = map.and_then(|m| m.course(mode));
+    let mut combat = if own_rules(map.and_then(|m| m.flow(mode))) { combat_for(data, course.clone(), blocks) } else { None };
+    let mut gear = super::gear::Gear::new();
+    if let Some(c) = combat.as_mut() {
+        if let Some(own) = map {
+            c.follow_file(own.map());
+        }
+        if mode == MODE_COMBAT_PRIVATE {
+            c.set_private();
+        }
+        match course {
+            Some(own) => gear.set_match_with(own.space, own.barriers.clone()),
+            None => gear.set_match(data),
+        }
+    }
+    if let Some(own) = map.and_then(|m| m.fixtures(mode)) {
+        gear.set_fixtures(own.space, own.barriers.clone(), !SOCIAL_MODES.contains(&mode));
+    }
+    gear.map_walls = map.and_then(MapFile::walls);
+    gear.map_table = map.and_then(MapFile::weapons);
+    if let Some(longest) = map.and_then(MapFile::longest_respawn) {
+        gear.dead_wait_up_to(longest);
+    }
+    (combat, gear)
+}
+
+/// The combat flow for a combat map, with the settings its clients get. `course`: a map file's, else the stock map's.
+fn combat_for(level: u64, course: Option<Arc<super::combat::Course>>, blocks: &Blocks) -> Option<super::combat::Combat> {
     if !super::combat::LEVELS.contains(&level) {
         return None;
     }
-    let blocks = super::msg::blocks();
     let block = blocks.balance.iter().find(|(l, _)| *l == level).map(|(_, b)| b.as_slice())?;
-    let name = match level {
-        super::combat::LEVEL_DYSON => "mpl_combat_dyson_map_settings",
-        super::combat::LEVEL_COMBUSTION => "mpl_combat_combustion_map_settings",
-        super::combat::LEVEL_FISSION => "mpl_combat_fission_map_settings",
-        _ => "mpl_combat_gauss_map_settings",
-    };
-    let settings = super::balance::document(block, name).unwrap_or_default();
+    let settings = super::balance::document(block, super::balance::map_settings_name(level)?).unwrap_or_default();
     let rules = super::balance::document(block, "mp_combat_rules").unwrap_or_default();
-    let components = ids_response(level, level, 0).map_or(1, |b| b.len().saturating_sub(8) / 10);
-    super::combat::Combat::new(level, components, settings, rules)
+    let stock = || {
+        let components = ids_response(level, level, 0).map_or(1, |b| b.len().saturating_sub(8) / 10);
+        super::combat::Course::stock(level, components).map(Arc::new)
+    };
+    Some(super::combat::Combat::on(course.or_else(stock)?, settings, rules))
 }
 
 fn u16_at(p: &[u8], o: usize) -> u16 {
@@ -2499,32 +2733,47 @@ fn top_awards_msg(picks: &[AwardPick]) -> Vec<u8> {
 
 impl Session {
     pub fn new(info: SessionInfo, min_per_team: usize) -> Self {
-        let data = info.data();
-        if data != info.level {
+        let map = super::map_file::for_match(info.mode, info.level);
+        let flow = map.as_ref().and_then(|m| m.flow(info.mode));
+        let data = map.as_ref().and_then(|m| m.data(info.mode)).unwrap_or_else(|| info.data());
+        if let (Some(m), Some(f)) = (&map, flow) {
+            info!(map = %m.map().name, version = %m.map().version, rules = f.name(), "hosted from its map file");
+        } else if data != info.level {
             info!(level = %super::filter::level_name(info.level), runs_as = %super::filter::level_name(data), "a level this server has no data for: hosted with its game type's usual map's");
         }
-        let social = SOCIAL_MODES.contains(&info.mode) || data == LEVEL_SOCIAL;
-        let arena_level = data == LEVEL_ARENA;
-        let private = arena_level && info.mode == MODE_ARENA_PRIVATE;
-        let handles = ids_response(data, data, info.mode).and_then(Handles::from_ids).unwrap_or(Handles::PUBLIC_ARENA);
-        let mut arena = Arena::new(min_per_team, private);
-        if private && let Some(c) = baseline(data, info.mode).and_then(|b| var_raw(&b[0], VAR_COUNTDOWN)) {
+        let own_rules = own_rules(flow);
+        let social = own_rules && data == LEVEL_SOCIAL || (map.is_none() && SOCIAL_MODES.contains(&info.mode));
+        let lobby = social || SOCIAL_MODES.contains(&info.mode);
+        let arena_level = own_rules && data == LEVEL_ARENA;
+        let script_match = map.as_ref().and_then(|m| m.script_match(info.mode)).unwrap_or_default();
+        let script_points = script_match.points;
+        let private = if script_points {
+            scripts::Kind::of(info.mode).is(scripts::Kind::PRIVATE)
+        } else {
+            flow.map_or(arena_level && info.mode == MODE_ARENA_PRIVATE, |f| f == Flow::ArenaPrivate)
+        };
+        let stock_handles = || ids_response(data, data, info.mode).and_then(Handles::from_ids).unwrap_or(Handles::PUBLIC_ARENA);
+        let handles = map.as_ref().and_then(|m| m.handles()).unwrap_or_else(stock_handles);
+        let own_blocks = map.as_ref().and_then(|m| m.blocks());
+        let own_public = own_blocks.as_ref().map(|b| b.arena_public);
+        let blocks = own_blocks.unwrap_or_else(super::msg::blocks);
+        let mut arena = Arena::with_rules(min_per_team, private.then(|| blocks.arena_private.clone()), own_public);
+        if private && let Some(c) = full_sets(map.as_deref(), &info).and_then(|b| var_raw(&b[0], VAR_COUNTDOWN)) {
             arena.countdown = f32::from_bits(c as u32);
         }
-        let mut combat = combat_for(data);
-        if info.mode == MODE_COMBAT_PRIVATE
-            && let Some(c) = combat.as_mut()
-        {
-            c.set_private();
-        }
-        let mut gear = super::gear::Gear::new();
-        if combat.is_some() {
-            gear.set_match(data);
-        }
-        Self {
+        let (combat, gear) = combat_on(map.as_deref(), info.mode, data, &blocks);
+        let mut session = Self {
             info,
+            map,
+            data,
+            scripts: Scripts::default(),
+            fixtures: None,
             social,
+            lobby,
             arena_level,
+            script_points,
+            script_match,
+            follows_disc: arena_level,
             combat,
             combat_at: None,
             combat_sent: HashMap::new(),
@@ -2573,7 +2822,7 @@ impl Session {
             voice_seq: [None; MAX_SLOTS],
             rules_gen: super::balance::generation(),
             own_balance: serde_json::Map::new(),
-            private_defaults: super::msg::arena_private_rules(),
+            private_defaults: blocks.arena_private.clone(),
             #[cfg(test)]
             scoring_for_test: None,
             voice_off: [0; MAX_SLOTS],
@@ -2595,6 +2844,7 @@ impl Session {
             map_switch: None,
             reloaded_at: None,
             relay_hold: None,
+            disc_judged: None,
             relay_flush_at: None,
             last_frame_at: None,
             lobby_gear_show_again: false,
@@ -2603,7 +2853,102 @@ impl Session {
             frame_repeats: 0,
             frame_bursts: 0,
             frame_gaps: Vec::new(),
+        };
+        session.set_out_disc();
+        session.start_scripts();
+        session
+    }
+
+    /// Builds for a map file's match, before anyone is here, what a frame would build at the first throw, shot or loose
+    /// object, or when the first player leaves: 7 to 110 ms each, once in the server's life.
+    pub fn load_ahead(&self) {
+        if self.map.is_none() {
+            return;
         }
+        let _ = super::body::disc();
+        if self.gear.map_walls.is_none() {
+            for level in [self.data, self.info.level] {
+                let _ = super::walls::solid(level);
+            }
+        }
+        if self.follows_disc {
+            let _ = super::walls::of(self.arena.tracker.field().walls);
+        }
+        let _ = super::walls::solid(LEVEL_SOCIAL);
+        if self.xmas_props.is_some() {
+            let _ = super::walls::christmas();
+        }
+    }
+
+    /// The map file's disc, goals and places. Where the arena's rules don't run, the disc is in play from the start.
+    fn set_out_disc(&mut self) {
+        let Some(file) = self.map.clone() else { return };
+        let mode = self.info.mode;
+        self.follows_disc = self.arena_level || file.follows_disc(mode);
+        if !self.follows_disc {
+            return;
+        }
+        let a = &mut self.arena;
+        a.goals = file.goals(mode);
+        a.spawns = file.disc_spawns(mode);
+        if !Arc::ptr_eq(&a.goals, &goal::stock()) {
+            let walls = if self.arena_level && self.gear.map_walls.is_none() { LEVEL_ARENA } else { self.info.level };
+            a.tracker.field = Some(Arc::new(goal::Field::new(&a.goals, walls)));
+        }
+        if !self.arena_level {
+            a.phase = Phase::Playing;
+            a.disc_live = true;
+            // A file that doesn't say where it is: the players' games know, and the first to touch it tells.
+            a.server_disc = !a.spawns.is_empty();
+            let home = self.disc_home();
+            self.arena.parked = self.arena.server_disc.then_some(home);
+        }
+    }
+
+    /// Where the disc begins, by the variable that says so.
+    fn disc_home(&self) -> (i32, i32, i32) {
+        let start = || full_sets(self.map.as_deref(), &self.info).and_then(|b| var_raw(b.first()?, VAR_DISC_SPAWN)).unwrap_or(2);
+        let set = self.arena.flag(VAR_DISC_SPAWN).or_else(|| self.scripts.vars.get(VAR_DISC_SPAWN).map(|v| v as u8));
+        self.arena.spawn_place(set.unwrap_or_else(|| start() as u8))
+    }
+
+    /// The holder's state says whether the disc is in a hand. The scripts hear of a grab and of a throw by this.
+    fn disc_in_hand(&mut self, held: bool) {
+        self.arena.let_go = if held { None } else { self.arena.let_go.or_else(|| Some(Instant::now())) };
+        let mut owner = None;
+        for e in self.disc_touches().filter(|e| e.held != held) {
+            e.held = held;
+            owner = Some(e.owner);
+        }
+        if let Some(owner) = owner {
+            self.tell_disc_touched((owner, !held), (owner, held));
+        }
+    }
+
+    /// A lobby's disc goes back to its place this long after it left its last player's hand, as native's does, though that
+    /// player's game still has it.
+    fn lobby_disc_home(&mut self) {
+        const AWAY: Duration = Duration::from_secs(5 * 60);
+        let a = &mut self.arena;
+        if a.let_go.is_some_and(|t| t.elapsed() >= AWAY) {
+            let live = a.disc_live;
+            a.take_disc();
+            (a.disc_live, a.let_go) = (live, None);
+            (a.sim, a.shot, a.disc_owner, a.holder_state) = (None, None, u32::MAX, None);
+            a.tracker.reset();
+        }
+    }
+
+    /// Whether this is the main disc in touch messages. Without a map file an arena has no other object, and on a level
+    /// that isn't the game's own the disc has that level's number.
+    fn touches_disc(&self, object: u32, entry: u32) -> bool {
+        self.follows_disc && (self.map.is_none() || (object, entry) == (msg::DISC_OBJECT_ID, 0))
+    }
+
+    /// The main disc's own rows of the touch table.
+    fn disc_touches(&mut self) -> impl Iterator<Item = &mut TouchEntry> {
+        let any = self.map.is_none();
+        self.touch.iter_mut().filter(move |(key, _)| any || **key == (u64::from(msg::DISC_OBJECT_ID), 0)).map(|(_, e)| e)
     }
 
     /// Event drive: relayed state goes out `hold` after it arrives instead
@@ -2945,8 +3290,8 @@ impl Session {
         if !self.stock_balance.remove(&addr) {
             return true;
         }
-        let data = self.info.data();
-        let blocks = super::msg::blocks();
+        let data = self.balance_level();
+        let blocks = self.blocks();
         if let Some((_, body)) = blocks.balance.iter().find(|(l, _)| *l == data) {
             debug!(%addr, "EchoCombat seen: its gear tables");
             self.reliable_to(addr, BALANCE_UPDATE, body);
@@ -2954,14 +3299,30 @@ impl Session {
         true
     }
 
+    /// The balance settings of this match: with the map's own rules, if it has some.
+    fn blocks(&self) -> Arc<Blocks> {
+        self.map.as_ref().and_then(|m| m.blocks()).unwrap_or_else(super::msg::blocks)
+    }
+
+    /// The public arena values of this match's map and of its own `game-balance`.
+    fn own_public(&self) -> Option<super::balance::ArenaPublic> {
+        let of_map = self.map.as_ref().and_then(|m| m.blocks());
+        let of_match = super::balance::arena_for_match(&self.own_balance, &self.blocks());
+        of_match.or_else(|| of_map.map(|b| b.arena_public))
+    }
+
+    fn balance_level(&self) -> u64 {
+        super::map_file::balance_level(self.data, self.info.mode, self.info.level)
+    }
+
     /// The gear tables for this game: EchoCombat's if VeilNet showed it has
     /// EchoCombat (or the server has none), else the stock ones.
     fn send_balance(&mut self, to: SocketAddr) {
         self.balance_wait.remove(&to);
         let stock = super::balance::echocombat_base() && !self.ec_clients.contains(&to);
-        let all = super::msg::blocks();
+        let all = self.blocks();
         let blocks = if stock { &all.balance_stock } else { &all.balance };
-        let data = self.info.data();
+        let data = self.balance_level();
         match blocks.iter().find(|(l, _)| *l == data) {
             Some((_, body)) => {
                 let body = match super::balance::overlay(body, &self.own_balance) {
@@ -3030,12 +3391,29 @@ impl Session {
         }
     }
 
+    /// What scripts caused goes through their gate now too.
+    fn send_gear_due(&mut self, due: Vec<(SocketAddr, super::gear::Out)>) {
+        let (by_script, others): (Vec<_>, Vec<_>) = due.into_iter().partition(|(_, o)| o.by_script);
+        for (from, o) in others {
+            self.send_gear(from, o);
+        }
+        if by_script.is_empty() {
+            return;
+        }
+        self.open_gate();
+        for (from, o) in by_script {
+            self.send_gear(from, o);
+        }
+        self.close_gate();
+    }
+
     fn send_gear(&mut self, from: SocketAddr, o: super::gear::Out) {
         use super::gear::To;
         let o = self.gear.finish(o);
         // Health goes out once a frame, everyone's in one (`send_health`).
         if o.ty == super::gear::HEALTH_BROADCAST {
-            self.health_due = o.body.get(..8).and_then(|b| b.try_into().ok());
+            let by_scripts = o.by_script && self.health_due.is_none_or(|(_, by_scripts)| by_scripts);
+            self.health_due = o.body.get(..8).and_then(|b| b.try_into().ok()).map(|owner| (owner, by_scripts));
             return;
         }
         // A gear station's bit cleared (the gun put back, or the player
@@ -3049,6 +3427,7 @@ impl Session {
             if let Some(c) = self.combat.as_mut() {
                 c.station_freed(index);
             }
+            self.fixture_stand_freed(index);
         }
         match o.to {
             To::Sender => self.reliable_to(from, o.ty, &o.body),
@@ -3063,13 +3442,20 @@ impl Session {
     /// their healing sound again with the next: dozens of copies a second,
     /// as soon as two players were healed together.
     fn send_health(&mut self) {
-        let Some(owner) = self.health_due.take() else { return };
+        let Some((owner, mut by_scripts)) = self.health_due.take() else { return };
         for (_, o) in self.gear.heal_now(Instant::now()) {
+            by_scripts = false;
             self.gear.finish(o);
         }
         let Some(o) = self.gear.health_now(owner) else { return };
+        if by_scripts {
+            self.open_gate();
+        }
         for p in self.peers.values_mut().filter(|p| p.stage == Stage::Joined) {
             p.t.queue_reliable(o.ty, &o.body);
+        }
+        if by_scripts {
+            self.close_gate();
         }
     }
 
@@ -3228,8 +3614,38 @@ impl Session {
         }
     }
 
-    fn on_message(&mut self, from: SocketAddr, m: DecodedMessage, reliable: bool) {
+    /// The answer to `from` asking for `level`'s ids, when the map file has it. The first level asked for that is
+    /// the map's own also says which build of the map the player has.
+    fn map_ids(&mut self, from: SocketAddr, level: u64) -> Option<Vec<u8>> {
+        let map = self.map.as_ref()?;
+        let p = self.peers.get_mut(&from)?;
+        if p.client_level.is_none() && let Some(alias) = map.alias(self.info.mode, level) {
+            p.client_level = Some(level);
+            p.t.alias = Some(alias);
+        }
+        map.ids_reply(p.client_level?, level)
+    }
+
+    /// The level whose object `object` is, for a touch reply. The disc of a map file goes by the stock arena's name
+    /// until it reaches the client ([`super::map_file::Alias`]).
+    fn touch_level(&self, object: u32, entry: u32) -> u64 {
+        match &self.map {
+            Some(_) if object == msg::DISC_OBJECT_ID => LEVEL_ARENA,
+            Some(m) => self.fixtures.as_ref().and_then(|f| f.level_of(object, entry)).unwrap_or(m.map().level),
+            None => self.info.level,
+        }
+    }
+
+    fn on_message(&mut self, from: SocketAddr, mut m: DecodedMessage, reliable: bool) {
         let ty = m.type_;
+        if self.map.is_some() && let Some(alias) = self.peers.get(&from).and_then(|p| p.t.alias.clone()) {
+            if self.follows_disc && let Some(data) = alias.disc_among_others(ty, &m.data) {
+                self.disc_judged = Some(None);
+                self.on_message(from, DecodedMessage { size_bytes: data.len() as u32, type_: ty, mailbox: m.mailbox, data }, reliable);
+                alias.settle_disc(&mut m.data, self.disc_judged.take().flatten());
+            }
+            alias.incoming(ty, &mut m.data);
+        }
         let d = m.data.as_slice();
         if let Some(p) = self.peers.get_mut(&from) {
             let obj = if d.len() >= 8 { u32::from_le_bytes([d[4], d[5], d[6], d[7]]) } else { 0 };
@@ -3286,8 +3702,12 @@ impl Session {
             _ if stage != Stage::Joined => {}
             IDS_REQUEST => {
                 let level = d.get(..8).map(|b| u64::from_le_bytes(b.try_into().unwrap_or([0; 8]))).unwrap_or(0);
+                if let Some(body) = self.map_ids(from, level) {
+                    self.reliable_to(from, IDS_RESPONSE, &body);
+                    return;
+                }
                 // The session's own level answers with the data it runs on.
-                let data = self.info.data();
+                let data = self.data;
                 let asked = level;
                 let level = if level == self.info.level { data } else { level };
                 match ids_reply(level, data, self.info.mode) {
@@ -3296,6 +3716,12 @@ impl Session {
                     // waits for ids forever.
                     Some(body) if asked != level => self.reliable_to(from, IDS_RESPONSE, &relabel_level(body, asked)),
                     Some(body) => self.reliable_to(from, IDS_RESPONSE, body),
+                    // The game waits for an answer for as long as it takes,
+                    // and an empty list is one.
+                    None if self.map.is_some() => {
+                        warn!(%from, level = format_args!("{level:#018x}"), "a level the map file doesn't name asks for ids: answered with none");
+                        self.reliable_to(from, IDS_RESPONSE, &asked.to_le_bytes());
+                    }
                     None => debug!(%from, level = format_args!("{level:#018x}"), "no ids response for level"),
                 }
             }
@@ -3309,7 +3735,7 @@ impl Session {
                 }
             }
             REPLICATED_READY => {
-                if baseline(self.info.data(), self.info.mode).is_none() {
+                if full_sets(self.map.as_deref(), &self.info).is_none() {
                     warn!(level = format_args!("{:#018x}", self.info.level), "no replicated baseline for this level; client will wait");
                 } else if let Some(p) = self.peers.get_mut(&from) {
                     p.rep_ready = true;
@@ -3394,7 +3820,8 @@ impl Session {
                 // (the team orbs, inside the area): freeing the stations then
                 // took the player's gun as they picked a team.
                 let team_change = self.peers.get(&from).and_then(|p| p.team_changed_at).is_some_and(|t| t.elapsed() < TEAM_LOADOUT_WINDOW);
-                if self.social && !team_change {
+                let by_scripts = self.fixtures.is_some() && SOCIAL_MODES.contains(&self.info.mode);
+                if (self.social || by_scripts) && !team_change {
                     for o in self.gear.loadout_number(from) {
                         self.send_gear(from, o);
                     }
@@ -3435,8 +3862,12 @@ impl Session {
                 }
             }
             // Native relays none of the clients' own destroys: the server's
-            // destroy above is the only one anyone receives.
-            ACTOR_DESTROY if reliable => debug!(%from, body = %hex_str(d), "client pooled-actor destroy (not relayed)"),
+            // destroy above is the only one anyone receives. What a map's
+            // scripts created here is the exception.
+            ACTOR_DESTROY if reliable => {
+                let gone = self.created_object_is_gone(from, d);
+                debug!(%from, gone, body = %hex_str(d), "client pooled-actor destroy");
+            }
             PLAYER_PUSH if reliable => {
                 self.pushed_by_other(d);
                 let pushed = d.len().checked_sub(4).map(|o| usize::from(u16_at(d, o)));
@@ -3530,12 +3961,15 @@ impl Session {
                 p.state_stamp = Some(stamp);
             }
         }
+        if ty == PHYSICS && self.scripts.on {
+            self.scripts_saw_physics(from, d);
+        }
         if ty == PHYSICS && self.arena_level {
             self.gear.arena_body(from, d);
             self.speedster_sample(from, d);
         }
         // Kept for replays and for holding a filled disc at the hand.
-        if self.arena_level && d.len() == 64 && (ty == PLAYER_STATE || (ty == PHYSICS && d[4..8] == super::gear::BODY_OBJECT))
+        if self.follows_disc && d.len() == 64 && (ty == PLAYER_STATE || (ty == PHYSICS && d[4..8] == super::gear::BODY_OBJECT))
             && let Some(p) = self.peers.get_mut(&from)
             && p.slot == Some(usize::from(u16_at(d, 0)))
         {
@@ -3544,7 +3978,7 @@ impl Session {
             } else {
                 p.tape_body = Some(d.to_vec());
             }
-            if ty == PHYSICS {
+            if ty == PHYSICS && self.arena_level {
                 self.check_body(from, d);
             }
         }
@@ -3568,20 +4002,25 @@ impl Session {
                     return;
                 }
             }
-            if ty == PHYSICS && self.combat.is_some() {
+            if ty == PHYSICS && (self.combat.is_some() || self.fixtures.is_some()) {
                 self.gear.observe_physics(from, d);
+                if self.loose_objects(from, key, d) {
+                    return;
+                }
             }
         }
-        if ty == super::combat::TOUCH_STATE && self.combat.is_some() {
+        if ty == super::combat::TOUCH_STATE
+            && let Some(payload) = self.combat.as_ref().map(|c| c.touch_entry()).or_else(|| self.scripts_payload_touch())
+        {
             // A hand on the payload claims it (native).
-            if let Some((_, on)) = super::combat::payload_touch(d)
+            if let Some((_, on)) = super::combat::payload_touch(d, payload)
                 && let Some(p) = self.peers.get_mut(&from)
             {
                 p.on_payload = on;
             }
         }
         if ty == PLAYER_STATE || ty == PHYSICS {
-            if ty == PHYSICS && self.arena_level {
+            if ty == PHYSICS && self.follows_disc && (self.map.is_none() || super::map_file::entry(ty, d) == Some(0)) {
                 // Native (public match, 2026-11-16): once the disc is granted to
                 // someone, the previous holder's states (it keeps sending them
                 // for 150-200 ms, more on high ping, until the grant reaches it)
@@ -3626,11 +4065,12 @@ impl Session {
                         self.arena.disc_heard = Instant::now();
                         let mut f = d.to_vec();
                         f[24] = (f[24] & 0xf0) | (self.arena.disc_resets & 0xf) as u8;
-                        for e in self.touch.values_mut() {
-                            e.held = f[25] & 0xf == 2;
-                        }
+                        self.disc_in_hand(f[25] & 0xf == 2);
                         // As native: with the next server frame, once.
-                        self.relay_mailbox(from, ty, key, &f);
+                        match &mut self.disc_judged {
+                            Some(count) => *count = Some((self.arena.disc_resets & 0xf) as u8),
+                            None => self.relay_mailbox(from, ty, key, &f),
+                        }
                         if f[25] & 0xf == 2 {
                             self.note_held_disc(from, key, &f);
                             self.arena.flight_fill = None;
@@ -3686,11 +4126,12 @@ impl Session {
     /// everyone hears everyone.
     fn team_only_voice(&self) -> bool {
         let before = match self.arena.phase {
+            _ if self.script_points => self.script_waits(),
             Phase::Waiting => true,
             Phase::Countdown => !self.arena.private,
             _ => false,
         };
-        self.arena_level
+        (self.arena_level || self.script_points)
             && !before
             && self.arena.phase != Phase::Over
             && if self.arena.private { self.arena.rules.team_only_voice() } else { self.arena.public().team_voice }
@@ -3862,16 +4303,17 @@ impl Session {
     }
 
     fn assign_team(&mut self, addr: SocketAddr) {
-        let social = self.social;
+        let lobby = self.lobby;
         let count = |s: &Self, t: u8| s.peers.values().filter(|p| p.stage == Stage::Joined && p.team == t).count();
         let (b, o) = (count(self, TEAM_BLUE), count(self, TEAM_ORANGE));
         let Some(p) = self.peers.get(&addr) else { return };
-        let team = if social {
+        let team = if lobby {
             TEAM_SOCIAL
         } else {
-            // Joiners past a full team (`max_per_team`) play on the other
+            // Joiners past a full team (`team_max`) play on the other
             // team or watch.
-            let room = |n: usize| n < max_per_team();
+            let most = self.team_max();
+            let room = |n: usize| n < most;
             let pick = if room(b) && (b <= o || !room(o)) {
                 TEAM_BLUE
             } else if room(o) {
@@ -3884,7 +4326,7 @@ impl Session {
             // the match by parties, but they join one by one, so a party's
             // second player always found its team ahead by one. Moving them
             // then split parties. Only team switches keep teams even.
-            let has_room = |t: u8| self.peers.iter().filter(|(a, q)| **a != addr && q.stage == Stage::Joined && q.team == t).count() < max_per_team();
+            let has_room = |t: u8| self.peers.iter().filter(|(a, q)| **a != addr && q.stage == Stage::Joined && q.team == t).count() < most;
             // Public arena: a joiner who would put their team 2 ahead goes on
             // the other, unless a party is arriving (someone joined that team,
             // as asked, moments ago: the matchmaker evens matches by
@@ -3929,7 +4371,7 @@ impl Session {
             0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0, 0, 0, 0, 0, 0, 0, 0x01, 0, 0, 0, 0x00,
         ];
         b[32..40].copy_from_slice(&self.info.mode.to_le_bytes());
-        let level: i64 = if self.social { self.info.level as i64 } else { -1 };
+        let level: i64 = if self.lobby { self.info.level as i64 } else { -1 };
         b[56..64].copy_from_slice(&level.to_le_bytes());
         b
     }
@@ -3961,26 +4403,33 @@ impl Session {
             }
         }
         if by_slot.is_empty() {
-            by_slot.push(serde_json::json!({"team": if self.social { TEAM_SOCIAL } else { TEAM_BLUE }, "teamslot": 0}));
+            by_slot.push(serde_json::json!({"team": if self.lobby { TEAM_SOCIAL } else { TEAM_BLUE }, "teamslot": 0}));
         }
-        let start = self.started.elapsed().as_secs();
-        let start_time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) - start;
         // A map switch: the new level at once, "not in game" until the reload.
         let (level, ingame) = self.map_switch.map_or((self.info.level, true), |(l, _)| (l, false));
-        let json = serde_json::json!({
+        let mut json = serde_json::json!({
             "battlepassstatgroup": "",
             // Signed like native's own JSON: echo_arena's hash is above i64::MAX.
             "gametype": self.info.mode as i64,
             "ingame": ingame,
             "level": level as i64,
-            "starttime": start_time,
+            "starttime": self.start_time(),
             "team": [{"alignment": 0}, {"alignment": 1}],
             "user": by_slot,
         });
+        if !self.scripts.silent {
+            self.scripts.state.lobby_owner.add_to(&mut json);
+        }
         let mut out = vec![0u8];
         out.extend_from_slice(json.to_string().as_bytes());
         out.push(0);
         out
+    }
+
+    /// Seconds since 1970.
+    fn start_time(&self) -> u64 {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        now.saturating_sub(self.started.elapsed().as_secs())
     }
 
     /// An earlier entrant's state, restated for a newcomer's join batch.
@@ -4272,7 +4721,12 @@ impl Session {
         // grant was addressed to the level's object.
         let object = u32_at(0);
         let actor_id = u64::from(object);
-        let last = self.touch_seq.get(&(idx, actor_id)).copied().unwrap_or(0);
+        let disc = self.touches_disc(object, entry_id);
+        // A map's disc goes by another name here than in the players' games
+        // (`Alias`), which count it with the other objects of its level.
+        let level = self.map.as_ref().filter(|_| object == msg::DISC_OBJECT_ID).and_then(|m| m.disc_set()).unwrap_or(object);
+        let counted = (idx, u64::from(level));
+        let last = self.touch_seq.get(&counted).copied().unwrap_or(0);
         let want = ((u32::from(last) + 1) % 0xffff) as u16;
         if seq != want {
             debug!(%from, seq, want, actor = format_args!("{actor_id:016x}"), "touch request out of order (dropped)");
@@ -4284,7 +4738,7 @@ impl Session {
                 p.grabs_refused += 1;
                 p.grabs_refused
             });
-            if refused.is_some_and(|n| n >= GRABS_REFUSED_LOG) && self.arena_level {
+            if refused.is_some_and(|n| n >= GRABS_REFUSED_LOG) && disc {
                 info!(%from, slot = idx, seq, want, ahead, refused, "grab requests dropped as out of order");
             }
             if !(ahead && refused.is_some_and(|n| n >= GRABS_REFUSED_LOG)) {
@@ -4292,7 +4746,7 @@ impl Session {
             }
             info!(%from, slot = idx, seq, want, "grab requests out of step: resynced to this one");
         }
-        self.touch_seq.insert((idx, actor_id), seq);
+        self.touch_seq.insert(counted, seq);
         // The christmas lobby numbers this object's entries its own way.
         let own = u64::from(self.own_season(from, object, entry_id)) << 32;
         let key = (actor_id | own, entry_id);
@@ -4302,7 +4756,7 @@ impl Session {
         // the grant carries it and the server stamps it into the holder's
         // forwarded transforms, which is how the other clients switch to
         // the new holder's disc.
-        if self.arena_level {
+        if disc {
             e.generation = (self.arena.disc_resets & 0xf) as u8;
         }
         let release = new_owner == u32::MAX;
@@ -4312,7 +4766,7 @@ impl Session {
         // A private match before Start is free play: declined there, every
         // grab went by the disc states alone, whose reset count never moved,
         // so a second player's disc was ignored by the others.
-        let locked = self.arena_level && !release && !self.arena.disc_free();
+        let locked = !release && if disc { !self.disc_free() } else { self.loose_locked(object, entry_id) };
         // An object whose owner has left is nobody's (native strips a player
         // who leaves of all they own).
         if e.owner != u32::MAX && !self.handle_present(e.owner) {
@@ -4320,13 +4774,13 @@ impl Session {
         }
         // Native: never a spectator's.
         let watching = !release && self.slot_addr.get((new_owner & 0xffff) as usize).copied().flatten().and_then(|a| self.peers.get(&a)).is_some_and(|p| matches!(p.team, TEAM_SPECTATOR | TEAM_MODERATOR));
-        let goalie = self.arena_level && !release && !locked && new_owner == sender && self.goalie_wins(from, e.owner);
+        let goalie = disc && !release && !locked && new_owner == sender && self.goalie_wins(from, e.owner);
         // Safety net: the server names a holder who has the disc out of hand,
         // and other players, who see someone else (or nobody) holding it,
         // keep being refused. Their games never get the holder's disc, so
         // only the holder could take it. Past `STUCK_DISC` of that, the
         // next asker gets it.
-        let mismatch = self.arena_level
+        let mismatch = disc
             && !release
             && !locked
             && new_owner == sender
@@ -4334,7 +4788,7 @@ impl Session {
             && e.owner != sender
             && !e.held
             && believed != e.owner;
-        if self.arena.stuck_since.is_some_and(|(owner, _)| owner != e.owner) {
+        if disc && self.arena.stuck_since.is_some_and(|(owner, _)| owner != e.owner) {
             self.arena.stuck_since = None;
         }
         let stuck = mismatch && self.arena.stuck_since.is_some_and(|(_, s)| s.elapsed() >= STUCK_DISC);
@@ -4356,7 +4810,7 @@ impl Session {
         }
         debug!(%from, grant, actor = format_args!("{actor_id:016x}"), entry_id, owner = e.owner, new_owner, believed, stamp, owner_stamp = e.stamp, contact, locked, "touch decision");
         let mut reply = [0u8; 0x20];
-        reply[0..8].copy_from_slice(&touch_object(object, self.info.level).to_le_bytes());
+        reply[0..8].copy_from_slice(&touch_object(object, self.touch_level(object, entry_id)).to_le_bytes());
         reply[0x0c..0x10].copy_from_slice(&entry_id.to_le_bytes());
         reply[0x10..0x18].copy_from_slice(actor);
         reply[0x1a..0x1c].copy_from_slice(&seq.to_le_bytes());
@@ -4367,9 +4821,9 @@ impl Session {
                 p.grabs_refused += 1;
             }
         }
-        if grant {
+        if grant && disc {
             self.arena.stuck_since = None;
-        } else if self.arena_level && !release {
+        } else if !grant && disc && !release {
             let refused = self.peers.get(&from).map_or(0, |p| p.grabs_refused);
             if refused == GRABS_REFUSED_LOG || (refused > GRABS_REFUSED_LOG && refused % 10 == 0) {
                 info!(
@@ -4391,14 +4845,14 @@ impl Session {
         if grant {
             let prev_owner = e.owner;
             let ent = self.touch.get_mut(&key).expect("inserted");
-            ent.generation = if self.arena_level {
+            ent.generation = if disc {
                 let g = ((u32::from(e.generation) + 1) % DISC_COUNTS) as u8;
                 self.arena.disc_resets = u32::from(g);
                 g
             } else {
                 (ent.generation + 1) % super::props::GENERATIONS as u8
             };
-            if self.arena_level && !release {
+            if disc && !release {
                 // A joust is only won in the middle of the map, soon after a
                 // launch from the centre: a disc grabbed after it drifted
                 // or was knocked into a team's half is no joust.
@@ -4422,6 +4876,7 @@ impl Session {
                 self.note_takeover(from, new_owner, self.arena.disc_resets, stamp as u32);
                 if self.arena.granted != new_owner {
                     self.arena.granted_at = Instant::now();
+                    self.arena.let_go = None;
                 }
                 self.arena.granted = new_owner;
                 self.arena.disc_heard = Instant::now();
@@ -4441,6 +4896,10 @@ impl Session {
             ent.owner = new_owner;
             ent.stamp = stamp;
             ent.held = false;
+            if disc && object == msg::DISC_OBJECT_ID {
+                self.tell_disc_touched((prev_owner, e.held && prev_owner != u32::MAX), (new_owner, false));
+            }
+            let ent = self.touch.get_mut(&key).expect("inserted");
             reply[0x08..0x0c].copy_from_slice(&new_owner.to_le_bytes());
             // 0x10: by contact, not by hand. 0x20: the requester already held it
             // (native sets it on a re-grab; without it the client plays the
@@ -4463,10 +4922,14 @@ impl Session {
                     props.on_grant(from, new_owner, object, entry_id, generation);
                 }
             }
+            if self.fixtures.is_some() && !disc {
+                let generation = self.touch.get(&key).map_or(0, |t| t.generation);
+                self.loose_granted(from, !release, object, entry_id, generation);
+            }
         } else {
             // A close call: someone else got the disc just before. Logged
             // with both pings, to see how often the lower ping decides it.
-            if self.arena_level && !release && !locked && e.owner != u32::MAX && e.owner != sender {
+            if disc && !release && !locked && e.owner != u32::MAX && e.owner != sender {
                 let since_ms = self.arena.granted_at.elapsed().as_millis();
                 if since_ms < 200 {
                     let rtt_ms = |a: Option<SocketAddr>| a.and_then(|a| self.peers.get(&a)).and_then(|p| p.rtt_us()).map(|u| (u + 500) / 1000);
@@ -4507,10 +4970,8 @@ impl Session {
         if owner_team.is_none_or(|t| t == me.team || !matches!(t, TEAM_BLUE | TEAM_ORANGE)) {
             return false;
         }
-        let Some([_, _, depth]) = self.arena.disc_at else { return false };
-        // Blue defends the goal at -z, orange the one at +z.
-        let toward_own = if me.team == TEAM_BLUE { -depth } else { depth };
-        if toward_own < super::stats::GOAL_DEPTH - GOALIE_ZONE_MM {
+        let field = self.arena.tracker.field();
+        if !self.arena.disc_at.is_some_and(|at| field.near_own(me.team, at, GOALIE_ZONE_MM)) {
             return false;
         }
         let window_us = (self.arena.public().goalie_window_ms.max(0.0) * 1000.0) as u128;
@@ -4603,6 +5064,11 @@ impl Session {
         info!(%from, off_m = off, count, resets = self.arena.disc_resets, "a game moved the disc pinned in the goal: count moved past theirs");
     }
 
+    fn player_handle(&self, slot: u16) -> Option<u32> {
+        let p = self.peers.get(&self.slot_addr.get(usize::from(slot)).copied().flatten()?)?;
+        Some(u32::from(p.generation.unwrap_or(0)) << 16 | u32::from(slot))
+    }
+
     /// A player handle (`gen << 16 | slot`) still names a joined player.
     fn handle_present(&self, h: u32) -> bool {
         let slot = (h & 0xffff) as usize;
@@ -4625,12 +5091,12 @@ impl Session {
         }
         // While the server holds the disc (goal, relaunch) clients' copies
         // are ignored; in play, the first player to hold it takes it over.
-        let free_play = (self.arena.private && self.arena.phase == Phase::Waiting) || self.arena.disc_loose;
+        let free = self.disc_free();
         if let Some(pin) = self.arena.frozen {
             self.keep_pinned(from, pin, [x, y, depth], u32::from(d[24]) & 0xf);
             return;
         }
-        if self.arena.server_disc && self.arena.phase != Phase::Playing && !free_play {
+        if self.arena.server_disc && !free {
             return;
         }
         // The disc's owner simulates it; every other client's copy is a
@@ -4656,7 +5122,7 @@ impl Session {
         // play): the others hold the server's disc at the server's count.
         // The touch table follows, or the others' grabs from this player
         // (whom they now see as the owner) would all be declined.
-        if self.arena.disc_free() && handle != self.arena.granted && (self.arena.server_disc || handle != self.arena.disc_owner) {
+        if free && handle != self.arena.granted && (self.arena.server_disc || handle != self.arena.disc_owner) {
             // Just after the launch, a disc far from the server's spawn is a
             // game's own stale copy (a private match's first start: one kept
             // its waiting-room disc, 10 m off, and everyone snapped to it).
@@ -4668,7 +5134,7 @@ impl Session {
             self.arena.disc_resets = (client_count + 1) % DISC_COUNTS;
             self.arena.granted = handle;
             self.arena.disc_heard = Instant::now();
-            for e in self.touch.values_mut() {
+            for e in self.disc_touches() {
                 e.owner = handle;
                 e.held = false;
             }
@@ -4693,13 +5159,18 @@ impl Session {
         }
         self.arena.client_resets = Some(client_count);
         self.arena.disc_owner = handle;
-        if self.arena.server_disc && (self.arena.phase == Phase::Playing || free_play) {
+        if self.arena.server_disc {
             self.arena.server_disc = false;
             debug!(slot = owner, "player took the disc; server stops publishing it");
         }
         if self.arena.phase != Phase::Playing {
             // Free play: where the disc is, should its holder leave.
-            self.arena.last_disc = Some((x, y, depth));
+            let prev = self.arena.last_disc.replace((x, y, depth));
+            if self.scripts.on
+                && let Some((goal_idx, hit)) = self.arena.enters_goal(prev, (x, y, depth))
+            {
+                self.goal_takes(goal_idx, hit);
+            }
             return;
         }
         let prev = self.arena.last_disc.replace((x, y, depth));
@@ -4715,9 +5186,12 @@ impl Session {
             4 => (Some(false), true),
             _ => (None, false),
         };
-        if owner_team == TEAM_BLUE || owner_team == TEAM_ORANGE {
+        if owner_team == TEAM_BLUE || owner_team == TEAM_ORANGE || self.lobby {
             let client_us = u32::from_le_bytes([d[8], d[9], d[10], d[11]]);
             self.arena.tracker.sample(now, Some(client_us), owner, owner_team, [x, y, depth], held, hit);
+            if self.lobby {
+                self.arena.tracker.no_match();
+            }
             for (slot, speed) in std::mem::take(&mut self.arena.tracker.throw_speeds) {
                 if speed > super::checks::MAX_THROW_SPEED + super::checks::THROW_SPEED_MARGIN
                     && let Some(addr) = self.slot_addr.get(usize::from(slot)).copied().flatten()
@@ -4727,11 +5201,10 @@ impl Session {
             }
         }
         self.apply_credits();
-        if !self.arena.goals_armed {
-            return;
-        }
         let Some((goal_idx, hit)) = entered else { return };
-        self.score_goal(goal_idx, hit, owner, Some(owner_team), true);
+        if self.goal_takes(goal_idx, hit) {
+            self.score_goal(goal_idx, hit, owner, Some(owner_team), true);
+        }
     }
 
     /// The disc the server flies went into a goal: it counts as it would had
@@ -4750,9 +5223,25 @@ impl Session {
         if self.arena.frozen.is_none() {
             // Not one that counts (an own goal, a 2-pointer turned off): it
             // flies on.
-            self.arena.shot = Some(FlownShot { tracker: std::mem::take(&mut self.arena.tracker), handle });
+            self.arena.shot = Some(FlownShot { tracker: self.arena.tracker.take(), handle });
             self.arena.disc_owner = u32::MAX;
             self.arena.holder_state = None;
+        }
+    }
+
+    /// Tells everyone of a goal. Native: disc speed (m/s), release-to-goal distance (m), seconds of play this round.
+    fn post_score(&mut self, team: u8, g: &super::stats::GoalInfo, scorer: u32, assister: u32, clock: f32) {
+        let mut rec = [0u8; 28];
+        rec[0..2].copy_from_slice(&u16::from(team).to_le_bytes());
+        rec[2..4].copy_from_slice(&(g.points as u16).to_le_bytes());
+        rec[4..6].copy_from_slice(&g.goal_type.to_le_bytes());
+        rec[6..10].copy_from_slice(&scorer.to_le_bytes());
+        rec[10..14].copy_from_slice(&assister.to_le_bytes());
+        rec[16..20].copy_from_slice(&g.speed.to_le_bytes());
+        rec[20..24].copy_from_slice(&g.distance.to_le_bytes());
+        rec[24..28].copy_from_slice(&clock.to_le_bytes());
+        for a in self.joined() {
+            self.reliable_to(a, POST_SCORE, &rec);
         }
     }
 
@@ -4761,15 +5250,15 @@ impl Session {
     /// the match, to be credited.
     fn score_goal(&mut self, goal_idx: usize, hit: [i32; 3], owner: u16, owner_team: Option<u8>, here: bool) {
         let now = self.now_us();
-        // Orange's goal (index 1) is where blue scores.
-        let blue_scored = goal_idx == 1;
+        let goals = self.arena.goals.clone();
+        let goal = &goals[goal_idx];
+        let Some(scoring_team) = goal.scoring_team(owner_team) else { return };
+        let blue_scored = scoring_team == TEAM_BLUE;
         // A bumper shot (thrown at an opponent who headbutts it into their
         // own goal) is the thrower's goal, not an own goal.
-        let scoring_team = if blue_scored { TEAM_BLUE } else { TEAM_ORANGE };
         let own_goal = owner_team.is_some_and(|t| (t == TEAM_BLUE) != blue_scored) && !self.arena.tracker.bumper(scoring_team);
-        // Own goals: public matches follow mp_arena_rules (stock: never), private ones the RULES screen.
-        let self_goals = if self.arena.private { self.arena.rules.self_goaling() } else { self.arena.public().self_goals };
-        if own_goal && !self_goals {
+        let own_goals = if self.script_points { self.self_goaling() } else { self.own_goals_count() };
+        if own_goal && !own_goals {
             info!(slot = owner, private = self.arena.private, "own goal with self goaling off: not counted");
             return;
         }
@@ -4782,13 +5271,14 @@ impl Session {
             scoring = sc;
         }
         if !own_goal
-            && let Some(d) = self.arena.tracker.shot_distance(hit, scoring_team)
-            && scoring.points(d).is_none()
+            && let Some(d) = self.arena.tracker.shot_distance(goal, scoring_team)
+            && scoring.points(d, goal.zone(d)).is_none()
         {
             info!(slot = owner, distance_m = d, private = self.arena.private, "2-point goal with 2-pointers off: not counted, the disc goes on");
             return;
         }
-        let mut g = self.arena.tracker.goal(now, hit, if blue_scored { TEAM_BLUE } else { TEAM_ORANGE }, &scoring);
+        self.goal_scored(goal_idx);
+        let mut g = self.arena.tracker.goal(now, hit, goal, scoring_team, &scoring);
         if !here {
             self.arena.tracker.credits.retain(|(s, _)| *s != owner);
             g.scorer = g.scorer.filter(|s| *s != owner);
@@ -4804,31 +5294,17 @@ impl Session {
             }
         }
         self.arena.next_goal_call = Some(super::announcer::goal_call(g.points, g.goal_type, hat_trick));
-        let mut rec = [0u8; 28];
-        rec[0..2].copy_from_slice(&u16::from(!blue_scored).to_le_bytes());
-        rec[2..4].copy_from_slice(&(g.points as u16).to_le_bytes());
-        rec[4..6].copy_from_slice(&g.goal_type.to_le_bytes());
-        let handle_of = |s: Option<u16>| {
-            s.and_then(|s| self.slot_addr.get(usize::from(s)).copied().flatten())
-                .and_then(|a| self.peers.get(&a))
-                .map(|p| (u32::from(p.generation.unwrap_or(0)) << 16) | p.slot.unwrap_or(0) as u32)
-        };
-        let scorer = handle_of(g.scorer).unwrap_or(self.arena.disc_owner);
-        rec[6..10].copy_from_slice(&scorer.to_le_bytes());
-        let assister = handle_of(g.assister).unwrap_or(u32::MAX);
-        rec[10..14].copy_from_slice(&assister.to_le_bytes());
-        // Native: disc speed (m/s), release-to-goal distance (m), seconds of
-        // play this round.
-        rec[16..20].copy_from_slice(&g.speed.to_le_bytes());
-        rec[20..24].copy_from_slice(&g.distance.to_le_bytes());
-        rec[24..28].copy_from_slice(&(self.arena.round_clock - self.arena.clock).to_le_bytes());
-        for a in self.joined() {
-            self.reliable_to(a, POST_SCORE, &rec);
-        }
+        let scorer = g.scorer.and_then(|s| self.player_handle(s)).unwrap_or(self.arena.disc_owner);
+        let assister = g.assister.and_then(|s| self.player_handle(s)).unwrap_or(u32::MAX);
+        self.post_score(scoring_team, &g, scorer, assister, self.arena.round_clock - self.arena.clock);
         let log = self.goal_log(&g, blue_scored, (self.arena.disc_owner & 0xffff) as u16);
         self.fleet_out.push(log);
         // Native: the server takes the disc and pins it where it entered the
         // goal box, bumping the reset count so clients snap to it.
+        let last = self.arena.holder_state.as_deref();
+        let spin = last.and_then(msg::disc_turn).unwrap_or_default().1;
+        self.arena.scored_runs = frames(0.1);
+        self.arena.scored_with = (last.and_then(msg::disc_velocity).unwrap_or_default(), spin);
         self.arena.frozen = Some((hit[0], hit[1], hit[2]));
         self.arena.parked = None;
         self.arena.bump_resets();
@@ -4873,36 +5349,48 @@ impl Session {
         self.arena.last_disc = None;
         // Native bumps the touch generation once per goal (grants 2 -> 4
         // across goal 1); the clients bump theirs too.
-        for e in self.touch.values_mut() {
+        for e in self.disc_touches() {
             e.owner = u32::MAX;
             e.generation = (e.generation + 1) % 15;
         }
         self.arena.tracker.reset();
-        self.arena.goal(self.arena.tick, blue_scored, g.points);
-        // An overtime goal (private), or the lead reaching the mercy margin
-        // (private: the rule; public: always 12), ends the round once the
-        // celebration has played. Public has one round, so that ends the match.
-        {
-            let margin = if self.arena.private { self.arena.rules.mercy_margin() } else { Some(self.arena.public().mercy_margin) };
-            let mercy = margin.filter(|&m| self.arena.blue.abs_diff(self.arena.red) >= m);
-            if mercy.is_some() && !self.arena.overtime {
-                // Mercy ends the match at once: the score events of this
-                // goal go out, then match over (boards and clock read
-                // MERCY), with no 15 s goal celebration first.
-                let g = self.arena.tick;
-                self.arena.schedule.retain(|(at, _)| *at <= g);
-                self.arena.at(g + 1, Act::EndRound);
-                self.arena.round_live = false;
-                info!(margin = ?mercy, "mercy: match ends now");
-            } else if self.arena.overtime {
-                let end = self.arena.celebration_end(self.arena.tick);
-                self.arena.schedule.retain(|(at, _)| *at < end);
-                self.arena.at(end, Act::EndRound);
-                self.arena.round_live = false;
-                info!(margin = ?mercy, overtime = self.arena.overtime, "round decided by this goal");
-            }
+        self.arena.last_goal = Some(LastGoal { team: scoring_team, points: g.points, scorer, assister });
+        if self.script_points {
+            self.tell_scripts_of_goal(blue_scored);
+        } else {
+            self.arena.goal(self.arena.tick, blue_scored, g.points);
+            self.decide_by_score();
         }
         info!(blue = self.arena.blue, orange = self.arena.red, points = g.points, scorer = owner, assister = ?g.assister, speed = g.speed, distance = g.distance, "goal");
+    }
+
+    /// Public matches follow mp_arena_rules (stock: never), private ones the RULES screen.
+    fn own_goals_count(&self) -> bool {
+        if self.arena.private { self.arena.rules.self_goaling() } else { self.arena.public().self_goals }
+    }
+
+    /// An overtime goal (private), or the lead reaching the mercy margin
+    /// (private: the rule; public: always 12), ends the round once the
+    /// celebration has played. Public has one round, so that ends the match.
+    fn decide_by_score(&mut self) {
+        let margin = if self.arena.private { self.arena.rules.mercy_margin() } else { Some(self.arena.public().mercy_margin) };
+        let mercy = margin.filter(|&m| self.arena.blue.abs_diff(self.arena.red) >= m);
+        if mercy.is_some() && !self.arena.overtime {
+            // Mercy ends the match at once: the score events of this
+            // goal go out, then match over (boards and clock read
+            // MERCY), with no 15 s goal celebration first.
+            let g = self.arena.tick;
+            self.arena.schedule.retain(|(at, _)| *at <= g);
+            self.arena.at(g + 1, Act::EndRound);
+            self.arena.round_live = false;
+            info!(margin = ?mercy, "mercy: match ends now");
+        } else if self.arena.overtime {
+            let end = self.arena.celebration_end(self.arena.tick);
+            self.arena.schedule.retain(|(at, _)| *at < end);
+            self.arena.at(end, Act::EndRound);
+            self.arena.round_live = false;
+            info!(margin = ?mercy, overtime = self.arena.overtime, "round decided by this goal");
+        }
     }
 
     /// For `GOAL_WATCH` after a goal: a client's disc state, logged (the
@@ -4935,12 +5423,15 @@ impl Session {
         }
     }
 
-    /// Move the tracker's stat credits onto the players.
+    /// Move the tracker's stat credits onto the players. Only the arena's rules have an announcer to call them.
     fn apply_credits(&mut self) {
         use super::announcer as an;
         for slot in std::mem::take(&mut self.arena.tracker.clears) {
             if let Some(p) = self.peers.values_mut().find(|p| p.slot == Some(usize::from(slot))) {
                 p.extra.clears += 1;
+                if !self.arena_level {
+                    continue;
+                }
                 let blue = p.team == TEAM_BLUE;
                 let a = &mut self.arena;
                 if a.tick >= a.clear_quiet_until && a.minor_call(0.0, || an::clear(blue)) {
@@ -4949,13 +5440,16 @@ impl Session {
             }
         }
         let pickups = std::mem::take(&mut self.arena.tracker.pickups);
-        if !std::mem::take(&mut self.arena.tracker.long_passes).is_empty() {
+        if !std::mem::take(&mut self.arena.tracker.long_passes).is_empty() && self.arena_level {
             self.arena.announce_pass();
         }
         for (slot, stat) in std::mem::take(&mut self.arena.tracker.credits) {
             if let Some(p) = self.peers.values_mut().find(|p| p.slot == Some(usize::from(slot))) {
                 p.stats.add(stat, 1);
                 debug!(slot, ?stat, total = p.stats.get(stat), "stat");
+                if !self.arena_level {
+                    continue;
+                }
                 let team = p.team;
                 if matches!(stat, Stat::Steals | Stat::Interceptions) && pickups.iter().any(|&(s, _)| s == slot) {
                     // A loose disc picked up, not one taken from a hand.
@@ -5092,6 +5586,7 @@ impl Session {
 
     fn drop_peer(&mut self, addr: SocketAddr, code: Option<pb::lobby_entrant_removed_message::Code>) {
         let Some(p) = self.peers.remove(&addr) else { return };
+        self.tell_left(p.told);
         if let Some(t) = self.gear.take_tally(addr).filter(|_| self.combat.is_some()) {
             info!(%addr, slot = p.slot, shot_at = t.shot_at, damage_taken = t.damage_taken.round(), deaths = t.deaths, dropped_immune = t.dropped_immune, dropped_spawning = t.dropped_spawning, dropped_team = t.dropped_team, hits_while_dead = t.hits_while_dead, held_alive = t.held_alive, shots_on_nobody = t.shots_on_nobody, phase_shifts = t.phase_shifts, repair_matrices = t.repair_matrices, healed = t.healed.round(), "combat: what reached this player");
         }
@@ -5107,6 +5602,7 @@ impl Session {
         if let Some(x) = self.xmas_props.as_mut() {
             x.forget(addr);
         }
+        self.loose_forget(addr);
         self.arena_checks.forget(addr);
         // Saved again on the way out even when already saved: the backend may
         // have written its own older copy of the profile since.
@@ -5134,7 +5630,7 @@ impl Session {
                 code: code.unwrap_or(pb::lobby_entrant_removed_message::Code::Disconnected) as i32,
             })));
         }
-        if !self.social
+        if !self.lobby
             && self.close_at.is_none()
             && matches!(p.team, TEAM_BLUE | TEAM_ORANGE)
             && let Some(x) = p.xpid
@@ -5165,7 +5661,7 @@ impl Session {
     /// `SPECTATORS_ONLY_GRACE` if spectators came first and no player
     /// joined a team. Someone still connecting holds the instant end.
     fn watch_spectators(&mut self, now: Instant) {
-        if self.social || self.close_at.is_some() {
+        if self.lobby || self.close_at.is_some() {
             return;
         }
         let joined = || self.peers.values().filter(|p| p.stage == Stage::Joined);
@@ -5213,7 +5709,9 @@ impl Session {
             return;
         };
         for a in self.joined() {
-            self.reliable_to(a, COMPONENT_EVENT, &ev);
+            if !self.peers[&a].sent_home {
+                self.reliable_to(a, COMPONENT_EVENT, &ev);
+            }
         }
         self.return_ev = Some(ev.to_vec());
         self.set_closing(now + PUBLIC_END_GRACE);
@@ -5400,9 +5898,45 @@ impl Session {
     pub fn poll(&mut self) {
         self.drain_lock(super::draining());
         self.watch_spectators(Instant::now());
+        self.watch_loading(loading_limit());
         let pings: Vec<(SocketAddr, u32)> = self.peers.iter().filter_map(|(a, p)| p.t.rtt_us().map(|u| (*a, u))).collect();
         for (a, us) in pings {
             self.gear.set_ping(a, Duration::from_micros(u64::from(us)));
+        }
+    }
+
+    /// A map from a file whose player's game never gets through its loading
+    /// screen: it waits for ids and variables without a time limit and says
+    /// nothing. The log names what is missing. After `limit` a player's seat is
+    /// freed; one who watches keeps his, since only the variables would tell
+    /// that he is through.
+    fn watch_loading(&mut self, limit: Option<Duration>) {
+        if self.map.is_none() || full_sets(self.map.as_deref(), &self.info).is_none() {
+            return;
+        }
+        let mut gone = Vec::new();
+        for (addr, p) in &mut self.peers {
+            let Some(waited) = p.joined_at.map(|t| t.elapsed()).filter(|t| *t >= LOADING_WARN) else { continue };
+            if p.stage != Stage::Joined || p.loaded_at.is_some() || p.equipment.is_some() {
+                continue;
+            }
+            if !p.load_warned {
+                p.load_warned = true;
+                let missing = match (p.client_level, p.rep_ready) {
+                    (None, _) => "it never asked for the ids of a level this map file has",
+                    (_, false) => "it got the ids it asked for and never said it is ready for the variables",
+                    _ => "it never confirmed the variables",
+                };
+                let map = self.map.as_ref().map(|m| m.map());
+                warn!(%addr, slot = ?p.slot, map = ?map.map(|m| &m.name), version = ?map.map(|m| &m.version), streams = ?p.rep_waiting, "a player's game doesn't finish loading; it may have another version of the map, or not have it: {missing}");
+            }
+            if limit.is_some_and(|l| waited >= l) && !matches!(p.team, TEAM_SPECTATOR | TEAM_MODERATOR) {
+                gone.push((*addr, p.entrant_id, waited.as_secs()));
+            }
+        }
+        for (addr, entrant, seconds) in gone {
+            warn!(%addr, seconds, "still loading: removed (--loading-limit)");
+            self.kick(&entrant.to_string());
         }
     }
 
@@ -5419,7 +5953,7 @@ impl Session {
             self.balance_wait.values().copied().min(),
             self.map_switch.map(|(_, at)| at),
             self.reloaded_at.map(|t| t + RELOAD_REPLICATION_WAIT + Duration::from_millis(1)),
-            self.spectators_since.filter(|_| !self.social && self.close_at.is_none()).map(|t| t + SPECTATORS_ONLY_GRACE),
+            self.spectators_since.filter(|_| !self.lobby && self.close_at.is_none()).map(|t| t + SPECTATORS_ONLY_GRACE),
             self.close_due(now),
         ];
         times.into_iter().flatten().min()
@@ -5432,9 +5966,8 @@ impl Session {
         self.watch_spectators(Instant::now());
         self.watch_map_switch(Instant::now());
         self.save_loadouts();
-        for (from, o) in self.gear.due(Instant::now()) {
-            self.send_gear(from, o);
-        }
+        let due = self.gear.due(Instant::now());
+        self.send_gear_due(due);
         let now = Instant::now();
         let late: Vec<SocketAddr> = self.balance_wait.iter().filter(|(_, t)| **t <= now).map(|(a, _)| *a).collect();
         for a in late {
@@ -5499,6 +6032,11 @@ impl Session {
         }
     }
 
+    #[cfg(test)]
+    pub fn map_version(&self) -> Option<&str> {
+        self.map.as_ref().map(|m| m.map().version.as_str())
+    }
+
     /// The match starts over on `level` with the same players: what the old
     /// map's match kept goes; the players' connections, teams, loadouts and
     /// EchoCombat rules stay. Each client asks for the new map's ids,
@@ -5506,32 +6044,46 @@ impl Session {
     /// bodies wait for its spawn on the new map.
     fn reload_on(&mut self, level: u64) {
         info!(level = %super::filter::level_name(level), "map switch: session restarting on the new map");
-        self.info.level = level;
-        let data = self.info.data();
-        self.handles = ids_response(data, data, self.info.mode).and_then(Handles::from_ids).unwrap_or(Handles::PUBLIC_ARENA);
-        // EchoCombat's rules come back from VeilNet on the next tick.
-        self.combat = combat_for(data);
-        if let Some(c) = self.combat.as_mut() {
-            c.set_private();
+        // The same level again: its map file may have changed, but not for this match.
+        if level != self.info.level {
+            self.map = super::map_file::for_match(self.info.mode, level);
         }
+        self.info.level = level;
+        let data = self.map.as_ref().and_then(|m| m.data(self.info.mode)).unwrap_or_else(|| self.info.data());
+        self.data = data;
+        let own_handles = self.map.as_ref().and_then(|m| m.handles());
+        self.handles = own_handles.or_else(|| ids_response(data, data, self.info.mode).and_then(Handles::from_ids)).unwrap_or(Handles::PUBLIC_ARENA);
+        // EchoCombat's rules come back from VeilNet on the next tick.
+        (self.combat, self.gear) = combat_on(self.map.as_deref(), self.info.mode, data, &self.blocks());
+        self.private_defaults = self.blocks().arena_private.clone();
+        self.arena.own_public = self.own_public();
+        if self.follows_disc && !self.arena_level {
+            let private = self.arena.private.then(|| self.private_defaults.clone());
+            self.arena = Arena::with_rules(self.arena.min_per_team, private, self.arena.own_public);
+        }
+        self.follows_disc = self.arena_level;
+        self.set_out_disc();
+        self.start_scripts();
         self.combat_at = None;
         self.combat_sent.clear();
         self.combat_stat_clock = 0.0;
         self.cap_owner = None;
         self.recent_hits.clear();
-        self.gear = super::gear::Gear::new();
-        self.gear.set_match(data);
         self.departed.clear();
         self.touch.clear();
         self.touch_seq.clear();
         let now = Instant::now();
         for p in self.peers.values_mut() {
+            p.client_level = None;
+            p.t.alias = None;
             p.equipment = None;
             p.joined_at = Some(now);
             p.rep_ready = false;
             p.rep_sent = false;
             p.rep_waiting.clear();
             p.loaded_at = None;
+            p.load_warned = false;
+            p.told = None;
             p.in_match_at = None;
             p.fight_sent = None;
             p.holds_sent = None;
@@ -5586,7 +6138,7 @@ impl Session {
 
     /// The most other entrants a game still loading is told of.
     fn join_roster_max(&self) -> usize {
-        if self.social { usize::MAX } else { JOIN_ROSTER_MAX.saturating_sub(usize::from(self.god.is_some())) }
+        if self.lobby { usize::MAX } else { JOIN_ROSTER_MAX.saturating_sub(usize::from(self.god.is_some())) }
     }
 
     /// Every server frame: notes whose game is in the match by now, and
@@ -5675,6 +6227,7 @@ impl Session {
     /// Every server frame (`frame_hz()`): server frame message, ping estimates, replication, rules.
     pub fn server_frame(&mut self) {
         self.frame += 1;
+        self.new_looks();
         self.god_expire();
         if self.rules_gen != super::balance::generation() {
             self.rules_changed();
@@ -5925,12 +6478,32 @@ impl Session {
             // Stepped by the time its state is stamped with (as the lobby's
             // objects), not by when this frame came round.
             self.run_combat(wire_instant(now_us));
-            // The payload where it is, 45 times a second as native, by the
-            // clock whatever the frame rate.
-            let slot = now_us * PROPS_HZ / 1_000_000;
-            if self.payload_slot.replace(slot) != Some(slot)
-                && let Some(body) = self.combat.as_ref().and_then(|c| c.payload_physics(now_us))
-            {
+        }
+        if self.follows_disc && !self.arena_level {
+            let frames = self.rules_frames_due();
+            self.count_possession(frames as u32);
+            self.disc_frame(false);
+            if !self.script_points {
+                self.write_server_var(msg::VAR_DISC_OWNER, self.disc_holder().into(), 0xffff_ffff);
+            }
+        }
+        self.fixtures_frame();
+        if self.scripts.on {
+            self.scripts.stamp = Some(wire_instant(now_us));
+            self.scripts_frame();
+        }
+        if !self.counts_combat() {
+            self.gear.credits.clear();
+        }
+        // The payload where it is, 45 times a second as native, by the
+        // clock whatever the frame rate.
+        let slot = now_us * PROPS_HZ / 1_000_000;
+        if self.payload_slot.replace(slot) != Some(slot) {
+            let body = match &self.combat {
+                Some(c) => c.payload_physics(now_us),
+                None => self.scripts_payload_physics(now_us),
+            };
+            if let Some(body) = body {
                 let key = super::combat::PAYLOAD_PHYS_KEY + key_server_frame(frame) * 0x11;
                 for p in self.peers.values_mut().filter(|p| p.stage == Stage::Joined) {
                     p.t.queue_mailbox(PHYSICS, key, &body);
@@ -5940,6 +6513,7 @@ impl Session {
         self.send_health();
         self.reveal_unseen();
         self.replicate();
+        self.loose_frame(frame, now_us);
         if std::mem::take(&mut self.lobby_gear_show_again) {
             self.lobby_gear_show();
         }
@@ -6098,7 +6672,10 @@ impl Session {
         }
     }
 
-    fn combat_outs(&mut self, outs: Vec<super::combat::Out>) {
+    fn combat_outs(&mut self, mut outs: Vec<super::combat::Out>) {
+        if let Some(c) = &self.combat {
+            outs.retain(|o| c.sends(o));
+        }
         for o in outs {
             match o {
                 super::combat::Out::Reliable(ty, body) => {
@@ -6107,6 +6684,7 @@ impl Session {
                     }
                 }
                 super::combat::Out::Event(sym, module, handle, filter) => {
+                    self.tell_of_rules(sym, handle, module);
                     if sym == super::msg::EV_RETURN_TO_LOBBY && self.combat.as_ref().is_some_and(|c| !c.is_private()) {
                         self.public_match_over();
                     }
@@ -6118,10 +6696,7 @@ impl Session {
                         self.reliable_to(a, COMPONENT_EVENT, &ev);
                     }
                 }
-                super::combat::Out::Awards => {
-                    self.send_combat_stats();
-                    self.send_combat_awards();
-                }
+                super::combat::Out::Awards => self.give_rewards(),
                 super::combat::Out::RestoreBarriers => {
                     for (from, o) in self.gear.restore_barriers() {
                         self.send_gear(from, o);
@@ -6164,6 +6739,12 @@ impl Session {
     /// Half time in a private payload match: blue and orange trade places
     /// (each keeps its team slot), as an `EntrantTeamChanged` each.
     fn swap_teams(&mut self) {
+        // By a map's scripts whoever comes back belongs with his team, not with the side it was on.
+        if self.scripts.on {
+            for d in self.departed.values_mut() {
+                d.team = if d.team == TEAM_BLUE { TEAM_ORANGE } else { TEAM_BLUE };
+            }
+        }
         let mut changed = Vec::new();
         for p in self.peers.values_mut().filter(|p| p.stage == Stage::Joined) {
             let (Some(slot), old) = (p.slot, p.team) else { continue };
@@ -6196,9 +6777,17 @@ impl Session {
         })
     }
 
+    fn run_rules(&mut self) {
+        for _ in 0..self.rules_frames_due() {
+            self.arena_rules();
+            self.tape_frame();
+        }
+        self.update_join_lock();
+    }
+
     /// The rules frames due by the clock since the last call (at most a
     /// second's worth after a stall).
-    fn run_rules(&mut self) {
+    fn rules_frames_due(&mut self) -> u64 {
         let hz = frame_hz();
         if hz != self.rules_hz {
             self.rescale_rules(self.rules_hz, hz);
@@ -6206,15 +6795,7 @@ impl Session {
         let now = Instant::now();
         let t0 = *self.rules_t0.get_or_insert(now);
         let due = self.rules_base + now.duration_since(t0).as_micros() as u64 * hz / 1_000_000;
-        if due.saturating_sub(self.rules_done) > hz {
-            self.rules_done = due - hz;
-        }
-        while self.rules_done < due {
-            self.rules_done += 1;
-            self.arena_rules();
-            self.tape_frame();
-        }
-        self.update_join_lock();
+        due.saturating_sub(std::mem::replace(&mut self.rules_done, due)).min(hz)
     }
 
     /// Draining for an update: the session takes nobody new (any mode, social
@@ -6234,11 +6815,14 @@ impl Session {
     /// and once it is over: the server tells the matchmaker with a lobby
     /// session event, Locked, and Unlocked if a new match starts after all.
     fn update_join_lock(&mut self) {
-        if self.arena.private || super::draining() {
+        if self.arena.private || super::draining() || self.scripts.state.players.holds_lock() {
             return;
         }
         let a = &self.arena;
-        let lock = a.phase == Phase::Over || (matches!(a.phase, Phase::Playing | Phase::Goal) && a.clock <= JOIN_LOCK_SECS);
+        let last_round = a.rounds_played + 1 >= a.total_rounds;
+        // A map's short rounds stay open for as large a part of them as the game's five minutes do.
+        let lock_at = if self.map.is_some() { JOIN_LOCK_SECS.min(a.round_secs() / 5.0) } else { JOIN_LOCK_SECS };
+        let lock = a.phase == Phase::Over || (last_round && matches!(a.phase, Phase::Playing | Phase::Goal) && a.clock <= lock_at);
         if lock != self.join_locked {
             self.join_locked = lock;
             let code = if lock { pb::lobby_session_event_message::Code::Locked } else { pb::lobby_session_event_message::Code::Unlocked };
@@ -6342,6 +6926,7 @@ impl Session {
                         a.said.push((sym, f));
                         a.last_said = Some(f);
                     }
+                    self.tell_of_rules(sym, handles.for_module(module), module);
                     if sym == EV_RETURN_TO_LOBBY && !self.arena.private {
                         self.public_match_over();
                     }
@@ -6387,6 +6972,7 @@ impl Session {
                 }
                 Act::ArmGoals => {
                     self.arena.goals_armed = true;
+                    self.open_goals();
                     self.arena.round_live = true;
                     self.arena.round_clock = self.arena.clock;
                 }
@@ -6394,6 +6980,9 @@ impl Session {
                     // Launch count: the server releases the goal pin and
                     // holds the disc on its spawn.
                     if fx.is_some() {
+                        if std::mem::take(&mut self.arena.disc_back_at_launch) {
+                            self.arena.take_disc();
+                        }
                         // Out of the goal: clients that took the pinned disc
                         // only move to the spawn if the count moves on too.
                         if self.arena.frozen.is_some() {
@@ -6421,7 +7010,7 @@ impl Session {
                     if !a.rules.carry_points() {
                         [a.blue, a.red] = a.rules.start_scores();
                     }
-                    a.clock = a.rules.round_secs();
+                    a.clock = a.round_secs();
                     a.round_clock = a.clock;
                     a.set_flag(VAR_MERCY_WIN, 0);
                     // A disc left loose at time up: the server takes it back.
@@ -6454,16 +7043,7 @@ impl Session {
                 }
             }
         }
-        // Possession: frames the disc is in someone's hand (not in flight).
-        let holding = self.arena.tracker.holding().filter(|_| self.arena.phase == Phase::Playing);
-        for p in self.peers.values_mut() {
-            if holding.is_some_and(|h| p.slot == Some(usize::from(h))) {
-                p.stats.add(Stat::PossessionTime, 1);
-                p.extra.holding();
-            } else {
-                p.extra.possession_run = 0;
-            }
-        }
+        self.count_possession(1);
         // Every 3 s of play. While time stands still (paused, or counting
         // back in) the rules frame doesn't move, so the wire frame paces
         // them instead: otherwise a pause begun on a stats frame would send
@@ -6481,8 +7061,7 @@ impl Session {
         }
         if std::mem::take(&mut self.arena.awards_due) {
             self.send_stats();
-            self.send_top_awards();
-            self.send_arena_profile_updates();
+            self.give_rewards();
         }
         if self.arena.countdown_running && !frozen {
             self.arena.countdown = (self.arena.countdown - dt).max(0.0);
@@ -6505,27 +7084,7 @@ impl Session {
                 // begins next frame, or its first frame's acts land on the
                 // second's and the first state (round_over_enter) is never
                 // replicated.
-                let f = f + 1;
-                let a = &mut self.arena;
-                if !a.private && a.blue == a.red && a.public().sudden_death {
-                    let again = a.overtime;
-                    a.start_sudden_death(f);
-                    info!(score = a.blue, again, "time up, tied: sudden death");
-                } else if !a.private {
-                    info!(blue = a.blue, orange = a.red, "match over");
-                    a.end_match(f);
-                } else if a.blue == a.red && (a.overtime || a.rules.overtime(a.rounds_played + 1 >= a.total_rounds)) {
-                    // Tied: the draw and overtime calls, everyone back to the
-                    // launchers, then a launch; the next goal wins the round.
-                    // A scoreless overtime round goes again.
-                    let again = a.overtime;
-                    a.start_sudden_death(f);
-                    info!(score = a.blue, again, "time up, tied: overtime");
-                } else {
-                    info!(blue = a.blue, orange = a.red, "time up: round over");
-                    a.end_round(f, false);
-                    info!(blue_rounds = a.blue_rounds, orange_rounds = a.red_rounds, over = a.phase == Phase::Over, "rounds");
-                }
+                self.arena.time_up(f + 1);
             }
         }
         // Back to waiting if a match never started and a team emptied.
@@ -6540,8 +7099,26 @@ impl Session {
                 info!("a team emptied before launch: waiting again");
             }
         }
-        // Server-side disc, only while the server owns it (native: not
-        // while a player holds it).
+        self.disc_frame(frozen);
+    }
+
+    /// Possession: frames the disc is in someone's hand (not in flight).
+    fn count_possession(&mut self, frames: u32) {
+        let holding = self.arena.tracker.holding().filter(|_| self.arena.phase == Phase::Playing);
+        for p in self.peers.values_mut() {
+            if holding.is_some_and(|h| p.slot == Some(usize::from(h))) {
+                p.stats.add(Stat::PossessionTime, frames);
+                p.extra.holding(frames);
+            } else {
+                p.extra.possession_run = 0;
+            }
+        }
+    }
+
+    /// The disc for one frame: taken back from a holder who is gone, flown on and sent out while it is the server's
+    /// (native: not while a player holds it). `frozen`: time stands still.
+    fn disc_frame(&mut self, frozen: bool) {
+        let wf = self.wire_frame;
         // The disc state's timestamp: real µs since the session began, the
         // base the clients' own disc stamps use (theirs run ~2.7 s ahead of
         // it; native's server ran ~2.6 s ahead of its client). Counting ticks
@@ -6555,7 +7132,7 @@ impl Session {
         self.arena.disc_us = u64::from(Self::session_stamp(self.started.elapsed().as_micros() as u64));
         // A holder that left or went silent in play loses the disc to the
         // server (not during a pause: time stands still for the holder too).
-        if self.arena.disc_free() && !self.arena.server_disc {
+        if self.disc_free() && !self.arena.server_disc {
             if frozen {
                 self.arena.disc_heard = Instant::now();
             } else {
@@ -6563,12 +7140,18 @@ impl Session {
                 let gone = holder != u32::MAX && !self.handle_present(holder);
                 let silent = self.arena.disc_heard.elapsed();
                 // Free play nobody has touched yet: leave the disc alone.
-                let untouched = holder == u32::MAX && self.arena.phase != Phase::Playing;
-                if !untouched && (gone || silent > DISC_SILENCE) {
+                let untouched = holder == u32::MAX && (self.arena.phase != Phase::Playing || !self.arena_level);
+                // A lobby's stays its player's, as every object there.
+                let kept = self.lobby && !PROP_TAKEBACK.load(std::sync::atomic::Ordering::Relaxed);
+                if !untouched && (gone || silent > DISC_SILENCE && !kept) {
                     self.arena.park_disc();
+                    self.arena.let_go.get_or_insert_with(Instant::now);
                     debug!(holder, gone, silent_ms = silent.as_millis() as u64, at = ?self.arena.parked, moving = ?self.arena.sim.map(|s| s.v), resets = self.arena.disc_resets, "disc holder gone or silent: the server takes the disc and simulates it");
                 }
             }
+        }
+        if self.lobby {
+            self.lobby_disc_home();
         }
         if self.arena.server_disc && !self.server_disc_was {
             // The server took the disc back: clients treat it as unowned
@@ -6577,7 +7160,7 @@ impl Session {
             // generation stays: clients only move theirs on a goal, and a
             // grant whose generation they don't expect is ignored by the
             // other clients.
-            for e in self.touch.values_mut() {
+            for e in self.disc_touches() {
                 e.owner = u32::MAX;
             }
             // Nobody holds it now: the next grant names the next holder.
@@ -6609,15 +7192,18 @@ impl Session {
             d[24..28].copy_from_slice(&((hi << 4) | (self.arena.disc_resets & 0xf)).to_le_bytes());
             let mut sim_vel = None;
             let mut entered = None;
+            if self.arena.sim.is_none() && !frozen && self.gear.map_walls.as_ref().is_some_and(|w| w.drifting()) {
+                self.push_resting_disc();
+            }
             if let Some(mut b) = self.arena.sim {
                 let now = Instant::now();
                 let dt = if frozen { 0.0 } else { now.saturating_duration_since(self.arena.sim_at).as_secs_f32() };
                 self.arena.sim_at = now;
-                b.fly(super::walls::solid(self.info.level), super::body::disc(), dt);
+                b.fly(super::walls::doors::for_objects(self.gear.map_walls.as_deref(), self.info.level), super::body::disc(), dt);
                 let p = b.p;
                 let at = ((p[0] * 1000.0).round() as i32, (p[1] * 1000.0).round() as i32, (p[2] * 1000.0).round() as i32);
                 let before = self.arena.parked.replace(at);
-                if self.arena.phase == Phase::Playing && self.arena.goals_armed {
+                if self.arena.phase == Phase::Playing && self.arena.goals_armed || self.scripts.on {
                     entered = self.arena.enters_goal(before, at);
                 }
                 self.arena.parked_turn = Some((b.q, b.w));
@@ -6626,10 +7212,7 @@ impl Session {
             }
             let (x, y, depth) = match self.arena.frozen.or(self.arena.parked) {
                 Some(p) => p,
-                None => {
-                    let base = baseline(self.info.data(), self.info.mode).and_then(|b| var_raw(&b[0], VAR_DISC_SPAWN)).unwrap_or(2);
-                    disc_spawn_pos(self.arena.flag(VAR_DISC_SPAWN).unwrap_or(base as u8))
-                }
+                None => self.disc_home(),
             };
             msg::write_disc_transform(&mut d, x, y, depth);
             if let Some(v) = sim_vel {
@@ -6654,7 +7237,7 @@ impl Session {
                 }
             }
             let key = key_world_physics(wf, 0x10);
-            for a in &joined {
+            for a in &self.joined() {
                 if let Some(p) = self.peers.get_mut(a) {
                     p.t.queue_mailbox(PHYSICS, key, &d);
                 }
@@ -6662,7 +7245,9 @@ impl Session {
             if self.tape.is_some() {
                 self.tape_disc = Some(d.to_vec());
             }
-            if let Some((goal_idx, hit)) = entered {
+            if let Some((goal_idx, hit)) = entered
+                && self.goal_takes(goal_idx, hit)
+            {
                 self.score_flown_shot(goal_idx, hit, &d);
             }
         }
@@ -6708,7 +7293,7 @@ impl Session {
     /// behind the time it stands for, so the holder's next real state is
     /// newer and wins.
     fn fill_disc_gap(&mut self) {
-        if !DISC_FILL.load(std::sync::atomic::Ordering::Relaxed) || !self.arena_level {
+        if !DISC_FILL.load(std::sync::atomic::Ordering::Relaxed) || !self.follows_disc {
             return;
         }
         let a = &self.arena;
@@ -6789,7 +7374,7 @@ impl Session {
     /// prediction stamped behind the time it stands for so the thrower's
     /// next real state wins, and only while that player still owns it.
     fn fill_flight_gap(&mut self) {
-        if !DISC_FILL.load(std::sync::atomic::Ordering::Relaxed) || !self.arena_level {
+        if !DISC_FILL.load(std::sync::atomic::Ordering::Relaxed) || !self.follows_disc {
             return;
         }
         let a = &self.arena;
@@ -6808,7 +7393,7 @@ impl Session {
             self.arena.flight_fill = None;
             return;
         }
-        let walls = super::walls::solid(self.info.level);
+        let walls = super::walls::doors::for_objects(self.gear.map_walls.as_deref(), self.info.level);
         let Some(f) = self.arena.flight_fill.as_mut() else { return };
         // On from the last prediction (steps of at most `body::MAX_STEP`).
         while f.ahead < gap {
@@ -7070,17 +7655,32 @@ impl Session {
             }
             return;
         }
-        let playing = c.phase == super::combat::Phase::Playing;
-        let counting = c.counting();
+        let (playing, counting, owner) = (c.phase == super::combat::Phase::Playing, c.counting(), c.capture_owner());
+        self.count_combat(playing, owner, dt, now);
+        if counting {
+            self.send_combat_stats_in_time(dt);
+        }
+    }
+
+    /// Whose combat this server counts: by the built-in rules or by a map's own.
+    fn counts_combat(&self) -> bool {
+        self.combat.is_some() || self.combat_script()
+    }
+
+    fn on_objective(&self, at: [f32; 3]) -> bool {
+        self.combat.as_ref().map_or_else(|| self.scripts_objective_at(at), |c| c.on_objective(at))
+    }
+
+    /// What the gear did since the last call, and `dt` seconds of play. `owner_now`: the team that has the capture point.
+    fn count_combat(&mut self, playing: bool, owner_now: Option<u8>, dt: f32, now: Instant) {
         let mut objective: HashMap<SocketAddr, bool> = HashMap::new();
         for (a, p) in &self.peers {
             if p.stage == Stage::Joined && matches!(p.team, TEAM_BLUE | TEAM_ORANGE) {
-                objective.insert(*a, !self.gear.immune(a, "disable_objectives") && self.gear.body_pos(*a).is_some_and(|q| c.on_objective(q)));
+                objective.insert(*a, (playing || self.combat.is_some()) && !self.gear.immune(a, "disable_objectives") && self.gear.body_pos(*a).is_some_and(|q| self.on_objective(q)));
             }
         }
         let credits: Vec<super::gear::Credit> = self.gear.credits.drain(..).collect();
         // The point changed hands: the new holders on it captured it.
-        let owner_now = c.capture_owner();
         if playing && owner_now != self.cap_owner && let Some(t) = owner_now {
             for (a, o) in &objective {
                 if let Some(p) = self.peers.get_mut(a)
@@ -7169,12 +7769,13 @@ impl Session {
                 }
             }
         }
-        if counting {
-            self.combat_stat_clock += dt;
-            if self.combat_stat_clock >= COMBAT_STATS_EVERY {
-                self.combat_stat_clock = 0.0;
-                self.send_combat_stats();
-            }
+    }
+
+    fn send_combat_stats_in_time(&mut self, dt: f32) {
+        self.combat_stat_clock += dt;
+        if self.combat_stat_clock >= COMBAT_STATS_EVERY {
+            self.combat_stat_clock = 0.0;
+            self.send_combat_stats();
         }
     }
 
@@ -7228,6 +7829,31 @@ impl Session {
         }
     }
 
+    /// The match is over: the awards for everybody to see, and what the
+    /// players' accounts get. Once a round, whether the built-in rules or a
+    /// map's script ask first.
+    fn give_rewards(&mut self) {
+        if self.scripts.on && self.scripts.state.players.rewarded.replace(self.scripts.now()).is_some() {
+            return;
+        }
+        if self.counts_combat() {
+            self.send_combat_stats();
+            self.send_combat_awards();
+        } else {
+            self.send_top_awards();
+            self.send_arena_profile_updates();
+        }
+    }
+
+    /// Whether this match's wins, statistics and XP go to the players' accounts.
+    fn counts_for_accounts(&self) -> bool {
+        self.counts_if(CUSTOM_MAP_REWARDS.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    fn counts_if(&self, custom_maps_count: bool) -> bool {
+        custom_maps_count || super::map_file::has_own_data(self.info.level)
+    }
+
     /// Native combat at match over: the MVP (`SR15NetTopAwardsMsg`, one
     /// award, from the winning team), one tier reward per player (gold, then
     /// silver, then bronze, in eliminations, objective eliminations and
@@ -7235,14 +7861,17 @@ impl Session {
     /// profile change (`SNSRefreshProfileFromServer`: their stats and XP),
     /// which the backend also keeps.
     fn send_combat_awards(&mut self) {
-        let Some(c) = self.combat.as_ref() else { return };
-        let winner = c.winner.map(|w| match w {
-            super::combat::Winner::Blue => Some(TEAM_BLUE),
-            super::combat::Winner::Orange => Some(TEAM_ORANGE),
-            super::combat::Winner::Draw => None,
-        });
-        let winner = winner.flatten();
-        let capture = c.is_capture();
+        let (winner, capture) = match &self.combat {
+            Some(c) => {
+                let winner = match c.winner {
+                    Some(super::combat::Winner::Blue) => Some(TEAM_BLUE),
+                    Some(super::combat::Winner::Orange) => Some(TEAM_ORANGE),
+                    Some(super::combat::Winner::Draw) | None => None,
+                };
+                (winner, c.is_capture())
+            }
+            None => self.combat_script_result(),
+        };
         struct P {
             addr: SocketAddr,
             slot: usize,
@@ -7293,6 +7922,7 @@ impl Session {
             for a in self.joined() {
                 self.reliable_to(a, TOP_AWARDS, &b);
             }
+            self.keep_awards(picks);
         }
         // Tier rewards.
         let tier_stats: [(&str, fn(&CombatStats) -> f32); 3] = [
@@ -7321,6 +7951,9 @@ impl Session {
         }
         for (to, b) in rewards {
             self.reliable_to(to, TIER_REWARD, &b);
+        }
+        if !self.counts_for_accounts() {
+            return;
         }
         // XP and the profile.
         let longest = players.iter().map(|p| p.s.played).fold(0.0f32, f32::max);
@@ -7447,6 +8080,9 @@ impl Session {
     /// server reports arena stats in post-match remote logs over a login
     /// session of its own, which this server does not have.
     fn send_arena_profile_updates(&mut self) {
+        if !self.counts_for_accounts() {
+            return;
+        }
         let a = &self.arena;
         let result = if a.private && a.blue_rounds != a.red_rounds { a.blue_rounds.cmp(&a.red_rounds) } else { a.blue.cmp(&a.red) };
         let mut out = Vec::new();
@@ -7518,6 +8154,7 @@ impl Session {
         // already has a top award, and nobody twice.
         let mut tiers = Vec::new();
         let mut given: Vec<usize> = picks.iter().map(|p| p.slot).collect();
+        self.keep_awards(picks);
         for (tier, xp) in [(TIER_GOLD, 150u64), (TIER_SILVER, 100), (TIER_BRONZE, 50)] {
             for s in [Stat::Goals, Stat::Assists, Stat::Saves] {
                 let best = players.iter().filter(|p| p.4.get(s) > 0 && !given.contains(&p.0)).max_by_key(|p| (p.4.get(s), p.4.get(Stat::Points)));
@@ -7540,12 +8177,19 @@ impl Session {
 
     // ── Replicated variables ───────────────────────────────────────────────
 
+    /// Who has the main disc, by slot, or `u32::MAX`.
+    fn disc_holder(&self) -> u32 {
+        let a = &self.arena;
+        if a.server_disc || a.granted != u32::MAX { a.granted } else { a.disc_owner }
+    }
+
     fn replicate(&mut self) {
-        let Some(base) = baseline(self.info.data(), self.info.mode) else { return };
+        let map = self.map.clone();
+        let Some(base) = full_sets(map.as_deref(), &self.info) else { return };
         // A level hosted on another's data: its vars name the level the client
         // loaded (the captured ones name the data's).
         let relabelled: Vec<Vec<u8>>;
-        let base: &[Vec<u8>] = if self.info.level == self.info.data() {
+        let base: &[Vec<u8>] = if map.is_some() || self.info.level == self.data {
             base
         } else {
             relabelled = base.iter().map(|b| relabel_level(b, self.info.level)).collect();
@@ -7677,20 +8321,82 @@ impl Session {
         let repeat = (VAR_REPEAT.as_secs_f32() * frame_hz() as f32) as u64;
         for &(h, v) in &tracked {
             if self.arena_changed.get(&h).map(|e| e.0) != Some(v) {
-                self.arena_changed.insert(h, (v, server_frame));
+                let known = self.arena_changed.insert(h, (v, server_frame)).is_some();
+                self.scripts.rules_version += 1;
+                if known && self.scripts.on {
+                    self.scripts.of_rules.push(h);
+                }
             }
         }
+        // Every joined player's gun heat, 0 until they shoot (native: from the
+        // moment they join, in matches and in the lobby, snapshot included).
+        let heat: Vec<(u64, u64)> = if arena {
+            Vec::new()
+        } else {
+            let joined: Vec<(SocketAddr, u32)> = self
+                .peers
+                .iter()
+                .filter(|(_, p)| p.stage == Stage::Joined)
+                .filter_map(|(a, p)| Some((*a, u32::try_from(p.slot?).ok()?)))
+                .collect();
+            self.gear.heat_vars(&joined)
+        };
+        // Everything the server's own rules hold now, outside the arena.
+        let of_rules: Vec<(u64, u64)> = match &mut self.combat {
+            Some(c) => {
+                let start = |h| var_raw(&base[0], h).unwrap_or(0);
+                let mut now = c.vars().into_iter().map(|(h, v)| (h, v.resolve(start(h)))).collect();
+                if map.is_some() {
+                    c.keep_unset(&mut now, start);
+                }
+                now.extend_from_slice(&heat);
+                now
+            }
+            None => lobby_vars.clone(),
+        };
+        if self.scripts.on && !self.scripts.silent {
+            self.scripts.vars.follow(tracked.iter().chain(&of_rules));
+        }
         let every = server_frame % frame_hz() == 0;
-        let tracked_now: Vec<(u64, u64)> =
+        // A map's scripts: their variables that changed lately, once a second
+        // every one that ever changed.
+        let mut of_scripts = [Vec::new(), Vec::new()];
+        if self.scripts.on && !self.scripts.silent {
+            for (stream, out) in of_scripts.iter_mut().enumerate() {
+                self.scripts.vars.due(stream, every, out);
+            }
+            self.scripts.vars.went_out();
+        }
+        // The game's program writes the disc's owner itself, so no script sends it and a map's file may have no row for it.
+        if self.follows_disc && !arena && self.scripts.on && !self.scripts.silent && self.scripts.vars.get(VAR_DISC_OWNER).is_none() {
+            let known = self.arena_changed.get(&VAR_DISC_OWNER).copied();
+            if known.is_some() || self.script_plays() {
+                let owner = u64::from(self.disc_holder());
+                let since = match known {
+                    Some((was, since)) if was == owner => since,
+                    _ => {
+                        self.scripts.rules_version += 1;
+                        self.arena_changed.insert(VAR_DISC_OWNER, (owner, server_frame));
+                        server_frame
+                    }
+                };
+                if every || server_frame.saturating_sub(since) <= repeat {
+                    of_scripts[0].push((VAR_DISC_OWNER, owner));
+                }
+            }
+        }
+        let mut tracked_now: Vec<(u64, u64)> =
             tracked.iter().copied().filter(|(h, _)| every || self.arena_changed.get(h).is_some_and(|e| server_frame.saturating_sub(e.1) <= repeat)).collect();
-        let tracked1: Vec<(u64, u64)> = if arena && server_frame <= a.s1_until {
-            a.vars1.iter().map(|&(h, v)| (h, v.resolve(var_raw(&base[1], h).unwrap_or(0)))).collect()
+        tracked_now.extend_from_slice(&of_scripts[0]);
+        let mut tracked1: Vec<(u64, u64)> = if (arena || self.script_points) && server_frame <= a.s1_until {
+            a.vars1.iter().map(|&(h, v)| (h, v.resolve(base.get(1).and_then(|b| var_raw(b, h)).unwrap_or(0)))).collect()
         } else {
             Vec::new()
         };
+        tracked1.extend_from_slice(&of_scripts[1]);
         let fresh = |payload: &[u8], stream: usize| -> Vec<u8> {
             let mut p = payload.to_vec();
-            if !arena || p.len() < 30 {
+            if !(arena || self.script_points && stream == 1) || p.len() < 30 {
                 return p;
             }
             let n = u16::from_le_bytes([p[28], p[29]]) as usize;
@@ -7741,17 +8447,28 @@ impl Session {
         // default): guns folded away, ordnance gone at once, no stuns and tac
         // mods that never came back, for the whole match. Native's high bytes
         // differ per match (one had them all 0); the game reads the flag.
-        let mut combat_holds: Vec<(u64, u64)> = if self.combat.is_some() {
+        let armed = self.fixtures.as_ref().is_some_and(|f| f.file.armed);
+        let version = if armed && SOCIAL_MODES.contains(&self.info.mode) { msg::LOBBY_HOLD_VERSION } else { 0 };
+        let guns = self.combat.is_some() || armed;
+        let mut combat_holds: Vec<(u64, u64)> = if guns || self.scripts.on {
             self.peers
                 .iter()
                 .filter(|(_, p)| p.stage == Stage::Joined)
                 .filter_map(|(addr, p)| {
                     let var = msg::entrant_hold_var(p.generation.unwrap_or(p.genidx), p.slot?);
-                    if var.is_none() && server_frame % frame_hz() == 0 {
+                    if guns && var.is_none() && server_frame % frame_hz() == 0 {
                         // Its game keeps its own cease fire: gun folded away.
                         warn!(%addr, slot = ?p.slot, generation = ?p.generation, genidx = p.genidx, "no cease fire var for this entrant");
                     }
-                    Some((var?, u64::from(!self.gear.alive(*addr))))
+                    let var = var?;
+                    // One that a script has set is the script's from then on; the dead still wait.
+                    let held = match self.script_hold(var) {
+                        Some(held) => held || guns && !self.gear.alive(*addr),
+                        None if guns => !(self.gear.alive(*addr) && self.gear.in_combat(addr)),
+                        None if self.script_points => false,
+                        None => return None,
+                    };
+                    Some((var, version | u64::from(held)))
                 })
                 .collect()
         } else {
@@ -7759,19 +8476,16 @@ impl Session {
         };
         combat_holds.sort_unstable();
         let mut fulls: Vec<Vec<u8>> = base.iter().enumerate().map(|(i, b)| fresh(b, i)).collect();
-        // Every joined player's gun heat, 0 until they shoot (native: from the
-        // moment they join, in matches and in the lobby, snapshot included).
-        let heat: Vec<(u64, u64)> = if arena {
-            Vec::new()
-        } else {
-            let joined: Vec<(SocketAddr, u32)> = self
-                .peers
-                .iter()
-                .filter(|(_, p)| p.stage == Stage::Joined)
-                .filter_map(|(a, p)| Some((*a, u32::try_from(p.slot?).ok()?)))
-                .collect();
-            self.gear.heat_vars(&joined)
-        };
+        // On a map file a full set holds what every variable is now, not what it began with.
+        if map.is_some() && self.peers.values().any(|p| p.rep_ready && (!p.rep_sent || !p.rep_waiting.is_empty())) {
+            for (stream, full) in fulls.iter_mut().enumerate() {
+                let mut now = if stream == 0 { of_rules.clone() } else { Vec::new() };
+                if self.scripts.on && !self.scripts.silent {
+                    self.scripts.vars.due(stream, true, &mut now);
+                }
+                msg::set_vars(full, &now);
+            }
+        }
         // The lobby's: only the heat vars that changed since the last frame.
         let heat_changed: Vec<(u64, u64)> = heat.iter().copied().filter(|x| !self.heat_sent.contains(x)).collect();
         self.heat_sent = heat.clone();
@@ -7808,18 +8522,23 @@ impl Session {
         let gear = &self.gear;
         // The combat mode's vars: those that changed every frame, all of them
         // twice a second (late joiners, lost packets).
-        let combat_vars = self.combat.as_ref().map(|c| {
-            let mut all: Vec<(u64, u64)> = c.vars().into_iter().map(|(h, v)| (h, v.resolve(var_raw(&base[0], h).unwrap_or(0)))).collect();
-            // Each player's gun heat (native sends it with the mode's vars).
-            all.extend_from_slice(&heat);
+        // Each player's gun heat with them, as native.
+        let combat_changed = self.combat.is_some().then(|| {
             let every = server_frame % (frame_hz() / 2).max(1) == 0;
-            let changed: Vec<(u64, u64)> = all.iter().copied().filter(|(h, v)| every || self.combat_sent.get(h) != Some(v)).collect();
-            (all, changed)
+            of_rules.iter().copied().filter(|(h, v)| every || self.combat_sent.get(h) != Some(v)).collect::<Vec<_>>()
         });
-        if let Some((all, _)) = &combat_vars {
+        if self.combat.is_some() {
+            let all = &of_rules;
+            if self.scripts.on {
+                let changed = all.iter().filter(|(h, v)| self.combat_sent.get(h).is_some_and(|sent| sent != v));
+                self.scripts.of_rules.extend(changed.map(|(h, _)| *h));
+                let same = all.len() == self.combat_sent.len() && all.iter().all(|(h, v)| self.combat_sent.get(h) == Some(v));
+                self.scripts.rules_version += u64::from(!same);
+            }
             self.combat_sent = all.iter().copied().collect();
         }
         let second = server_frame % frame_hz() == 0;
+        let mut vars_out: Vec<(u64, u64)> = Vec::new();
         for (addr, p) in self.peers.iter_mut() {
             if p.stage != Stage::Joined || !p.rep_ready {
                 continue;
@@ -7842,6 +8561,9 @@ impl Session {
                         continue; // this one arrived
                     }
                     let mut body = b.clone();
+                    if map.is_some() && stream == 0 && has_xmas && p.xmas {
+                        msg::set_vars(&mut body, &xmas_vars);
+                    }
                     stamp(&mut body, server_frame);
                     if body.len() >= 20 {
                         // A client that never confirms: keep the latest few.
@@ -7869,12 +8591,13 @@ impl Session {
                     p.t.queue_mailbox(REPLICATED_VARS, key_replicated(1, frame, slot), &body);
                 }
                 p.rep_seq += 1;
-            } else if let Some((_, vars)) = combat_vars.as_ref() {
+            } else if let Some(vars) = &combat_changed {
                 let mut vars = vars.clone();
                 if second || p.holds_sent.as_ref() != Some(&combat_holds) {
                     vars.extend_from_slice(&combat_holds);
                     p.holds_sent = Some(combat_holds.clone());
                 }
+                vars.extend_from_slice(&of_scripts[0]);
                 let mut body = delta(&base[0], &vars);
                 stamp(&mut body, server_frame);
                 p.t.queue_mailbox(REPLICATED_VARS, key_replicated(0, frame, slot), &body);
@@ -7885,7 +8608,7 @@ impl Session {
                     debug!(%addr, fight, slot = ?p.slot, genidx = p.genidx, pos = ?gear.body_pos(*addr), "lobby cease fire {}", if fight { "lifted" } else { "on" });
                 }
                 let changed = p.holds_sent.as_ref() != Some(&holds);
-                if lobby_due || changed || second || !heat_changed.is_empty() {
+                if lobby_due || changed || second || !heat_changed.is_empty() || !of_scripts[0].is_empty() {
                     let mut vars = if lobby_due || changed || second { lobby_vars.clone() } else { Vec::new() };
                     if lobby_due || changed || second {
                         if has_xmas && p.xmas {
@@ -7895,6 +8618,7 @@ impl Session {
                         vars.extend_from_slice(&holds);
                     }
                     vars.extend_from_slice(if second { &heat } else { &heat_changed });
+                    vars.extend_from_slice(&of_scripts[0]);
                     let mut body = delta(&base[0], &vars);
                     stamp(&mut body, server_frame);
                     p.t.queue_mailbox(REPLICATED_VARS, key_replicated(0, frame, slot), &body);
@@ -7910,6 +8634,22 @@ impl Session {
                     p.t.queue_mailbox(REPLICATED_VARS, key_replicated(0, frame, slot), &body);
                     p.rep_seq += 1;
                 }
+            } else if map.is_some() {
+                // A map file without built-in rules: only its scripts change
+                // vars. A bare header otherwise, as in the lobby.
+                vars_out.clear();
+                vars_out.extend_from_slice(&of_scripts[0]);
+                if second || p.holds_sent.as_ref() != Some(&combat_holds) {
+                    vars_out.extend_from_slice(&combat_holds);
+                    p.holds_sent = Some(combat_holds.clone());
+                }
+                if armed {
+                    vars_out.extend_from_slice(if second { &heat } else { &heat_changed });
+                }
+                let mut body = if vars_out.is_empty() { base[0][..24].to_vec() } else { delta(&base[0], &vars_out) };
+                stamp(&mut body, server_frame);
+                p.t.queue_mailbox(REPLICATED_VARS, key_replicated(0, frame, slot), &body);
+                p.rep_seq += 1;
             }
         }
     }
@@ -7958,6 +8698,7 @@ impl Session {
     // ── Private match: terminal rules, buttons, teams ──────────────────────
 
     fn send_event(&mut self, sym: u64, module: u64) {
+        self.tell_of_rules(sym, self.handles.for_module(module), module);
         let ev = component_event(sym, module, self.handles.for_module(module), FILTER_ALL);
         for a in self.joined() {
             self.reliable_to(a, COMPONENT_EVENT, &ev);
@@ -7981,7 +8722,12 @@ impl Session {
             debug!(page, row, "unknown rules row");
             return;
         };
+        self.take_rule_of_scripts(i);
         let changed = self.arena.rules.press(i, inc);
+        if self.script_points {
+            self.tell_scripts_of_rule(i);
+            return;
+        }
         if changed {
             self.apply_rule(i);
             self.unready_teams("rules press");
@@ -8001,7 +8747,12 @@ impl Session {
             return;
         }
         let Some((i, v)) = rules::parse_api(d) else { return };
+        self.take_rule_of_scripts(i);
         if !self.arena.rules.set(i, v) {
+            return;
+        }
+        if self.script_points {
+            self.tell_scripts_of_rule(i);
             return;
         }
         self.apply_rule(i);
@@ -8018,13 +8769,18 @@ impl Session {
     /// screen. Arena only. The value as it took (clamped to the rule's
     /// range).
     pub fn host_rule(&mut self, name: &str, value: i32) -> Result<i32, String> {
-        if !self.arena_level || self.social {
+        if !(self.arena_level || self.script_points) || self.social {
             return Err("not an arena match".into());
         }
         let Some(i) = rules::API_NAMES.iter().position(|n| n.eq_ignore_ascii_case(name.trim())) else {
             return Err(format!("no such rule (one of: {})", rules::API_NAMES.join(", ")));
         };
+        self.take_rule_of_scripts(i);
         if self.arena.rules.set(i, value) {
+            if self.script_points {
+                self.tell_scripts_of_rule(i);
+                return Ok(self.arena.rules.v[i]);
+            }
             self.apply_rule(i);
             self.unready_teams("rules set by the host");
             self.send_event(EV_SETTING_CHANGED, MOD_MATCH);
@@ -8048,7 +8804,8 @@ impl Session {
 
     pub fn host_balance(&mut self, changes: serde_json::Map<String, serde_json::Value>) -> usize {
         self.own_balance = changes;
-        self.arena.own_public = super::balance::arena_for_match(&self.own_balance);
+        self.scripts.state.players.balance_changed();
+        self.arena.own_public = self.own_public();
         let send: Vec<SocketAddr> = self.joined().into_iter().filter(|a| !self.balance_wait.contains_key(a)).collect();
         for &a in &send {
             self.send_balance(a);
@@ -8064,7 +8821,8 @@ impl Session {
     /// keep what the players chose.
     fn rules_changed(&mut self) {
         self.rules_gen = super::balance::generation();
-        self.arena.own_public = super::balance::arena_for_match(&self.own_balance);
+        self.arena.own_public = self.own_public();
+        self.gear.map_table = self.map.as_ref().and_then(|m| m.weapons());
         let joined = self.joined();
         let waiting: Vec<SocketAddr> = joined.iter().copied().filter(|a| self.balance_wait.contains_key(a)).collect();
         for a in joined {
@@ -8072,7 +8830,7 @@ impl Session {
                 self.send_balance(a);
             }
         }
-        let new = super::msg::arena_private_rules();
+        let new = self.blocks().arena_private.clone();
         let old = std::mem::replace(&mut self.private_defaults, new.clone());
         if !self.arena.private {
             info!(lobby = %self.info.lobby, "rules reloaded: a public match takes them as it goes");
@@ -8081,6 +8839,10 @@ impl Session {
         let mut changed = Vec::new();
         for i in 0..RULES.len() {
             if old.v[i] != new.v[i] && self.arena.rules.set(i, new.v[i]) {
+                if self.script_points {
+                    self.tell_scripts_of_rule(i);
+                    continue;
+                }
                 self.apply_rule(i);
                 changed.push(rules::API_NAMES[i]);
             }
@@ -8138,6 +8900,11 @@ impl Session {
         }
         let sym = u64::from_le_bytes(d[0..8].try_into().expect("8"));
         let module = u64::from_le_bytes(d[8..16].try_into().expect("8"));
+        // Only its own game may speak for a player: whose event it is comes
+        // from the connection.
+        if self.scripts.on && !self.tell_scripts_from_player(from, sym, u16_at(d, 16), module) {
+            return;
+        }
         if let Some(c) = self.combat.as_mut()
             && c.is_private()
             && matches!(sym, BTN_READY_BLUE | BTN_READY_ORANGE | BTN_RESTART_BLUE | BTN_RESTART_ORANGE)
@@ -8184,7 +8951,7 @@ impl Session {
         }
         // A gun venting (an overheat or a manual vent) or taken from its
         // stand: the server's heat meter follows the client (native).
-        if (self.combat.is_some() || self.social) && matches!(sym, super::gear::VENT_START_A | super::gear::VENT_START_B | super::gear::VENT_END | super::gear::VENT_MANUAL | super::gear::GUN_TAKEN) {
+        if (self.combat.is_some() || self.social || self.fixtures.is_some()) && matches!(sym, super::gear::VENT_START_A | super::gear::VENT_START_B | super::gear::VENT_END | super::gear::VENT_MANUAL | super::gear::GUN_TAKEN) {
             self.gear.vent_event(from, sym, Instant::now());
         }
         if self.combat.is_some() {
@@ -8255,6 +9022,14 @@ impl Session {
             }
             return;
         }
+        if self.fixtures.is_some() {
+            if SOCIAL_MODES.contains(&self.info.mode) {
+                for o in self.gear.area_event(from, sym, Instant::now()) {
+                    self.send_gear(from, o);
+                }
+            }
+            self.fixture_event(from, sym, u16_at(d, 16));
+        }
         // Arena too (native private match, 2026-12-08): a client's filter-13
         // events go to the others byte for byte. A launch tube a player fires
         // (`0x7e0e1c8017a3e6be` on the tube's handle) is one: ours dropped it,
@@ -8265,7 +9040,7 @@ impl Session {
         if d.len() == 24 && filter == FILTER_ALL_ALT {
             self.relay_reliable(from, COMPONENT_EVENT, d, false);
         }
-        if !self.arena.private {
+        if !self.arena.private || self.script_points {
             return;
         }
         // The terminal sends these on its own module; the client's HTTP API
@@ -8345,7 +9120,7 @@ impl Session {
     /// Run a ready or restart once every team with players has asked (an
     /// empty team doesn't hold the other up).
     fn check_team_requests(&mut self) {
-        if !self.arena.private {
+        if !self.arena.private || self.script_points {
             return;
         }
         let (b, o) = self.team_counts();
@@ -8408,7 +9183,12 @@ impl Session {
     fn private_reset(&mut self, keep_rules: bool) {
         let a = &mut self.arena;
         let schedule = std::mem::take(&mut a.schedule);
-        let mut fresh = Arena::new(a.min_per_team, true);
+        // As in every match without a map file, the values set for this match alone end here.
+        let own_public = a.own_public.filter(|_| self.map.is_some());
+        let mut fresh = Arena::with_rules(a.min_per_team, Some(self.private_defaults.clone()), own_public);
+        fresh.goals = a.goals.clone();
+        fresh.spawns = std::mem::take(&mut a.spawns);
+        fresh.tracker.field = a.tracker.field.take();
         fresh.schedule = schedule;
         fresh.tick = a.tick;
         fresh.countdown = a.countdown;
@@ -8474,7 +9254,7 @@ impl Session {
             TEAM_BLUE | TEAM_ORANGE => self.team_ok(from, want),
             TEAM_SPECTATOR | TEAM_MODERATOR => true,
             // The social lobby's combat area: back to no team.
-            TEAM_SOCIAL => self.social,
+            TEAM_SOCIAL => self.lobby,
             _ => false,
         };
         let team = if ok && want != old {
@@ -8509,11 +9289,11 @@ impl Session {
 impl Session {
     /// A public match (not the social lobby, not private).
     fn public_match(&self) -> bool {
-        !self.social && self.combat.as_ref().map_or(!self.arena.private, |c| !c.is_private())
+        !self.lobby && self.combat.as_ref().map_or(!self.arena.private, |c| !c.is_private())
     }
 
     fn public_arena(&self) -> bool {
-        self.public_match() && self.combat.is_none()
+        self.public_match() && !self.counts_combat()
     }
 
     /// Whether this player came with a party: a teammate the matchmaker put
@@ -8537,7 +9317,9 @@ impl Session {
     /// join the team of five goes to the other one; a party is left together
     /// and the last who came on their own goes instead, if there is one.
     fn even_public_arena(&mut self) {
-        if !self.public_arena() || self.close_at.is_some() || self.arena.phase == Phase::Over {
+        let over = if self.script_points { self.script_over() } else { self.arena.phase == Phase::Over };
+        let other_rules = self.map.is_some() && !(self.arena_level || self.script_points);
+        if other_rules || !self.public_arena() || self.close_at.is_some() || over {
             return;
         }
         let (b, o) = self.team_counts();
@@ -8559,13 +9341,19 @@ impl Session {
         self.reliable_to(addr, ASSIGN_TEAM_RESPONSE, &reply);
     }
 
+    /// Players a team may have here: as many as the host allows, or fewer if the map's maker set that.
+    fn team_max(&self) -> usize {
+        let map = self.map.as_ref().and_then(|m| m.team_size(self.info.mode));
+        map.map_or(max_per_team(), |n| max_per_team().min(n.into()))
+    }
+
     /// Whether `who` may be on `team` (blue or orange): it has room, and in a
     /// public match it would not end up with more players than the other
     /// team (counting neither with `who`).
     fn team_ok(&self, who: SocketAddr, team: u8) -> bool {
         let n = |t: u8| self.peers.iter().filter(|(a, q)| **a != who && q.stage == Stage::Joined && q.team == t).count();
         let other = if team == TEAM_BLUE { TEAM_ORANGE } else { TEAM_BLUE };
-        n(team) < max_per_team() && (!self.public_match() || n(team) <= n(other))
+        n(team) < self.team_max() && (!self.public_match() || n(team) <= n(other))
     }
 
     /// Players in team slot 5 or past (joined as a team's sixth, or moved
@@ -8749,6 +9537,25 @@ mod server_mute_tests {
         (s, addrs)
     }
 
+    /// Guards a private match on a map with rules of its own: they stand on its RULES screen, what the players changed there
+    /// survives a rematch, and a restart goes back to the map's.
+    #[test]
+    fn a_private_match_starts_with_the_rules_of_its_map() {
+        let rules = serde_json::json!({"mercy_win_point_spread_private": 6, "round_rules": {"round_time_private": 150.0}});
+        let level = crate::engine::map_file::tests::custom_map("mpl_arena_private_rules_test", None, |json| {
+            json["uses"] = serde_json::json!(["balance/1"]);
+            json["balance"] = serde_json::json!({"docs": [{"name": "mp_arena_rules", "json": rules}]});
+        });
+        let mut s = Session::new(SessionInfo { lobby: Uuid::nil(), mode: MODE_ARENA_PRIVATE, level }, 1);
+        let now = |s: &Session| (s.arena.rules.round_secs(), s.arena.rules.mercy_margin(), s.arena.clock);
+        assert_eq!(now(&s), (150.0, Some(6), 150.0));
+        s.arena.rules.set(rules::ROW_MERCY_MARGIN, 9);
+        s.private_reset(true);
+        assert_eq!(now(&s), (150.0, Some(9), 150.0));
+        s.private_reset(false);
+        assert_eq!(now(&s), (150.0, Some(6), 150.0));
+    }
+
     /// Public matches: a joiner keeps the matchmaker's team, even the
     /// bigger one (a party joining one by one); nobody switches onto a team
     /// that would outnumber the other. Private matches let both happen.
@@ -8874,6 +9681,18 @@ mod server_mute_tests {
         s.remove_peer(a[8], pb::lobby_entrant_removed_message::Code::Timeout);
         s.even_public_arena();
         assert_eq!(s.team_counts(), (4, 4));
+
+        // Nor on a map with a gamemode of its own: its teams are its scripts' business.
+        let (mut s, _) = setup(&five_three, [200, 160, 120, 80, 30]);
+        let level = crate::engine::map_file::tests::custom_arena("mpl_arena_uneven_test");
+        s.map = crate::engine::map_file::for_match(s.info.mode, level);
+        assert!(s.map.is_some());
+        s.arena_level = false;
+        s.even_public_arena();
+        assert_eq!(s.team_counts(), (3, 5), "neither the arena's rules nor its script");
+        s.script_points = true;
+        s.even_public_arena();
+        assert_eq!(s.team_counts(), (4, 4), "arena by its script");
 
         // Not in a private match, nor once the match is over.
         let (mut s, _) = setup(&five_three, [200, 160, 120, 80, 30]);
@@ -9409,6 +10228,22 @@ mod server_mute_tests {
         assert!(s.close_at.is_some_and(|t| t > Instant::now() + Duration::from_secs(15)), "waits for them");
         s.send_join_sequence(addr);
         assert!(s.peers[&addr].t.queued_reliable.iter().any(|(ty, d)| *ty == COMPONENT_EVENT && d == &vec![7u8; 4]));
+    }
+
+    /// A custom map gives wins and XP only if the host has switched them on,
+    /// whether or not this server has a file for it. The game's own maps
+    /// always do.
+    #[test]
+    fn a_custom_map_gives_rewards_only_when_switched_on() {
+        let mode = crate::sns::symbol("echo_arena");
+        let session = |level| Session::new(SessionInfo { lobby: Uuid::nil(), mode, level }, 1);
+        for (map, _) in crate::engine::filter::MAPS {
+            assert!(session(crate::sns::symbol(map)).counts_for_accounts(), "{map}");
+        }
+        for level in [crate::sns::symbol("mpl_arena_no_file_test"), crate::engine::map_file::tests::custom_arena("mpl_arena_no_rewards_test")] {
+            let s = session(level);
+            assert!(!s.counts_for_accounts() && s.counts_if(true));
+        }
     }
 
     /// A finished public match ends its session a little after everyone is
@@ -10757,7 +11592,7 @@ mod server_mute_tests {
         let row = |slot: u32| {
             let mut b = vec![7u8; 64];
             b[8..12].copy_from_slice(&slot.to_le_bytes());
-            Out { to: To::All, ty: HEALTH_BROADCAST, body: b }
+            Out::new(To::All, HEALTH_BROADCAST, b)
         };
         let lists = |s: &Session| s.peers[&a[0]].t.queued_reliable.iter().filter(|m| m.0 == HEALTH_BROADCAST).map(|m| m.1.len()).collect::<Vec<_>>();
         for _ in 0..3 {
@@ -10846,7 +11681,7 @@ mod server_mute_tests {
         (s, a[0], a[1])
     }
 
-    fn disc_state(slot: u16, depth: i32, stamp: u32) -> Vec<u8> {
+    pub(super) fn disc_state(slot: u16, depth: i32, stamp: u32) -> Vec<u8> {
         let mut d = [0u8; 64];
         d[0..2].copy_from_slice(&slot.to_le_bytes());
         d[4..8].copy_from_slice(&msg::DISC_OBJECT_ID.to_le_bytes());
@@ -10855,7 +11690,7 @@ mod server_mute_tests {
         d.to_vec()
     }
 
-    fn grab(s: &mut Session, from: SocketAddr, slot: u32, seq: u16, new_owner: u32, believed: u32, contact: bool) {
+    pub(super) fn grab(s: &mut Session, from: SocketAddr, slot: u32, seq: u16, new_owner: u32, believed: u32, contact: bool) {
         let mut r = [0u8; 0x30];
         r[0..4].copy_from_slice(&msg::DISC_OBJECT_ID.to_le_bytes());
         r[4..6].copy_from_slice(&seq.to_le_bytes());
@@ -10864,6 +11699,40 @@ mod server_mute_tests {
         r[0x10..0x14].copy_from_slice(&believed.to_le_bytes());
         r[0x28] = u8::from(contact);
         s.on_touch(from, &r);
+    }
+
+    /// Guards a rematch on a map file: the disc's places and the goals that saves go by are still the map's.
+    #[test]
+    fn a_private_restart_keeps_the_maps_places() {
+        let level = crate::engine::map_file::tests::custom_map("mpl_arena_restart_test", None, |json| {
+            json["modes"] = serde_json::json!([{"gametypes": ["echo_arena_private"], "flow": "arena_private"}]);
+            json["places"]["disc_spawns"] = serde_json::json!([{"value": 2, "at": [1, 2, 30]}]);
+        });
+        let mut s = Session::new(SessionInfo { lobby: Uuid::nil(), mode: MODE_ARENA_PRIVATE, level }, 1);
+        let places = |s: &Session| (s.arena.spawn_place(2), s.arena.tracker.field.is_some());
+        assert_eq!(places(&s), ((1000, 2000, 30_000), true));
+        s.private_reset(true);
+        assert_eq!(places(&s), ((1000, 2000, 30_000), true));
+    }
+
+    /// Guards custom levels without a map file: their disc has the level's own number and is the arena's disc all the same.
+    #[test]
+    fn a_custom_level_without_a_map_file_has_the_arenas_disc() {
+        let (mut s, a) = arena_with(&[(0, TEAM_BLUE), (1, TEAM_ORANGE)]);
+        s.info.level = crate::sns::symbol("mpl_arena_no_file_test");
+        let object = s.info.level as u32;
+        let mut r = [0u8; 0x30];
+        r[0..4].copy_from_slice(&object.to_le_bytes());
+        r[0x10..0x14].copy_from_slice(&u32::MAX.to_le_bytes());
+        r[4..6].copy_from_slice(&1u16.to_le_bytes());
+        s.arena.phase = Phase::Countdown;
+        s.on_touch(a[0], &r);
+        assert_eq!(s.arena.granted, u32::MAX, "nobody takes it before the launch");
+        s.arena.phase = Phase::Playing;
+        let resets = s.arena.disc_resets;
+        r[4..6].copy_from_slice(&2u16.to_le_bytes());
+        s.on_touch(a[0], &r);
+        assert_eq!((s.arena.granted, s.arena.disc_resets), (0, resets + 1), "the count the players' games go by");
     }
 
     /// The server names slot 0 the holder of a thrown disc, but slot 1's
@@ -10897,6 +11766,170 @@ mod server_mute_tests {
         assert_eq!(s.arena.granted, 1, "freed for slot 1");
         assert_eq!(s.peers[&a[1]].grabs_refused, 0);
         assert!(s.arena.stuck_since.is_none());
+    }
+
+    /// A map file's level through the messages a joining game sends: it gets
+    /// the file's ids (its new object too) and vars under the level's own
+    /// hash, plays by the arena's rules, and may name the disc by that hash,
+    /// while the session knows it as the stock arena's.
+    #[test]
+    fn a_map_file_answers_a_joining_client() {
+        let level = crate::engine::map_file::tests::custom_arena("mpl_arena_map_file_test");
+        let info = SessionInfo { lobby: Uuid::nil(), mode: crate::sns::symbol("echo_arena"), level };
+        let mut s = Session::new(info, 1);
+        assert!(s.arena_level);
+        let a: SocketAddr = "10.0.1.1:1".parse().unwrap();
+        let mut p = joined_peer(Uuid::from_u128(1));
+        p.slot = Some(0);
+        p.team = TEAM_BLUE;
+        s.slot_addr[0] = Some(a);
+        s.peers.insert(a, p);
+        let send = |s: &mut Session, ty: u64, data: &[u8]| s.on_message(a, DecodedMessage { size_bytes: data.len() as u32, type_: ty, mailbox: 0, data: data.to_vec() }, true);
+        let reply = |s: &Session, ty: u64| s.peers[&a].t.queued_reliable.iter().rev().find(|m| m.0 == ty).map(|m| m.1.clone()).expect("a reply");
+
+        send(&mut s, IDS_REQUEST, &level.to_le_bytes());
+        let ids = reply(&s, IDS_RESPONSE);
+        assert_eq!(ids[..8], level.to_le_bytes());
+        assert!(msg::ids_entries(&ids).contains(&crate::engine::map_file::tests::NEW_OBJECT));
+
+        send(&mut s, REPLICATED_READY, &level.to_le_bytes());
+        s.replicate();
+        let vars = s.peers[&a].t.queued_mailbox.iter().find(|m| m.0 == REPLICATED_VARS).expect("the full set").2.clone();
+        assert_eq!(vars[..8], level.to_le_bytes());
+        assert_eq!(msg::vars_of(&vars).len(), msg::vars_of(&baseline(LEVEL_ARENA, 0).unwrap()[0]).len());
+
+        s.arena.phase = Phase::Playing;
+        s.arena.server_disc = false;
+        let mut grab = [0u8; 0x30];
+        grab[0..4].copy_from_slice(&(level as u32).to_le_bytes());
+        grab[4..6].copy_from_slice(&1u16.to_le_bytes());
+        grab[0x10..0x14].copy_from_slice(&u32::MAX.to_le_bytes());
+        grab[0x28] = 1;
+        send(&mut s, TOUCH_XFER_RELIABLE, &grab);
+        assert_eq!(s.arena.granted, 0, "the disc, whatever this level calls it");
+        assert_eq!(reply(&s, TOUCH_GRANTED)[..8], level.to_le_bytes());
+    }
+
+    /// A map's own script in a match of each kind: a player's button counts up the script's shared number and sends an
+    /// event; both reach every player, and one who joins later gets the number as it is.
+    #[test]
+    fn a_maps_script_counts_a_button_for_everyone_and_for_late_joiners() {
+        use crate::engine::map_file::tests::{NEW_OBJECT, SHARED_COUNT, custom_arena_with};
+        let [button, rang] = ["own_button", "own_rang"].map(crate::sns::symbol);
+        let count = serde_json::json!({"s": format!("{SHARED_COUNT:016x}")});
+        let level = custom_arena_with("mpl_arena_script_test", Some(serde_json::json!({
+            "program": 1, "name": "counter", "threads": 4, "vars": [], "functions": [],
+            "starts": [{"on": "event", "step": 0, "event": format!("{button:016x}")}],
+            "steps": [
+                {"id": "1", "do": "R15NetSetInt", "in": {"name": count, "value": {"x": 1}}, "next": [1]},
+                {"id": "2", "do": "R15NetSendEventNode", "in": {"name": {"s": format!("{rang:016x}")}, "peer": {"x": 2}}, "next": []}],
+            "values": [
+                ["ask", "R15NetInt", "value_out", {"name": count}],
+                ["op", "AddIntegers", {"a": {"x": 0}, "b": {"i": 1}}],
+                ["ask", "R15NetPeerExpression", "allpeers", {}]]
+        })));
+        for mode in ["echo_arena", "echo_arena_private", "echo_arena_public_ai"] {
+            let mut s = Session::new(SessionInfo { lobby: Uuid::nil(), mode: crate::sns::symbol(mode), level }, 1);
+            assert!(s.scripts.on, "{mode}");
+            let join = |s: &mut Session, slot: usize| {
+                let a: SocketAddr = format!("10.0.2.{slot}:1").parse().unwrap();
+                let mut p = joined_peer(Uuid::from_u128(slot as u128 + 1));
+                p.slot = Some(slot);
+                p.team = slot as u8 % 2;
+                p.rep_ready = true;
+                s.slot_addr[slot] = Some(a);
+                s.peers.insert(a, p);
+                a
+            };
+            let players = [join(&mut s, 0), join(&mut s, 1)];
+            s.replicate();
+            let press = component_event(button, 0xaa, NEW_OBJECT.1, FILTER_ALL);
+            for pressed in 1..=2u64 {
+                s.on_message(players[0], DecodedMessage { size_bytes: 24, type_: COMPONENT_EVENT, mailbox: 0, data: press.to_vec() }, true);
+                for _ in 0..10 {
+                    s.next_script_frame();
+                }
+                assert_eq!(s.scripts.vars.get(SHARED_COUNT), Some(pressed), "{mode}: the script never ran");
+                s.replicate();
+            }
+            let late_joiner = join(&mut s, 2);
+            s.replicate();
+            for a in [players[0], players[1], late_joiner] {
+                let sent = &s.peers[&a].t.queued_mailbox;
+                let last = sent.iter().rev().filter(|m| m.0 == REPLICATED_VARS).find_map(|m| var_raw(&m.2, SHARED_COUNT));
+                assert_eq!(last, Some(2), "{mode}: the number at {a}");
+            }
+            for a in players {
+                let heard = s.peers[&a].t.queued_reliable.iter().filter(|m| m.0 == COMPONENT_EVENT && m.1[..8] == rang.to_le_bytes()).count();
+                assert_eq!(heard, 2, "{mode}: the script's event at {a}");
+            }
+        }
+    }
+
+    /// Guards what the engine itself tells scripts of players: each change once, about that player.
+    #[test]
+    fn scripts_hear_of_players_who_come_spawn_change_team_and_go() {
+        use crate::engine::map_file::tests::{SHARED_COUNT, custom_arena_with};
+        let level = custom_arena_with("mpl_arena_events_test", Some(serde_json::json!({
+            "program": 1, "name": "listener", "threads": 4, "vars": [], "functions": [],
+            "starts": [{"on": "event", "step": 0, "event": format!("{:016x}", crate::sns::symbol("own_button"))}],
+            "steps": [{"id": "1", "do": "R15NetSetInt", "in": {"name": {"s": format!("{SHARED_COUNT:016x}")}, "value": {"i": 1}}, "next": []}],
+            "values": []
+        })));
+        let mut s = Session::new(SessionInfo { lobby: Uuid::nil(), mode: crate::sns::symbol("echo_arena"), level }, 1);
+        let a: SocketAddr = "10.0.3.1:1".parse().unwrap();
+        let mut p = joined_peer(Uuid::from_u128(1));
+        p.slot = Some(3);
+        p.team = TEAM_BLUE;
+        p.joined_at = Some(Instant::now());
+        let actor = scripts::player_actor(3, p.generation.unwrap_or(p.genidx));
+        s.slot_addr[3] = Some(a);
+        s.peers.insert(a, p);
+        let mut hears = |s: &mut Session, what: &str| {
+            let told = s.told_to_scripts();
+            let names: Vec<u64> = told.iter().map(|e| e.name).collect();
+            assert_eq!(names, [crate::sns::symbol(what)]);
+            assert_eq!((told[0].object, told[0].sender), (actor, actor), "{what}");
+        };
+        hears(&mut s, "delegate_onlobbymemberjoined");
+        assert!(s.told_to_scripts().is_empty(), "nothing changed");
+        let ago = |seconds| Some(Instant::now() - Duration::from_secs(seconds));
+        s.peers.get_mut(&a).unwrap().joined_at = ago(100);
+        assert!(s.told_to_scripts().is_empty(), "his game still loads: what a script does to him now is lost");
+        s.peers.get_mut(&a).unwrap().joined_at = ago(181);
+        hears(&mut s, "delegate_onlobbymemberspawned");
+        s.peers.get_mut(&a).unwrap().loaded_at = ago(0);
+        assert!(s.told_to_scripts().is_empty(), "it is about to show the level");
+        s.peers.get_mut(&a).unwrap().loaded_at = ago(5);
+        hears(&mut s, "delegate_onlobbymemberspawned");
+        s.peers.get_mut(&a).unwrap().equipment = Some(Default::default());
+        assert!(s.told_to_scripts().is_empty(), "known already");
+        s.peers.get_mut(&a).unwrap().team = TEAM_ORANGE;
+        hears(&mut s, "delegate_onlobbymemberteamchanged");
+        s.drop_peer(a, None);
+        hears(&mut s, "delegate_onlobbymemberleft");
+    }
+
+    /// Guards the players of a real game: without the host's setting nobody is removed for a loading screen, and with
+    /// it only a player who never confirmed the variables and never spawned.
+    #[test]
+    fn an_endless_loading_screen_is_named_and_ends_only_if_the_host_wants_it() {
+        let level = crate::engine::map_file::tests::custom_arena("mpl_arena_loading_test");
+        let mut s = Session::new(SessionInfo { lobby: Uuid::nil(), mode: crate::sns::symbol("echo_arena"), level }, 1);
+        let long_ago = Instant::now() - Duration::from_secs(130);
+        let a: Vec<SocketAddr> = (0..4).map(|i| format!("10.0.4.{i}:1").parse().unwrap()).collect();
+        for (slot, team) in [TEAM_BLUE, TEAM_ORANGE, TEAM_BLUE, TEAM_SPECTATOR].into_iter().enumerate() {
+            let mut p = joined_peer(Uuid::from_u128(slot as u128 + 1));
+            (p.slot, p.team, p.joined_at) = (Some(slot), team, Some(long_ago));
+            s.slot_addr[slot] = Some(a[slot]);
+            s.peers.insert(a[slot], p);
+        }
+        s.peers.get_mut(&a[1]).unwrap().loaded_at = Some(long_ago);
+        s.peers.get_mut(&a[2]).unwrap().equipment = Some(Default::default());
+        s.watch_loading(None);
+        assert_eq!(a.iter().map(|a| s.peers[a].load_warned).collect::<Vec<_>>(), [true, false, false, true]);
+        s.watch_loading(Some(Duration::from_secs(120)));
+        assert_eq!(a.iter().map(|a| s.peers.contains_key(a)).collect::<Vec<_>>(), [false, true, true, true]);
     }
 
     /// Grab requests ahead of the expected number (one never arrived) are
@@ -11781,6 +12814,46 @@ mod arena_end_tests {
         a.set_flag(VAR_DISC_SPAWN, 2);
         assert_eq!(a.server_disc_pos(), before);
         assert_ne!(before, disc_spawn_pos(2));
+    }
+
+    #[test]
+    fn short_rounds_of_a_map_stay_open_to_joiners_until_near_the_end() {
+        let level = super::super::map_file::tests::custom_map("mpl_arena_short_rounds_test", None, |json| {
+            json["requires"].as_array_mut().unwrap().push("balance/1".into());
+            json["balance"] = serde_json::json!({"docs": [{"name": "mp_arena_rules", "json": {"round_rules": {"round_time": 60.0, "round_count": 2}}}]});
+        });
+        let mut s = Session::new(SessionInfo { lobby: Uuid::nil(), mode: crate::sns::symbol("echo_arena"), level }, 1);
+        s.arena.phase = Phase::Playing;
+        let mut locked = |rounds_played: u32, clock: f32| {
+            (s.arena.rounds_played, s.arena.clock) = (rounds_played, clock);
+            s.update_join_lock();
+            s.join_locked
+        };
+        assert_eq!([locked(0, 1.0), locked(1, 60.0), locked(1, 12.0)], [false, false, true]);
+    }
+
+    #[test]
+    fn a_public_match_keeps_the_rounds_and_times_of_its_map() {
+        use super::super::balance::{ArenaPublic, Plan};
+        let rules = serde_json::json!({"zone_0_point_value": 0, "round_rules": {
+            "round_count": 3, "team_room_wait_time": 7.0, "point_score_celebration_time": 6.0, "point_score_replay_time": 2.0,
+            "round_over_time": 5.0, "post_round_over_time": 1.0, "celebration_time": 2.0, "celebration_personal_stats_time": 4.0}});
+        let own = ArenaPublic::of_map(&rules, &rules, &serde_json::json!({}));
+        assert_eq!((own.zone_points[0], ArenaPublic::from_rules(&rules).zone_points[0]), (0, 1), "no points only by a map's word");
+        assert_eq!([ArenaPublic::from_rules(&rules).plan, Plan { least_points: 1, ..ArenaPublic::of_map(&rules, &rules, &rules).plan }], [Plan::default(); 2]);
+        let begins = |a: &Arena, state: u64| a.schedule.iter().find_map(|(t, x)| matches!(x, Act::State(s) if *s == state).then_some(*t));
+        let hz = frame_hz();
+        let mut a = Arena::with_rules(1, None, Some(own));
+        a.goal(100, true, 2);
+        assert_eq!(begins(&a, ST_GOAL[2]), Some(101 + 6 * hz));
+        assert_eq!(begins(&a, ST_GOAL[4]), Some(103 + 8 * hz));
+        a.time_up(1000);
+        assert!((a.blue_rounds, a.phase) == (1, Phase::Goal), "two rounds are left");
+        assert_eq!(begins(&a, ST_GOAL[4]), Some(1003 + 5 * hz));
+        assert_eq!(begins(&a, ST_GOAL[6]), Some(1004 + 12 * hz));
+        a.time_up(5000);
+        assert!((a.blue_rounds, a.phase) == (2, Phase::Over), "two rounds of three decide it");
+        assert_eq!([2, 3, 4, 6].map(|i| begins(&a, ST_MATCH_END[i])), [5, 6, 8, 12].map(|s| Some(5000 + s * hz)));
     }
 
     /// Our own calls: stuns call a punch line 0.5 s later, four within 6 s a

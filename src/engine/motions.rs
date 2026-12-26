@@ -1,0 +1,245 @@
+//! Objects that go along a straight way by themselves while a script has one
+//! of their motions switched on (the game's platform component): doors,
+//! lifts, boxes on a path. No server ever sends where such an object is.
+//! Every game works it out from the moment its script begins the motion, and
+//! so does this server, by the same rule. (See `steps_objects`.)
+
+use std::ops::Range;
+
+use echo_server_map::Repeat;
+
+use super::objects::{self, Place, V3, about, both};
+
+struct Motion {
+    actor: u64,
+    row: u16,
+    part: u64,
+    from: V3,
+    way: V3,
+    /// Parts of the way a second.
+    pace: f64,
+    repeat: Repeat,
+    wait: f64,
+    axis: V3,
+    /// Radians a second about `axis`.
+    turns: f32,
+    running: bool,
+    /// How much of the way is behind it, 0 to 1.
+    done: f64,
+    back: bool,
+    still_waits: f64,
+    /// The script frame up to which it has gone.
+    frame: u64,
+}
+
+impl Motion {
+    /// Goes on for `seconds`. Where its object is now and how far it turned, if it moved, and whether that was the end.
+    fn go(&mut self, seconds: f64) -> (Option<(V3, f32)>, bool) {
+        let before = self.done;
+        if self.still_waits > 0.0 {
+            self.still_waits = (self.still_waits - seconds).max(0.0);
+        } else {
+            self.done += if self.back { -seconds } else { seconds } * self.pace;
+        }
+        let mut ended = false;
+        if self.done > 1.0 {
+            match self.repeat {
+                Repeat::Once => (self.done, ended) = (1.0, true),
+                Repeat::BackAndForth => (self.done, self.back) = (1.0, true),
+                Repeat::Again => (self.done, self.still_waits) = (0.0, self.wait),
+            }
+        } else if self.done < 0.0 {
+            (self.done, self.back, self.still_waits) = (0.0, false, self.wait);
+        }
+        if self.done == before && self.turns == 0.0 {
+            return (None, ended);
+        }
+        let at = std::array::from_fn(|k| self.from[k] + self.way[k] * self.done as f32);
+        (Some((at, self.turns * seconds as f32)), ended)
+    }
+}
+
+#[derive(Default)]
+pub struct Motions {
+    /// By object: those of one object stand side by side.
+    all: Vec<Motion>,
+    /// The numbers of those that run, in the order in which they were switched on.
+    running: Vec<u16>,
+}
+
+/// What a motion did to its object.
+pub struct Step {
+    pub row: usize,
+    pub actor: u64,
+    pub part: u64,
+    /// Where it is now, and how it turned.
+    pub went: Option<(V3, objects::Turn)>,
+    pub ended: bool,
+}
+
+impl Motions {
+    pub fn new(motions: &[echo_server_map::Motion], row: impl Fn(u64) -> Option<usize>) -> Motions {
+        let mut all: Vec<Motion> = Vec::with_capacity(motions.len());
+        for m in motions {
+            let Some(row) = row(m.object.actor) else { continue };
+            let way: [f64; 3] = std::array::from_fn(|k| m.to[k] - m.from[k]);
+            let spin = m.spin.map(|x| (x as f32).to_radians());
+            all.push(Motion {
+                actor: m.object.actor,
+                row: row as u16,
+                part: m.part,
+                from: m.from.map(|x| x as f32),
+                way: way.map(|x| x as f32),
+                pace: m.speed_mps / way.iter().map(|x| x * x).sum::<f64>().sqrt(),
+                repeat: m.repeat,
+                wait: f64::from(m.wait_ms) / 1000.0,
+                axis: spin,
+                turns: objects::dot(spin, spin).sqrt(),
+                running: m.on,
+                done: 0.0,
+                back: false,
+                still_waits: f64::from(m.wait_ms) / 1000.0,
+                frame: 0,
+            });
+        }
+        all.sort_by_key(|m| m.actor);
+        let running = (0..).zip(&all).filter(|(_, m)| m.running).map(|(i, _)| i).collect();
+        Motions { all, running }
+    }
+
+    pub fn at_rest(&self) -> bool {
+        self.running.is_empty()
+    }
+
+    /// The motions of an object: all, or the one with this name.
+    pub fn of(&self, actor: u64, part: Option<u64>) -> impl Iterator<Item = u64> + '_ {
+        self.all[self.range(actor)].iter().map(|m| m.part).filter(move |p| part.is_none_or(|part| *p == part))
+    }
+
+    fn range(&self, actor: u64) -> Range<usize> {
+        let from = self.all.partition_point(|m| m.actor < actor);
+        from..from + self.all[from..].iter().take_while(|m| m.actor == actor).count()
+    }
+
+    /// Switched off it stops where it is, and goes on from there when it is switched on again.
+    pub fn switch(&mut self, actor: u64, part: u64, on: bool, frame: u64) {
+        let range = self.range(actor);
+        let Some(i) = range.into_iter().find(|i| self.all[*i].part == part) else { return };
+        let motion = &mut self.all[i];
+        if motion.running == on {
+            return;
+        }
+        (motion.running, motion.frame) = (on, frame);
+        if on {
+            self.running.push(i as u16);
+        } else {
+            self.running.retain(|r| usize::from(*r) != i);
+        }
+    }
+
+    /// Moves on what runs, up to a script frame of which `hz` go into a second. `of`: only this object's. `is_off`: the
+    /// object of this row is switched off, and its motions stand still.
+    pub fn go(&mut self, frame: u64, hz: u64, of: Option<u64>, is_off: impl Fn(usize) -> bool, mut tell: impl FnMut(Step)) {
+        let all = &mut self.all;
+        self.running.retain(|i| {
+            let m = &mut all[usize::from(*i)];
+            if of.is_some_and(|actor| m.actor != actor) {
+                return true;
+            }
+            let frames = frame.saturating_sub(std::mem::replace(&mut m.frame, frame));
+            if frames == 0 || is_off(m.row.into()) {
+                return true;
+            }
+            let (went, ended) = m.go(frames as f64 / hz as f64);
+            if ended {
+                (m.running, m.done, m.still_waits) = (false, 0.0, 0.0);
+            }
+            if went.is_some() || ended {
+                let went = went.map(|(at, angle)| (at, about(m.axis, angle)));
+                tell(Step { row: m.row.into(), actor: m.actor, part: m.part, went, ended });
+            }
+            !ended
+        });
+    }
+}
+
+impl Step {
+    /// The object's place after it.
+    pub fn place(&self, now: &Place) -> Place {
+        self.went.map_or(*now, |(at, turned)| Place { at, turn: objects::whole_turn(both(now.turn, turned)), ..*now })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use echo_server_map::MapObject;
+
+    fn motion(actor: u64, part: u64, to: f64, speed_mps: f64) -> echo_server_map::Motion {
+        echo_server_map::Motion {
+            target: "box".into(),
+            object: MapObject { actor, level: 0, handle: None },
+            part,
+            from: [0.0; 3],
+            to: [to, 0.0, 0.0],
+            speed_mps,
+            repeat: Repeat::Once,
+            wait_ms: 0,
+            spin: [0.0; 3],
+            on: false,
+        }
+    }
+
+    /// Goes on frame by frame to `until` seconds; where it is then along x.
+    fn play(m: &mut Motions, until: f64, last: f32) -> f32 {
+        let mut x = last;
+        let first = m.running.first().map_or(0, |i| m.all[usize::from(*i)].frame);
+        for frame in first + 1..=(until * 120.0).round() as u64 {
+            m.go(frame, 120, None, |_| false, |step| x = step.went.map_or(x, |w| w.0[0]));
+        }
+        x
+    }
+
+    /// Guards the game's three ways to repeat, its wait, and that one that ended goes again from the start.
+    #[test]
+    fn it_goes_as_in_the_game() {
+        let row = |_| Some(0);
+        let mut once = Motions::new(&[motion(7, 1, 4.0, 2.0)], row);
+        once.switch(7, 1, true, 0);
+        assert!((play(&mut once, 1.0, 0.0) - 2.0).abs() < 1e-4);
+        once.switch(7, 1, false, 120);
+        assert_eq!(play(&mut once, 1.5, 2.0), 2.0, "switched off it stands");
+        once.switch(7, 1, true, 180);
+        assert!((play(&mut once, 3.0, 2.0) - 4.0).abs() < 1e-4 && once.at_rest());
+        once.switch(7, 1, true, 360);
+        assert!((play(&mut once, 3.5, 4.0) - 1.0).abs() < 1e-4);
+
+        let mut again = [motion(7, 1, 4.0, 2.0)];
+        (again[0].repeat, again[0].wait_ms, again[0].on) = (Repeat::Again, 500, true);
+        let mut again = Motions::new(&again, row);
+        assert_eq!(play(&mut again, 0.4, 0.0), 0.0);
+        assert!((play(&mut again, 2.0, 0.0) - 3.0).abs() < 0.02);
+        assert!((play(&mut again, 4.0, 3.0) - 2.0).abs() < 0.06, "back at the start at 2.5 s, off again at 3 s");
+
+        let mut both_ways = [motion(7, 1, 4.0, 2.0)];
+        (both_ways[0].repeat, both_ways[0].on) = (Repeat::BackAndForth, true);
+        let mut both_ways = Motions::new(&both_ways, row);
+        assert!((play(&mut both_ways, 3.0, 0.0) - 2.0).abs() < 0.03);
+        assert!((play(&mut both_ways, 5.0, 2.0) - 2.0).abs() < 0.06);
+    }
+
+    /// Guards the frame: what a moving object costs, and that others of the map cost nothing.
+    #[test]
+    #[ignore = "a measurement"]
+    fn what_a_motion_costs() {
+        let list: Vec<_> = (0..1000).map(|i| motion(i, 1, 1000.0, 0.001)).collect();
+        let mut m = Motions::new(&list, |a| Some(a as usize));
+        (0..100).for_each(|i| m.switch(i, 1, true, 0));
+        let began = std::time::Instant::now();
+        let mut sum = 0.0;
+        for frame in 1..=10_000 {
+            m.go(frame, 120, None, |_| false, |s| sum += s.went.map_or(0.0, |w| w.0[0]));
+        }
+        println!("{:.1} ns each ({sum})", began.elapsed().as_nanos() as f64 / 1e6);
+    }
+}
