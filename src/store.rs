@@ -104,6 +104,8 @@ fn put_aside(path: &Path, why: &anyhow::Error) -> std::io::Result<()> {
 struct Accounts {
     packed: HashMap<XpId, Packed>,
     packer: Packer,
+    /// The background writer's queue. It has no limit, so sending never waits.
+    write_tx: tokio::sync::mpsc::UnboundedSender<(PathBuf, Vec<u8>)>,
 }
 
 impl Accounts {
@@ -113,6 +115,13 @@ impl Accounts {
 
     fn put(&mut self, xpid: XpId, a: &Account) {
         self.packed.insert(xpid, self.packer.pack(a));
+    }
+
+    /// Queues the account's file. Only here, under the accounts lock, do the saves of one account keep their order.
+    fn save(&self, path: PathBuf, a: &Account) {
+        if let Ok(data) = serde_json::to_vec_pretty(a) {
+            drop(self.write_tx.send((path, data)));
+        }
     }
 }
 
@@ -125,7 +134,6 @@ pub struct Store {
     unlock_all: bool,
     /// Cosmetic symbol hash → item name, for loadouts reported by game servers.
     cosmetic_names: HashMap<u64, &'static str>,
-    write_tx: tokio::sync::mpsc::UnboundedSender<(PathBuf, Vec<u8>)>,
     /// Refuse logins without a real password (`--require-password`).
     require_password: bool,
     /// Wrong passwords per account.
@@ -232,7 +240,8 @@ impl Store {
     pub fn open(dir: &Path, unlock_all: bool, require_password: bool) -> Result<Arc<Self>> {
         std::fs::create_dir_all(dir.join("accounts"))?;
         std::fs::create_dir_all(dir.join("resources"))?;
-        let mut accounts = Accounts { packed: HashMap::new(), packer: Packer::new(&Account::new(String::new()))? };
+        let (write_tx, mut write_rx) = tokio::sync::mpsc::unbounded_channel::<(PathBuf, Vec<u8>)>();
+        let mut accounts = Accounts { packed: HashMap::new(), packer: Packer::new(&Account::new(String::new()))?, write_tx };
         for entry in std::fs::read_dir(dir.join("accounts"))? {
             let path = entry?.path();
             if path.extension().is_some_and(|e| e == "json") {
@@ -244,7 +253,6 @@ impl Store {
             }
         }
         // One background writer: account saves never block a request.
-        let (write_tx, mut write_rx) = tokio::sync::mpsc::unbounded_channel::<(PathBuf, Vec<u8>)>();
         tokio::spawn(async move {
             while let Some((path, data)) = write_rx.recv().await {
                 let tmp = path.with_extension("tmp");
@@ -271,7 +279,6 @@ impl Store {
             resources: Mutex::new(HashMap::new()),
             unlock_all,
             cosmetic_names,
-            write_tx,
             require_password,
             failures: Mutex::new(HashMap::new()),
         }))
@@ -348,13 +355,6 @@ impl Store {
         put_aside(&path, &why).map(|()| None).map_err(|_| REFUSED.into())
     }
 
-    fn save(&self, a: &Account) {
-        let path = self.account_file(&a.xpid);
-        if let Ok(data) = serde_json::to_vec_pretty(a) {
-            drop(self.write_tx.send((path, data)));
-        }
-    }
-
     /// Log in (creating the account on first sight). `auth` locks the account
     /// to a password, as EchoRelay's `?auth=` does. The (deliberately slow)
     /// password check runs outside the accounts lock, and repeated wrong
@@ -416,8 +416,7 @@ impl Store {
             a.display_name = format!("Player{}", xpid.account % 100_000);
         }
         accounts.put(xpid, &a);
-        drop(accounts);
-        self.save(&a);
+        accounts.save(self.account_file(&a.xpid), &a);
         Ok(a)
     }
 
@@ -494,8 +493,7 @@ impl Store {
         if let Some(mut a) = accounts.get(xpid) {
             a.client_profile = profile;
             accounts.put(xpid, &a);
-            drop(accounts);
-            self.save(&a);
+            accounts.save(self.account_file(&a.xpid), &a);
         }
         true
     }
@@ -536,8 +534,7 @@ impl Store {
             }
         }
         accounts.put(xpid, &a);
-        drop(accounts);
-        self.save(&a);
+        accounts.save(self.account_file(&a.xpid), &a);
     }
 
     /// A loadout reported by a game server: slot name → item symbol, and the
@@ -560,9 +557,8 @@ impl Store {
             changed = true;
         }
         accounts.put(xpid, &a);
-        drop(accounts);
         if changed {
-            self.save(&a);
+            accounts.save(self.account_file(&a.xpid), &a);
         }
     }
 
@@ -571,8 +567,7 @@ impl Store {
         let Some(mut a) = accounts.get(xpid) else { return false };
         a.banned_until = (minutes > 0).then(|| now_secs() + minutes * 60);
         accounts.put(xpid, &a);
-        drop(accounts);
-        self.save(&a);
+        accounts.save(self.account_file(&a.xpid), &a);
         true
     }
 }
@@ -737,6 +732,25 @@ mod tests {
         let p: Value = serde_json::from_slice(&s.profiles_json(X, &Value::Null).expect("profile")).unwrap();
         assert_eq!(p["server"]["stats"]["g"]["n"], json!({"cnt": 200, "op": "add", "val": 200}));
         assert_eq!(p["client"]["i"], json!(49));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn saves_at_once_are_queued_in_the_order_of_the_changes() {
+        let (s, dir) = store(false);
+        s.login(X, "a", None).expect("login");
+        let (tx, mut queue) = tokio::sync::mpsc::unbounded_channel();
+        s.accounts.lock().write_tx = tx;
+        std::thread::scope(|t| {
+            for _ in 0..4 {
+                t.spawn(|| (0..500).for_each(|_| s.apply_stats(X, &json!({"stats": {"g": {"n": {"op": "add", "val": 1}}}}))));
+            }
+        });
+        for n in 1..=2000 {
+            let (_, data) = queue.try_recv().expect("a save");
+            let saved: Account = serde_json::from_slice(&data).unwrap();
+            assert_eq!(saved.server_profile["stats"]["g"]["n"]["val"], json!(n));
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
