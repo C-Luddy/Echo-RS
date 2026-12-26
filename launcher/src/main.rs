@@ -163,6 +163,9 @@ struct Setup {
     balance: serde_json::Map<String, serde_json::Value>,
     /// Get the newest release from GitHub when the launcher starts.
     auto_update: bool,
+    /// Updates come from the beta branch's builds, not the releases.
+    #[serde(default)]
+    beta_updates: bool,
     /// Write the server's debug lines (every touch, ping and packet summary).
     /// Off by default: on a busy server they are most of its work and log.
     #[serde(default)]
@@ -221,6 +224,7 @@ impl Default for Setup {
             echocombat: true,
             balance: serde_json::Map::new(),
             auto_update: true,
+            beta_updates: false,
             start_with_windows: false,
             debug_log: false,
             event_drive: false,
@@ -564,6 +568,14 @@ fn steward(shared: Arc<Shared>, updater: update::Updater, log: Log, ctx: egui::C
                 updater.check(exe_dir(), false, move || redraw(&c, &h));
             }
         }
+        // Another channel was chosen: what is ready belongs to the old one. (A
+        // server already emptying for it takes it first, or nothing would
+        // start it again.)
+        if updater.channel_changed() && shared.draining_since().is_none() {
+            let (c, h) = (ctx.clone(), shared.hidden.clone());
+            updater.check(exe_dir(), true, move || redraw(&c, &h));
+            continue;
+        }
         let Status::Ready(tag) = status else { continue };
         if live {
             if auto {
@@ -848,6 +860,7 @@ impl App {
         let me = std::env::current_exe().ok();
         update::clean_old(&exe_dir());
         let updater = update::Updater::default();
+        updater.start_on(setup.beta_updates);
         let shared = Arc::new(Shared::default());
         if setup.auto_update {
             let (ctx, hidden) = (cc.egui_ctx.clone(), shared.hidden.clone());
@@ -906,7 +919,7 @@ impl App {
             Status::Ready(t) => (format!("Installing {t}…"), c_amber(), None),
             Status::Idle => ("Not checked yet".to_string(), c_muted(), None),
             Status::Checking => ("Checking for updates…".to_string(), c_muted(), None),
-            Status::UpToDate(t) => ("Up to date".to_string(), c_green(), Some(format!("Newest release on GitHub: {t}"))),
+            Status::UpToDate(t) => ("Up to date".to_string(), c_green(), Some(format!("Newest on GitHub: {t}"))),
             Status::Downloading(t) => (format!("Downloading {t}…"), c_amber(), None),
             Status::Installed { tag, restart: true } => (format!("Updated to {tag}: restarting the launcher…"), c_green(), None),
             Status::Installed { tag, restart: false } => (format!("Updated to {tag}"), c_green(), None),
@@ -954,6 +967,14 @@ impl App {
                             .on_hover_text("Check GitHub as the launcher starts and every 30 minutes. A new release goes in once the running matches are over: they take nobody new, idle servers stop, and the servers start again on the new version.");
                         if auto.changed() {
                             self.shared.auto_update.store(self.setup.auto_update, Ordering::Relaxed);
+                            self.save();
+                        }
+                        ui.add_space(6.0);
+                        let beta = ui
+                            .checkbox(&mut self.setup.beta_updates, RichText::new("Beta").size(12.5).color(c_muted()))
+                            .on_hover_text("Get beta updates: the newest build of the beta branch instead of the newest release. It has fixes sooner, and may have new bugs. Turned off again, the launcher goes back to the newest release.");
+                        if beta.changed() {
+                            self.updater.follow_beta(self.setup.beta_updates);
                             self.save();
                         }
                         if cfg!(windows) {

@@ -5,6 +5,11 @@ launcher share one version number.
 
 ## 0.8.8 (2026-12-26)
 
+### Added
+- Launcher: "Beta" next to "Auto-update" gets the newest build of the beta branch
+  instead of the newest release. Off by default. Turned off again, the launcher
+  goes back to the newest release.
+
 ### Changed
 - The server sends only what changed in a player's, the disc's or a prop's state
   since it last sent it, as the game's own server does, instead of all of it
