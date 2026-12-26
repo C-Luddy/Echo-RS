@@ -30,6 +30,8 @@ launcher share one version number.
   defaults to 0.
 
 ### Fixed
+- PULSAR can be vented in the social lobby. The server gave the lobby's PULSARs
+  names the game doesn't know, so the gun ignored its own vent and overheat.
 - NOVA no longer overheats from a single shot. The server added heat for each of
   its nine bullets, so one pull filled the meter; native adds 13% a pull.
 - Players with a ping over about 60 ms no longer get reliable messages (stuns,
