@@ -61,6 +61,14 @@ Firewall: open TCP 7777 and UDP 6792 to 6792+max-instances.
 | `--fleet-token` / `ERS_FLEET_TOKEN` | none | secret that game servers on other machines need to register at `/fleet`; without it only this machine can |
 | `--drive` / `ERS_DRIVE` | `tick` | what runs a game server's timed work: `tick` is a 10 ms service pass; `event` drops it, runs the state checks with each server frame and wakes resends, gear timers, map switches and the match end at their own deadlines |
 | `--relay-hold-us` / `ERS_RELAY_HOLD_US` | `500` | with `--drive event`: how long relayed player state is held to gather more before it goes out ahead of the next server frame; `0` keeps it for the frame |
+| `--maps` / `ERS_MAPS` | none | host custom maps from this folder's map files (`<level>.server.json`, written by the map's editor; see `crates/echo-server-map/FORMAT.md`). Files that can't be used are named in the log |
+| `--maps-cdn` / `ERS_MAPS_CDN` | the players' list | where maps come from by themselves: the list EVR-Runtime gives the players their maps from, of which only the server files are loaded, also while the server runs. The first start waits for them, up to 20 seconds; later ones 5 seconds at most. `off`, or another `https://` address. Also `maps_cdn=` under `[server]` in `echocombat.ini`; see `crates/echo-server-map/CDN.md` |
+| `--stock-map` / `ERS_STOCK_MAP` | none | let one map file change a stock level, by the file's SHA-256: `mpl_arena_a=<64 hex digits>`, comma-separated. While EchoCombat is on (`--no-veilnet` turns it off), private matches on the four stock combat levels stay on the server's own rules, which EchoCombat's RULES page changes |
+| `--match-map` / `ERS_MATCH_MAP` | none | every arena or combat match opens on this map, whatever the player picks (built-in backend) |
+| `--lobby-map` / `ERS_LOBBY_MAP` | none | every social lobby opens on this custom map (built-in backend) |
+| `--loading-limit` / `ERS_LOADING_LIMIT` | off | remove a player whose game hasn't finished loading a custom map after this many seconds (60 or more) |
+| `--custom-map-rewards` / `ERS_CUSTOM_MAP_REWARDS` | off | matches on custom maps count for the players' accounts too |
+| `--script-times` / `ERS_SCRIPT_TIMES` | off | log once a second what each match's map scripts took in a frame |
 | `--log` / `ERS_LOG` | `info` | tracing filter (`info,echo_rust_server::engine=debug` for engine detail) |
 
 ### Accounts and resources
