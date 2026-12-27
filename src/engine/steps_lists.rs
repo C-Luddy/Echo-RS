@@ -78,7 +78,13 @@ fn value_of_file(value: &SetValue) -> Value {
 
 pub fn steps() -> Vec<HostStep<Session>> {
     let mut rows = vec![
-        HostStep::act("AddToListNode", VALUE, add).price(4),
+        HostStep::act("AddToListNode", VALUE, |s, c| add(s, c, usize::MAX)).price(4),
+        HostStep::act("InsertIntoListNode", VALUE, |s, c| index(c).map_or(Act::Done, |at| add(s, c, at))).price(16),
+        HostStep::act("OutputTaggedActorsToListNode", &["actor", "componentname", "tag"], add_tagged).price(64),
+        HostStep::ask("ListContainsActorExpression", "contains", &["actor", "component", "actorval"], |s, c| {
+            let wanted = Value::Symbol(own_if_unset(c, 2));
+            Value::Flag(list(s, c).is_some_and(|l| l.kind == ACTOR && l.values.contains(&wanted)))
+        }),
         HostStep::act("EditListItemNode", VALUE, edit).price(2),
         HostStep::act("RemoveIndexFromListNode", ITEM, |s, c| {
             let at = index(c);
@@ -173,8 +179,9 @@ fn changed(s: &mut Session, c: &Call, event: u64) -> Act {
     Act::Done
 }
 
-fn add(s: &mut Session, c: &Call) -> Act {
-    value(c).map_or(Act::Done, |(kind, value)| push(s, c, kind, value))
+/// `at`: before which value; past the last one it goes to the end.
+fn add(s: &mut Session, c: &Call, at: usize) -> Act {
+    value(c).map_or(Act::Done, |(kind, value)| push(s, c, at, kind, value))
 }
 
 /// The list holds all users' ids afterwards. Everybody here is a human: this server has no bots.
@@ -188,12 +195,12 @@ fn list_users(s: &mut Session, c: &Call) -> Act {
             SYMBOL => Value::Symbol(id.into()),
             _ => return Act::Done,
         };
-        push(s, c, kind, value);
+        push(s, c, usize::MAX, kind, value);
     }
     Act::Done
 }
 
-fn push(s: &mut Session, c: &Call, kind: u64, value: Value) -> Act {
+fn push(s: &mut Session, c: &Call, at: usize, kind: u64, value: Value) -> Act {
     let state = &mut s.scripts.state.lists;
     let key = key(state, c);
     if state.values >= MOST || (state.lists.len() >= MOST && !state.lists.contains_key(&key)) {
@@ -206,9 +213,31 @@ fn push(s: &mut Session, c: &Call, kind: u64, value: Value) -> Act {
     if list.values.len() >= MOST_IN_ONE {
         return Act::Dropped;
     }
-    list.values.push(value);
+    list.values.insert(at.min(list.values.len()), value);
     state.values += 1;
     changed(s, c, ADDED)
+}
+
+/// Adds every object that has the tag, one by one, until the list is full. What is in it already stays.
+fn add_tagged(s: &mut Session, c: &Call) -> Act {
+    let super::State { lists: state, expr, .. } = &mut s.scripts.state;
+    let key = key(state, c);
+    if state.lists.len() >= MOST && !state.lists.contains_key(&key) {
+        return Act::Dropped;
+    }
+    let list = state.lists.entry(key).or_insert_with(|| List { kind: ACTOR, values: Vec::new(), most: None });
+    if list.kind != ACTOR {
+        return Act::Done;
+    }
+    let room = list.most.unwrap_or(MOST_IN_ONE).min(MOST_IN_ONE).saturating_sub(list.values.len()).min(MOST - state.values.min(MOST));
+    let before = list.values.len();
+    list.values.extend(expr.tagged(c.symbol(2)).take(room).map(Value::Symbol));
+    let added = list.values.len() - before;
+    state.values += added;
+    for _ in 0..added {
+        changed(s, c, ADDED);
+    }
+    Act::Done
 }
 
 /// The game sends no event for this.
@@ -275,6 +304,21 @@ mod tests {
         assert_eq!(all(&mut s), [9, 0, 0, 0]);
         run(&mut s, "ClearListNode", "{}");
         assert_eq!((sizes(&mut s)[0], s.scripts.state.lists.values), (Value::Int(0), 0));
+    }
+
+    #[test]
+    fn values_go_between_others_and_tagged_objects_at_the_end() {
+        let mut s = match_with(&[(0, 0)]);
+        let actor = |at: i32, a: u64| format!(r#"{{"index": {{"i": {at}}}, "valtype": {{"s": "{ACTOR:016x}"}}, "actorval": {{"s": "{a:016x}"}}}}"#);
+        for (at, a) in [(0, 0xa1), (0, 0xa2), (1, 0xa3), (90, 0xa4), (-1, 0xa5)] {
+            run(&mut s, "InsertIntoListNode", &actor(at, a));
+        }
+        s.scripts.state.expr.tags.extend([(9, 0xb1), (9, 0xb2), (8, 0xb3)]);
+        run(&mut s, "OutputTaggedActorsToListNode", r#"{"tag": {"s": "0000000000000009"}}"#);
+        let all: Vec<_> = (0..7).map(|k| answers(&mut s, &[("ListItemAtIndexExpression", "symbol actorval", &format!(r#"{{"index": {{"i": {k}}}}}"#))])[0].symbol()).collect();
+        assert_eq!(all, [0xa2, 0xa3, 0xa1, 0xa4, 0xb1, 0xb2, Event::NOBODY]);
+        let (has, of) = ("ListContainsActorExpression", |a: u64| format!(r#"{{"actorval": {{"s": "{a:016x}"}}}}"#));
+        assert_eq!(answers(&mut s, &[(has, "contains", &of(0xb2)), (has, "contains", &of(0xb3))]), [Value::Flag(true), Value::Flag(false)]);
     }
 
     /// Guards that the ids are ones the questions about users take, and that a second fill doesn't add to the first.

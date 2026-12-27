@@ -265,6 +265,10 @@ const BARRIER_EVENT: u64 = 0x2bcc_9f98_0382_27ff;
 pub const BARRIER_MODULE: u64 = 0x6aea_99ee_b2ba_b6c4;
 use super::msg::{ACTOR_DESTROY, COMPONENT_EVENT};
 
+mod turret;
+
+pub use turret::{Shot, TurretBody};
+
 /// A level's damageable net components (`tools/gen_combat_maps.py`): pool
 /// slot, net handle, max health, respawn seconds (0: stays down).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -698,9 +702,23 @@ pub struct ScriptLife {
     /// Seconds since then.
     pub since_hit: Option<f32>,
     pub since_death: Option<f32>,
+    pub hit: LastHit,
+}
+
+/// The last hit on a player; all 0 without one.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LastHit {
+    /// The game's number for where it hit his body, or for a blast.
+    pub part: u32,
+    pub at: [f32; 3],
+    /// The way the shot flew.
+    pub along: [f32; 3],
 }
 
 impl ScriptLife {
+    /// Seconds after a hit until the shield comes back, and how long all of it takes.
+    pub const REGEN_DELAY: f32 = REGEN_DELAY.as_secs_f32();
+    pub const REGEN_SECS: f32 = FULL_HEALTH / REGEN_PER_SEC;
     pub const MAX_HEALTH: f32 = FULL_CORE;
     pub const MAX_SHIELD: f32 = FULL_HEALTH;
 }
@@ -1254,6 +1272,8 @@ pub struct Gear {
     pub map_table: Option<Arc<GearTable>>,
     /// The match's walls, if its map file has some.
     pub map_walls: Option<Box<super::walls::doors::MapWalls>>,
+    /// Where the map's own turrets are, which shoot on this server too.
+    pub map_turrets: Vec<[f32; 3]>,
     /// Players a map's script keeps dead until it brings them back.
     held: HashSet<SocketAddr>,
 }
@@ -1278,6 +1298,12 @@ impl Default for Gear {
 }
 
 impl Gear {
+    /// A hit on a player's record, without any of its rules.
+    #[cfg(test)]
+    pub fn hurt_for_test(&mut self, who: SocketAddr, part: u32, at: [f32; 3], along: [f32; 3]) {
+        self.lives.entry(who).or_default().hurt = Some((part, at, [0; 8], along));
+    }
+
     pub fn new() -> Self {
         let base = bitfield_base();
         let mut bits = [[0xff; 4]; BITS];
@@ -1354,6 +1380,7 @@ impl Gear {
             in_match: false,
             map_table: None,
             map_walls: None,
+            map_turrets: Vec::new(),
             held: HashSet::new(),
         }
     }
@@ -1633,9 +1660,11 @@ impl Gear {
     /// Whether level geometry or a standing barrier stands between `a` and `b`
     /// (the first `skip` metres left out: the surface a blast sits on).
     fn line_blocked(&self, a: [f32; 3], b: [f32; 3], skip: f32) -> bool {
-        if self.level_blocked(a, b, skip) {
-            return true;
-        }
+        self.level_blocked(a, b, skip) || self.barrier_blocked(a, b, skip, None)
+    }
+
+    /// `without`: the handle of one that doesn't count.
+    fn barrier_blocked(&self, a: [f32; 3], b: [f32; 3], skip: f32, without: Option<u16>) -> bool {
         if let Some(walls) = &self.map_walls {
             walls.look(LOOKS_A_BARRIER * self.barriers.len());
         }
@@ -1643,7 +1672,7 @@ impl Gear {
             let mut target = [0u8; 8];
             target[..2].copy_from_slice(&bar.pool.to_le_bytes());
             target[4] = 1;
-            !self.area_health.get(&target).is_some_and(|h| *h <= 0.0) && bar.crosses(a, b, skip)
+            without != Some(bar.handle) && !self.area_health.get(&target).is_some_and(|h| *h <= 0.0) && bar.crosses(a, b, skip)
         }) || self.tac_wall_blocked(a, b, skip)
     }
 
@@ -3050,6 +3079,7 @@ impl Gear {
             // the shooter's client hit (native `NetBulletCollisionCB` damages
             // exactly it), a player's id in the body space or a pool handle in
             // the area's.
+            BULLET_COLLISION if self.is_turret_report(d) => Vec::new(),
             BULLET_COLLISION if d.len() == 64 => {
                 self.using_gear(from, now);
                 let checked = self.check_hit_damage(from, d);
@@ -3530,6 +3560,7 @@ impl Gear {
             shield: if life.dead { 0.0 } else { life.health },
             dead: life.dead,
             shooter: if life.hurt.is_some() { life.by } else { u32::MAX },
+            hit: life.hurt.map_or(LastHit::default(), |(part, at, _, along)| LastHit { part, at, along }),
             gun: life.hurt.map_or(0, |h| u64::from_le_bytes(h.2)),
             respawning: life.respawning,
             since_hit: life.hit_at.map(|t| now.saturating_duration_since(t).as_secs_f32()),

@@ -263,6 +263,8 @@ pub struct Object {
     pub world: Place,
     /// Its place under its parent when the map was loaded.
     pub rest: V3,
+    /// The whole of that place, if the map file says it.
+    pub start: Option<Place>,
     pub speed: V3,
     pub spin: V3,
     pub off: u8,
@@ -288,6 +290,7 @@ impl Object {
             local: Place::default(),
             world: Place::default(),
             rest: [0.0; 3],
+            start: None,
             speed: [0.0; 3],
             spin: [0.0; 3],
             off: 0,

@@ -194,6 +194,14 @@ pub const NAMES: &[(&str, &[&str])] = &[
 
 /// Steps that do something, there and not here.
 pub const ACTS: &[&str] = &[
+    // Pushes the one player whose machine runs the script.
+    "R15ApplyVelocityTowardPlayerNode",
+    // The health that only bullets of the game's second kind of gun take (`R15NetGun2`), and this server has no such guns.
+    // It is never sent, and no script can ask for it.
+    "RxHealNode",
+    "RxSetInvulnerableNode",
+    "RxSetMinimumHealthNode",
+    "RxSetNeverDieNode",
     "PhysicsSetCannotSleepNode",
     "R15EchoUnitSetVelocityNode",
     "R15EnableKillVolumeNode",

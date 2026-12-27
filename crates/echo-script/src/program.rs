@@ -33,7 +33,8 @@ pub const OWN_STEPS: &[(&str, &str, &[&str])] = &[
     ("SubScriptNode", "", &["actorname", "script", "condition", "component"]),
 ];
 
-const MOST_INPUTS: usize = 64;
+/// A choice between vectors has the most: 16 entries to look through, each with an output.
+const MOST_INPUTS: usize = 160;
 const MOST_EXITS: usize = 256;
 const MOST_PROBLEMS: usize = 20;
 const MOST_MISSING: usize = 1000;

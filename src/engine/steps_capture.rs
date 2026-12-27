@@ -74,6 +74,24 @@ pub fn steps() -> Vec<HostStep<Session>> {
         HostStep::ask("R15NetCaptureVolumeContestedExpression", "output", PART, |s, c| {
             Value::Flag(volume(s, c).is_some_and(|v| v.point.standing().iter().all(|n| *n > 0)))
         }),
+        // The game itself spells it so.
+        HostStep::ask("R15NetCaptureVolumeClaimingAlignmenExpression", "output", PART, |s, c| {
+            Value::Int(volume(s, c).and_then(|v| v.point.taker()).map_or(-1, |team| team as i32))
+        }),
+        HostStep::ask("R15NetCaptureVolumeClaimingAlignmentConversionTimeExpression", "output", PART, |s, c| {
+            Value::Real(volume(s, c).and_then(|v| v.point.taker().map(|team| v.point.progress()[team])).unwrap_or(0.0))
+        }),
+        HostStep::ask("R15NetCaptureVolumeConversionTimeExpression", "output", PART, |s, c| Value::Real(volume(s, c).map_or(0.0, |v| v.takes))),
+        HostStep::ask("R15NetCaptureVolumeUncontestedClaimExpression", "output", TEAM, |s, c| {
+            let team = c.int(2);
+            let alone = volume(s, c).is_some_and(|v| match (team, v.point.standing()) {
+                (0, [blue, orange]) => blue > 0 && orange == 0,
+                (1, [blue, orange]) => orange > 0 && blue == 0,
+                (2, standing) => standing == [0, 0],
+                _ => false,
+            });
+            Value::Flag(alone)
+        }),
         HostStep::act("R15NetCaptureVolumeLockNode", PART, |s, c| lock(s, c, true)),
         HostStep::act("R15NetCaptureVolumeUnlockNode", PART, |s, c| lock(s, c, false)),
         HostStep::act("R15NetCaptureVolumeResetNode", PART, reset).price(16),
@@ -222,6 +240,17 @@ mod tests {
         run(&mut s, "R15NetCaptureVolumeUnlockNode", &on(""));
         assert_eq!(stand(&mut s, &[0], 3), [(UNLOCKED, POINT, PART)]);
         assert_eq!(asks(&mut s)[..2], [Value::Symbol(HOLDERS[2]), Value::Int(1)], "3 of 4 s");
+        let (any, blue, orange) = (on(""), on(r#", "alignment": {"i": 0}"#), on(r#", "alignment": {"i": 1}"#));
+        let claim = [
+            ("R15NetCaptureVolumeClaimingAlignmenExpression", "int output", &*any),
+            ("R15NetCaptureVolumeConversionTimeExpression", "real output", &any),
+            ("R15NetCaptureVolumeUncontestedClaimExpression", "output", &blue),
+            ("R15NetCaptureVolumeUncontestedClaimExpression", "output", &orange),
+        ];
+        assert_eq!(answers(&mut s, &claim), [Value::Int(0), Value::Real(4.0), Value::Flag(true), Value::Flag(false)]);
+        let so_far = answers(&mut s, &[("R15NetCaptureVolumeClaimingAlignmentConversionTimeExpression", "real output", &any)])[0];
+        assert_eq!(so_far, asks(&mut s)[2]);
+        assert!((2.5..=3.0).contains(&so_far.real()), "{so_far:?}");
         run(&mut s, "R15NetCaptureVolumeLockNode", &on(""));
         assert_eq!(asks(&mut s), [Value::Symbol(HOLDERS[2]), Value::Int(0), Value::Real(0.0)], "locking it sends him off");
         run(&mut s, "R15NetCaptureVolumeUnlockNode", &on(""));

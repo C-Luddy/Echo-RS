@@ -84,6 +84,13 @@ pub fn steps() -> Vec<HostStep<Session>> {
             let round = (c.real(0) * 1e6) as u64;
             Value::Real(wire_clock().1.checked_rem(round).map_or(0.0, |us| us as f32 * 1e-6))
         }),
+        // The same time in millionths of a second, of which the game too hands on only the lower 32 bits.
+        HostStep::ask("R15NetServerTimeExpression", "output", &[], |_, _| Value::Int(wire_clock().1 as i32)),
+        HostStep::ask("R15NetServerTimeSubExpression", "output", &["in_time"], |_, c| Value::Real(seconds_since(wire_clock().1, c.int(0)))),
+        HostStep::ask("R15NetServerTimeDivExpression", "output", &["seconds"], |_, c| {
+            let round = (c.real(0) * 1e6) as i64;
+            Value::Int((wire_clock().1 as i64).checked_div(round).unwrap_or(0) as i32)
+        }),
         HostStep::ask("realexpblend", "output", &["input", "ascending", "p", "s"], |_, c| {
             let along = blend(c.real(0), c.real(2), c.real(3));
             Value::Real(if c.flag(1) { along } else { 1.0 - along })
@@ -113,6 +120,11 @@ pub fn steps() -> Vec<HostStep<Session>> {
     steps.extend(NEVER.iter().flat_map(|(step, outputs, inputs)| outputs.iter().map(|o| HostStep::ask(step, o, inputs, |_, _| Value::Flag(false)))));
     steps.extend(["velocity.x", "velocity.y", "velocity.z"].map(|o| HostStep::ask("R15PlayerExpression", o, &["actor"], |_, _| Value::Real(0.0))));
     steps
+}
+
+/// The low half of the clock starts over every 71 minutes; the difference stays right for half of that.
+fn seconds_since(now: u64, then: i32) -> f32 {
+    (now as i32).wrapping_sub(then) as f32 * 1e-6
 }
 
 type Outputs = &'static [&'static str];
@@ -246,6 +258,20 @@ mod tests {
         let since = (got[0].real() * 1e6).round() as u64 + 3_250_000 - before % 3_250_000;
         assert!(since % 3_250_000 < 1_000_000, "{got:?}");
         assert_eq!(got[1].real(), 0.0);
+        let now = wire_clock().1;
+        let ago = format!(r#"{{"in_time": {{"i": {}}}}}"#, (now as i32).wrapping_sub(2_000_000));
+        let got = answers(
+            &mut s,
+            &[
+                ("R15NetServerTimeExpression", "int output", "{}"),
+                ("R15NetServerTimeSubExpression", "real output", &ago),
+                ("R15NetServerTimeDivExpression", "int output", r#"{"seconds": {"r": 3600.0}}"#),
+            ],
+        );
+        assert!((0..1_000_000).contains(&got[0].int().wrapping_sub(now as i32)), "{got:?}");
+        assert!((2.0..3.0).contains(&got[1].real()), "{got:?}");
+        assert!((0..2).contains(&(got[2].int() - (now / 3_600_000_000) as i32)), "{got:?}");
+        assert_eq!(seconds_since(5, i32::from(-1i8) - 4), 1e-5, "past the end of its 32 bits");
     }
 
     /// Most scripts of the game wait for events about "Self", never about their object's name.

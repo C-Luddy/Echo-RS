@@ -134,7 +134,17 @@ pub fn most_shield(s: &mut Session, c: &Call) -> f32 {
 pub fn life(s: &mut Session, c: &Call) -> Option<ScriptLife> {
     if let Some(wall) = breakable(s, c) {
         let (health, _) = s.gear.barrier_life(wall)?;
-        return Some(ScriptLife { health, shield: 0.0, dead: health <= 0.0, shooter: s.breakable_hit_by(wall), gun: 0, respawning: false, since_hit: None, since_death: None });
+        return Some(ScriptLife {
+            health,
+            shield: 0.0,
+            dead: health <= 0.0,
+            shooter: s.breakable_hit_by(wall),
+            gun: 0,
+            respawning: false,
+            since_hit: None,
+            since_death: None,
+            hit: Default::default(),
+        });
     }
     let slot = player_input(s, c, 0)?.slot;
     if s.scripts.state.damage.read_in != s.scripts.frames {
@@ -212,7 +222,7 @@ pub mod tests {
         own_map_with(name, |_| ())
     }
 
-    fn own_map_with(name: &str, change: impl FnOnce(&mut serde_json::Value)) -> (Session, [SocketAddr; 2], u32) {
+    pub fn own_map_with(name: &str, change: impl FnOnce(&mut serde_json::Value)) -> (Session, [SocketAddr; 2], u32) {
         let program = json!({"program": 1, "name": "own", "threads": 4, "vars": [], "functions": [], "starts": [{"on": "start", "step": 0}],
             "steps": [{"id": "1", "do": "While", "next": []}], "values": []});
         let level = custom_map(name, Some(program), |json| {

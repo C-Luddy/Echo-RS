@@ -379,7 +379,7 @@ impl MapWalls {
 
     fn surfaces(&self, objects: bool) -> Surfaces<'_> {
         let filter = objects.then_some(self.disc);
-        Surfaces { level: Some(&self.level), doors: &self.doors, apart: &self.apart, passes: &[], drifting: self.drifting, objects: filter, looks: Some(self.looks_of(objects)) }
+        Surfaces { level: Some(&self.level), doors: &self.doors, apart: &self.apart, passes: &[], drifting: self.drifting, objects: filter, looks: Some(self.looks_of(objects)), without: None }
     }
 }
 
@@ -396,6 +396,8 @@ pub struct Surfaces<'a> {
     objects: Option<Filter>,
     /// The count of who searches, on a map from a file.
     looks: Option<&'a Looks>,
+    /// The object whose walls don't count.
+    without: Option<u64>,
 }
 
 impl<'a> From<Option<&'a Walls>> for Surfaces<'a> {
@@ -437,6 +439,11 @@ impl<'a> Surfaces<'a> {
         Surfaces { passes: self.apart.get(from..to).unwrap_or(&[]), ..self }
     }
 
+    /// The same without the walls of one object, for what `blocked` and `first_hit` find.
+    pub fn without(self, actor: u64) -> Self {
+        Surfaces { without: Some(actor), ..self }
+    }
+
     /// The same for something else than the main disc.
     pub fn met_by(self, filter: Filter) -> Self {
         Surfaces { objects: self.objects.map(|_| filter), ..self }
@@ -475,9 +482,9 @@ impl<'a> Surfaces<'a> {
     }
 
     fn doors_near(&self, lo: V3, hi: V3, looks: &mut u32) -> impl Iterator<Item = &'a Door> + use<'a> {
-        let (objects, passes) = (self.objects, self.passes);
+        let (objects, passes, without) = (self.objects, self.passes, self.without);
         let doors = if take(looks, self.doors.len() as u32) { self.doors } else { &[] };
-        doors.iter().filter(move |d| d.near(lo, hi) && !lets_through(objects, passes, d))
+        doors.iter().filter(move |d| d.near(lo, hi) && !lets_through(objects, passes, d) && without != Some(d.actor))
     }
 
     fn drifters(&self) -> impl Iterator<Item = (&'a Door, &'a Drift)> + use<'a> {

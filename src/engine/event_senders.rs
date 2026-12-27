@@ -224,6 +224,9 @@ const SERVERS: &[&str] = &[
     "delegate_FinishedPing",
     "delegate_Detected",
     "delegate_DetectionLost",
+    "delegate_TargetAcquired",
+    "delegate_TargetLost",
+    "delegate_BulletFired",
     "delegate_ongamespaceenabled",
     "delegate_OnNetTouchGrab",
     "delegate_OnNetTouchRelease",
@@ -247,6 +250,10 @@ const SERVERS: &[&str] = &[
     "delegate_OnBlackboardSymbolChanged",
     "delegate_OnBlackboardActorChanged",
     "delegate_OnBlackboardStringChanged",
+    "delegate_OnBlackboardReal2Changed",
+    "delegate_OnBlackboardReal3Changed",
+    "delegate_OnBlackboardReal4Changed",
+    "delegate_OnBlackboardRotationChanged",
 ];
 
 fn hashes(names: &[&str]) -> HashSet<u64> {
