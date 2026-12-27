@@ -291,9 +291,6 @@ mod tests {
         let mut at = |ms: u64| {
             s.scripts.clock = Some(began + Duration::from_millis(ms));
             before(&mut s);
-            let who = s.slot_addr[1].unwrap();
-            let far = s.scripts.state.sensors.sensors.iter().map(|x| (x.seen, x.since.is_some(), radius(&s, x.object, x.part, x.stays, x.since))).collect::<Vec<_>>();
-            eprintln!("TRACE {far:?} {:?} team {:?} immune {} place {:?}", s.gear.body_pos(who), s.gear.teams.get(&who), s.gear.immune(&who, "scan_imm"), s.scripts.state.objects.place(OBJECT).at);
             [0, 1].map(|slot| {
                 let q = format!(r#"{{"actor": {{"s": "{:016x}"}}}}"#, actor(slot));
                 answers(&mut s, &[("R15NetSensorTargetIsDetectedExpression", "output", &q)])[0].flag()
@@ -319,5 +316,26 @@ mod tests {
         assert!(s.scripts.heard.iter().any(|e| e.name == done && e.object == OTHER));
         run(&mut s, "R15LinkSocketNode", &step(false));
         assert_eq!(ask(&mut s), 0);
+    }
+
+    #[test]
+    fn a_plug_is_hidden_and_thrown_out_of_a_net_socket() {
+        let mut s = match_with_values("mpl_values_net_plug", json!([
+            row(OBJECT, "R14NetSocket", "socket", json!({"linkevent": {"s": "ffffffffffffffff"}})),
+            row(OTHER, "R14NetSocketPlug", "plug", json!({"linkevent": {"s": "ffffffffffffffff"}})),
+        ]));
+        let pair = format!(r#""socketactor": {{"s": "{OBJECT:016x}"}}, "socketplugactor": {{"s": "{OTHER:016x}"}}"#);
+        run(&mut s, "R15LinkNetSocketNode", &format!(r#"{{{pair}, "link": {{"b": true}}}}"#));
+        let mut is_off = |visible: bool| {
+            run(&mut s, "R15SocketSetPlugVisibleNode", &format!(r#"{{"actor": {{"s": "{OBJECT:016x}"}}, "arg1": {{"b": {visible}}}}}"#));
+            let state = &s.scripts.state.objects;
+            state.objects.get(state.row(OTHER).unwrap()).unwrap().off & (off::PHYSICS | off::WALLS)
+        };
+        assert_eq!([is_off(false), is_off(true)], [off::PHYSICS | off::WALLS, 0]);
+        let throw = r#""unsocketplugworldvelocity": {"v": [0, 0, 3]}, "unsocketplugangularvelocityaxis": {"v": [0, 1, 0]}, "unsocketplugangularvelocityangle": {"r": 180}"#;
+        run(&mut s, "R15LinkNetSocketNode", &format!(r#"{{{pair}, "link": {{"b": false}}, {throw}}}"#));
+        let state = &s.scripts.state.objects;
+        let plug = state.objects.get(state.row(OTHER).unwrap()).unwrap();
+        assert_eq!((plug.speed, plug.spin), ([0.0, 0.0, 3.0], [0.0, std::f32::consts::PI, 0.0]));
     }
 }

@@ -24,7 +24,7 @@ const RIGID: &[&str] = &["attachto", "childactorname", "childcomponentname", "pa
 const SET_ANGLES: &[&str] = &["actor", "component", "arg1", "arg1.x", "arg1.y", "arg1.z"];
 const ZONE_AT: &[&str] = &["actor", "component", "position", "position.x", "position.y", "position.z"];
 const ZONE_TURN: &[&str] = &[
-    "actor", "component", "mode", "yaw", "pitch", "roll", "angle", "axis", "axis.x", "axis.y", "axis.z", "rotation", "rotation.x", "rotation.y",
+    "actor", "component", "mode", "pitch", "yaw", "roll", "angle", "axis", "axis.x", "axis.y", "axis.z", "rotation", "rotation.x", "rotation.y",
     "rotation.z", "rotation.w",
 ];
 const ABOVE: &[&str] = &["actor", "component", "jointname", "targetactor", "targetcomponent", "targetjointname", "angle"];
@@ -222,6 +222,11 @@ mod tests {
     const CARRIER: u64 = 0x5d1c_0b7e_42a9_6f13;
     const CARRIED: u64 = 0x71e8_4c05_9d3b_2af6;
 
+    /// A match whose map has a table of objects, with room for those a script names.
+    fn with_objects(name: &str) -> Session {
+        match_with_values(name, json!([row(CARRIER, "output", "lever", json!({"value": {"r": 0.0}}))]))
+    }
+
     fn at(s: &mut Session, object: u64) -> V3 {
         s.scripts.state.objects.place(object).at.map(f32::round)
     }
@@ -232,7 +237,7 @@ mod tests {
 
     #[test]
     fn an_attached_object_goes_along_until_its_carrier_is_off() {
-        let mut s = match_with(&[(0, 0)]);
+        let mut s = with_objects("mpl_hold_an_attached_");
         put(&mut s, CARRIER, [1.0, 0.0, 0.0]);
         put(&mut s, CARRIED, [9.0, 9.0, 9.0]);
         let pair = format!(r#""actorname": {{"s": "{CARRIER:016x}"}}, "targetactorname": {{"s": "{CARRIED:016x}"}}"#);
@@ -248,7 +253,7 @@ mod tests {
 
     #[test]
     fn a_rigid_constraint_holds_its_object_where_a_script_says() {
-        let mut s = match_with(&[(0, 0)]);
+        let mut s = with_objects("mpl_hold_a_rigid_cons");
         put(&mut s, CARRIER, [1.0, 0.0, 0.0]);
         put(&mut s, CARRIED, [2.0, 0.0, 0.0]);
         let pair = format!(r#"{{"childactorname": {{"s": "{CARRIED:016x}"}}, "parentactorname": {{"s": "{CARRIER:016x}"}}}}"#);
@@ -262,7 +267,7 @@ mod tests {
 
     #[test]
     fn a_body_is_fixed_and_loose_again() {
-        let mut s = match_with(&[(0, 0)]);
+        let mut s = with_objects("mpl_hold_a_body_is_fi");
         put(&mut s, CARRIED, [0.0; 3]);
         let asked = format!(r#"{{"actor": {{"s": "{CARRIED:016x}"}}}}"#);
         let mut set = |mode: i32| {
@@ -274,7 +279,7 @@ mod tests {
 
     #[test]
     fn above_goes_by_the_objects_own_up() {
-        let mut s = match_with(&[(0, 0)]);
+        let mut s = with_objects("mpl_hold_above_goes_b");
         put(&mut s, CARRIED, [0.0, 3.0, 0.0]);
         let asked = format!(r#"{{"actor": {{"a": "{CARRIER:016x}"}}, "targetactor": {{"a": "{CARRIED:016x}"}}, "angle": {{"r": 30}}}}"#);
         let mut above = |turn| {
@@ -331,5 +336,60 @@ mod tests {
         let mut s = match_with(&[(0, 0)]);
         let got = answers(&mut s, &["mainmenu", "isauthority", "isheadless", "offlinemode"].map(|what| ("R15NetGameModeExpression", what, "{}")));
         assert_eq!(got, [false, true, true, false].map(Value::Flag));
+    }
+
+    #[test]
+    fn an_object_stays_on_its_carrier_after_a_reset() {
+        let mut s = with_objects("mpl_hold_an_object_st");
+        put(&mut s, CARRIER, [0.0; 3]);
+        put(&mut s, CARRIED, [1.0, 0.0, 0.0]);
+        steps_objects::hang_on(&mut s, 0, CARRIED, CARRIER, None);
+        let object = format!(r#"{{"actor": {{"a": "{CARRIED:016x}"}}, "detach": {{"b": true}}}}"#);
+        run(&mut s, "SetTransformDetachOnParentDisableNode", &object);
+        run(&mut s, "ResetTransformDetachOnParentDisableNode", &object.replace(r#", "detach": {"b": true}"#, ""));
+        switch_object(&mut s, CARRIER, off::OBJECT, false);
+        put(&mut s, CARRIER, [7.0, 0.0, 0.0]);
+        assert_eq!(at(&mut s, CARRIED), [8.0, 0.0, 0.0]);
+    }
+
+    /// The object goes from x = 5 to 9 m; its wall is a plate of 2 by 2 m.
+    #[test]
+    fn a_platform_turns_round_and_has_a_nearest_point() {
+        const PLATFORM: u64 = 0xb000;
+        let mut s = with_objects("mpl_hold_a_platform_t");
+        steps_objects::tests::put_moving_walls(&mut s, 1, [0.0; 3]);
+        let near = format!(r#"{{"actor": {{"s": "{PLATFORM:016x}"}}, "pos": {{"v": [6, 3, 0]}}}}"#);
+        let object = format!(r#"{{"actor": {{"s": "{PLATFORM:016x}"}}}}"#);
+        let asked = [
+            ("R15PlatformClosestPointExpression", "tval", near.as_str()),
+            ("R15PlatformClosestPointExpression", "outpos.x", &near),
+            ("PhysicsBoundingSphereExpression", "radius", &object),
+            ("PhysicsBoundingSphereExpression", "center.x", &object),
+        ];
+        let got: Vec<_> = answers(&mut s, &asked).iter().map(|v| (v.real() * 100.0).round() / 100.0).collect();
+        assert_eq!(got, [0.25, 6.0, 1.42, 5.0]);
+
+        let after = |s: &mut Session, half_seconds: u64| {
+            s.scripts.frames += half_seconds * frame_hz() / 2;
+            steps_objects::after(s, 1);
+            at(s, PLATFORM)[0]
+        };
+        assert_eq!(after(&mut s, 3), 8.0);
+        run(&mut s, "PlatformSetDirectionNode", &format!(r#"{{"actor": {{"s": "{PLATFORM:016x}"}}, "arg1": {{"i": 1}}}}"#));
+        assert_eq!(after(&mut s, 2), 6.0, "back again before its end");
+    }
+
+    #[test]
+    fn angles_and_the_clock_are_kept() {
+        let mut s = match_with(&[(0, 0)]);
+        let object = format!(r#"{{"actor": {{"s": "{CARRIER:016x}"}}, "arg1": {{"v": [10, 20, 30]}}}}"#);
+        run(&mut s, "R15OrientationConstraintSetAnglesNode", &object);
+        let asked = object.replace(r#", "arg1": {"v": [10, 20, 30]}"#, "");
+        let angles = ["output.x", "output.y", "output.z"].map(|o| ("R15OrientationConstraintAnglesExpression", o, asked.as_str()));
+        assert_eq!(answers(&mut s, &angles), [10.0, 20.0, 30.0].map(Value::Real));
+
+        s.scripts.frames = 3 * frame_hz() - 1;
+        let clock = [("GamespaceTimeExpression", "output", "{}"), ("FrameNumberExpression", "output", "{}")];
+        assert_eq!(answers(&mut s, &clock), [Value::Real(3.0), Value::Int(3 * frame_hz() as i32)]);
     }
 }

@@ -837,6 +837,11 @@ pub(super) mod tests {
         let types: Vec<&str> = questions
             .iter()
             .map(|(step, output, _)| match (*step, *output) {
+                ("R15NetSocketLinkedObjectNodeIDExpression" | "R15SocketLinkedObjectNodeIDExpression", _) => "symbol",
+                ("OutputValueExpression" | "PhysicsIsDynamicExpression" | "IsAboveExpression" | "CosExpression" | "SinExpression", _) => "real",
+                ("R15MoverDistanceFromOrigExpression" | "R15MoverDistanceToDestExpression" | "GamespaceTimeExpression", _) => "real",
+                (_, "radius" | "theta" | "phi" | "tval" | "outpos.x" | "targetposition.x") => "real",
+                ("FrameNumberExpression", _) => "int",
                 (_, "userid" | "actor" | "arena" | "combat" | "gametype" | "peer") => "symbol",
                 ("R15NetDamageableLastHitShooterExpression" | "R15NetCaptureVolumePossessionExpression", _) => "symbol",
                 ("R15NetCaptureVolumeAlignmentConversionTimeExpression" | "R15NetPayloadDistAlongTrackExpression", _) => "real",

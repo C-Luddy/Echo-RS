@@ -350,6 +350,7 @@ mod tests {
             row(OBJECT, "R15Team", "side", json!({"teammembership": {"i": 1}})),
         ]));
         let who = [s.slot_addr[0].unwrap(), s.slot_addr[1].unwrap()];
+        s.gear.set_match_with(s.info.level, Vec::new());
         for a in who {
             s.gear.put_body(a, [1.0, 0.0, 0.0]);
         }
@@ -372,6 +373,18 @@ mod tests {
         assert_eq!(to(&mut s, 1000), [10.0, 0.0]);
         let slot = |s: &mut Session| answers(s, &[("R15NetHealBubbleSlotActiveExpression", "isactive", &on(r#", "slot": {"i": 0}"#).replace("actor", "selfactor"))])[0].flag();
         assert!(slot(&mut s));
+        let (bubble, link) = (on(""), on(r#", "slot": {"i": 0}"#).replace("actor", "selfactor"));
+        let player = [0, 1].map(|k| format!(r#"{{"actor": {{"s": "{:016x}"}}}}"#, super::super::steps_players::tests::actor(k)));
+        let asked = [
+            ("R15NetHealBubbleExpression", "bubbleactive", bubble.as_str()),
+            ("R15NetHealBubbleExpression", "radius", &bubble),
+            ("R15NetHealBubbleLinkExpression", "linkactive", &link),
+            ("R15NetHealBubbleLinkExpression", "targetposition.x", &link),
+            ("R15NetHealBubbleTargetExpression", "targetactivated", &player[0]),
+            ("R15NetHealBubbleTargetExpression", "targetactivated", &player[1]),
+        ];
+        let yes = Value::Flag(true);
+        assert_eq!(answers(&mut s, &asked), [yes, Value::Real(5.0), yes, Value::Real(1.0), yes, Value::Flag(false)]);
         step(&mut s, "R15NetHealBubbleSetMaxHealingNode", &on(r#", "arg1": {"r": 15.0}"#));
         assert_eq!(to(&mut s, 3000), [15.0, 0.0]);
         assert_eq!(to(&mut s, 9000), [15.0, 0.0]);

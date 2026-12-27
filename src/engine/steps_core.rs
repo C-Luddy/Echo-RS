@@ -1,7 +1,7 @@
 //! Small steps any script may use: prints, the value an event brought, sines, and what the server knows of an account
 //! service it doesn't have. (See `scripts` for how these files work.)
 
-use echo_script::{Call, HostStep, Text, Value};
+use echo_script::{Act, Call, HostStep, Text, Value};
 
 use super::*;
 
@@ -18,6 +18,9 @@ pub fn steps() -> Vec<HostStep<Session>> {
         }),
         HostStep::ask("PrintReal2Expression", "output.x", PRINT_PAIR, |_, c| Value::Real(pair(c, 0)[0])),
         HostStep::ask("PrintReal2Expression", "output.y", PRINT_PAIR, |_, c| Value::Real(pair(c, 0)[1])),
+        // These hold their thread up for as long as the game shows them.
+        HostStep::act("DebugPrintReal2Node", &["duration"], shown),
+        HostStep::act("DebugPrintReal4Node", &["duration"], shown),
         // The first value of the event that began the thread.
         HostStep::ask("ThreadUserDataExpression", "symval", &[], |_, c| Value::Symbol(c.sender)),
         HostStep::ask("ThreadUserDataExpression", "intval", &[], |_, c| Value::Int(c.sender as i32)),
@@ -36,6 +39,11 @@ pub fn steps() -> Vec<HostStep<Session>> {
         HostStep::ask("R15NetLobbyMemberRealExpression", "exists", MEMBER, |_, _| Value::Flag(false)),
         HostStep::ask("R15NetLobbyMemberRealExpression", "output", MEMBER, |_, c| Value::Real(c.real(2))),
     ]
+}
+
+fn shown(_: &mut Session, c: &Call) -> Act {
+    let left = (f64::from(c.real(0)) * 1e6) as i64 - c.in_step_us;
+    if left > 0 { Act::Until(c.now_us.saturating_add(left)) } else { Act::Done }
 }
 
 const PRINT_PAIR: &[&str] = &["input", "input.x", "input.y", "message"];
@@ -77,5 +85,24 @@ mod tests {
         assert_eq!(got[0], Value::Real(4.0));
         assert!((got[1].real() - 0.5).abs() < 1e-5);
         assert_eq!(got[2..], [Value::Real(1.0), Value::Int(7), Value::Flag(false), Value::Flag(true)]);
+    }
+
+    #[test]
+    fn a_debug_print_holds_its_thread_up() {
+        use echo_script::{Limits, Map, Program, Row};
+
+        let program = r#"{"program": 1, "name": "t", "threads": 4, "vars": [{"name": "v", "type": "int", "hash": "0000000000000001"}],
+            "starts": [{"on": "start", "step": 0}], "functions": [], "values": [], "needs": ["DebugPrintReal2Node"], "steps": [
+            {"id": "1", "do": "DebugPrintReal2Node", "in": {"duration": {"r": 0.5}}, "next": [1]},
+            {"id": "2", "do": "SetVariable", "var": 0, "in": {"value": {"i": 1}}, "next": []}]}"#;
+        let program = Program::<Session>::load(program, &Limits::default()).unwrap();
+        let mut s = match_with(&[(0, 0)]);
+        let mut map = Map::new(vec![Row::new(Arc::new(program), 7, 8)], 1, Limits::default()).unwrap();
+        let mut at = |ms: i64| {
+            map.frame(ms * 1000, &mut s);
+            assert_eq!(map.fault(0), None);
+            map.variable(0, "v")
+        };
+        assert_eq!([at(8), at(400), at(500), at(516)], [0, 0, 0, 1].map(Value::Int));
     }
 }

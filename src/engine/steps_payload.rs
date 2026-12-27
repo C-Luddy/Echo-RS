@@ -378,6 +378,9 @@ mod tests {
         assert!(pushed > 0.5);
         assert_eq!(hold(&mut s, true, [1, 1], 3), [CLAIMS_CHANGED]);
         assert_eq!(dist(&mut s), pushed, "contested");
+        let ends = ["R15MoverDistanceFromOrigExpression", "R15MoverDistanceToDestExpression"].map(|step| (step, "output", on("")));
+        let ends = answers(&mut s, &ends.each_ref().map(|(step, output, object)| (*step, *output, object.as_str())));
+        assert_eq!(ends, [pushed, 12.0 - pushed].map(Value::Real));
 
         // Bug: the last speed went on being sent, and the players' games ran the payload on and pulled it back.
         let sent_speed = |s: &Session| s.scripts.state.payload.payload.as_ref().unwrap().cart.moved_at();

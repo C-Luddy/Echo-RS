@@ -247,7 +247,7 @@ mod tests {
         let began = Instant::now();
         s.scripts.clock = Some(began);
         let who = s.slot_addr[0].unwrap();
-        let on = |ty: &str, rest: &str| format!(r#"{{"actor": {{"s": "{:016x}"}}, "modtype": {{"s": "{:016x}"}}, "modifier": {{"s": "{:016x}"}}{rest}}}"#, actor(0), symbol(ty), symbol(ty));
+        let on = |ty: &str, rest: &str| format!(r#"{{"actor": {{"s": "{:016x}"}}, "modtype": {{"s": "{:016x}"}}{rest}}}"#, actor(0), symbol(ty));
         let ask = |s: &mut Session| {
             let q = on("Damage Mod", r#", "defaultval": {"r": 7.0}"#);
             answers(s, &[("R15NetPropertyModifierValueExpression", "output", &q)])[0].real()

@@ -1529,6 +1529,7 @@ impl<H: Host> Frame<'_, H> {
                         exit(0)
                     }
                     Act::Wait => self.sleep(0),
+                    Act::Until(at) => self.sleep(at),
                     dropped @ (Act::Dropped | Act::NotSent) => {
                         if !std::mem::replace(&mut self.script.told_dropped, true) {
                             let news = format!(

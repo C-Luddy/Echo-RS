@@ -19,8 +19,6 @@ const ACTS: &[&str] = &[
     "ClosedCaptionEventNode",
     "ControllerShakeNode",
     "DebugPrintListNode",
-    "DebugPrintReal2Node",
-    "DebugPrintReal4Node",
     "JointSetPositionNode",
     "JointSetRotationNode",
     "OverrideColorMaskNode",

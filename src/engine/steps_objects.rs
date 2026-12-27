@@ -2018,15 +2018,57 @@ pub mod tests {
         let held = Value::Symbol(u64::from_str_radix(DISC, 16).unwrap());
         assert_eq!(ask(s, "symbol", "R15HeldObjectActorNodeIdExpression", "actornodeid", &holder), held);
         assert_eq!(ask(s, "bool", "R15NetTouchInteractExpression", "held", &disc), Value::Flag(true));
+        s.scripts.state.expr.tags.insert((0xf1, held.symbol()));
+        for (player, tag, has) in [(2, "f1", true), (2, "f2", false), (1, "f1", false)] {
+            let asked = format!("actor s {:016x}, tagname s 00000000000000{tag}", actor(player));
+            assert_eq!(ask(s, "bool", "R15HeldObjectHasTagExpression", "hastag", &asked), Value::Flag(has));
+        }
+        assert_eq!(ask(s, "real", "R15TouchInteractTimeSinceLastHeldExpression", "output", &disc), Value::Real(0.0));
         assert_eq!(ask(s, "int", "R15NetTouchInteractExpression", "ownerid", &disc), Value::Int(2));
         run(s, "R15NetTransferOwnershipNode", &format!("actorname s {DISC}, toownerid i -1"));
         before(s);
         assert!(s.arena.server_disc);
         assert_eq!(ask(s, "int", "R15NetTouchInteractExpression", "ownerid", &disc), Value::Int(-1));
+        s.scripts.state.objects.disc_touch.free_since = Instant::now().checked_sub(Duration::from_secs(2));
+        before(s);
+        let free = ask(s, "real", "R15TouchInteractTimeSinceLastHeldExpression", "output", &disc).real();
+        assert!((2.0..2.5).contains(&free), "{free}");
 
         // Beside the stock match, scripts change nothing in it.
         s.scripts.silent = true;
         run(s, "TransformSetPositionNode", &format!("{disc}, space i 2, position v [9;9;9]"));
         assert_ne!(s.arena.parked, Some((9000, 9000, 9000)));
+    }
+
+    /// A box of 12 by 2 by 2 m along x. The door looks along z from 5 m beside its middle.
+    #[test]
+    fn a_zone_is_seen_filled_and_turned_by_steps() {
+        let s = &mut yard(&[]);
+        let mut map = map();
+        let mut beam = box_of(map.places.zones[1].object, "beam", 0.0, PART, true);
+        beam.positions = vec![echo_server_map::Shape::Box(echo_server_map::Cuboid { half: [6.0, 1.0, 1.0], ..Default::default() })];
+        map.places.zones = vec![beam];
+        start(&mut s.scripts.state.objects, &map).unwrap();
+        put_moving_walls(s, 1, [0.0; 3]);
+        let share = |s: &mut Session, output: &str, ty: &str| {
+            ask(s, ty, "ActorPhysicsBoundsPercentInVolumeExpression", output, &format!("actor s 000000000000b000, volume s {BLUE_PLATE}"))
+        };
+        assert_eq!(share(s, "intersect", "bool"), Value::Flag(true));
+        close(Value::Real(share(s, "percent", "real").real() * 48e3), &[8.0]);
+
+        let door = u64::from_str_radix(DOOR, 16).unwrap();
+        s.scripts.state.objects.stand(door, [5.0, 0.0, -5.0], objects::NO_TURN);
+        let seen = |s: &mut Session| ask(s, "real", "ActorLookingAtShapeExpression", "output", &format!("shapename s {BLUE_PLATE}"));
+        assert_eq!(seen(s), Value::Real(1.0));
+        let zone = format!("actor s {BLUE_PLATE}, component s {PART:016x}");
+        for turn in ["mode i 1, angle r 90, axis v [0;1;0]", "mode i 0, yaw r 90"] {
+            run(s, "EventSetRotationNode", &format!("{zone}, mode i 2, rotation v [0;0;0;1]"));
+            assert_eq!(seen(s), Value::Real(1.0));
+            run(s, "EventSetRotationNode", &format!("{zone}, {turn}"));
+            assert_eq!((seen(s), share(s, "intersect", "bool")), (Value::Real(0.0), Value::Flag(false)));
+        }
+        let blue = s.scripts.state.objects.place(u64::from_str_radix(BLUE_PLATE, 16).unwrap()).at;
+        run(s, "EventSetPositionNode", &format!("{zone}, position v [{};0;0]", 5.0 - blue[0]));
+        assert_eq!(seen(s), Value::Real(1.0), "it lies along z now, before the door");
     }
 }

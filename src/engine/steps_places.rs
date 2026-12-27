@@ -325,12 +325,12 @@ fn lock(s: &mut Session, c: &Call, to: impl FnOnce([V3; 2]) -> Option<V3>) -> Ac
     Act::Done
 }
 
-/// Moves an object along its line, to a share of it or to the point nearest to a place. One that is locked stays locked,
-/// at its new place.
+/// Moves an object along its line, to a share of it or to the point nearest to a place. One that is locked goes back to
+/// where it is locked (`hold`).
 fn move_along(s: &mut Session, c: &Call) -> Act {
     let actor = own_if_unset(c, 0);
     let super::State { objects, places, .. } = &mut s.scripts.state;
-    let Some(held) = places.find(actor, part(c, 1), true).and_then(|k| places.held.get_mut(k)) else {
+    let Some(held) = places.find(actor, part(c, 1), true).and_then(|k| places.held.get(k)) else {
         return not_there(s, c, actor, "linear position constraint");
     };
     let Some([start, end]) = held.line else { return Act::Done };
@@ -348,9 +348,6 @@ fn move_along(s: &mut Session, c: &Call) -> Act {
         return Act::Done;
     }
     let at = objects::add(start, way.map(|x| x * share.clamp(0.0, 1.0)));
-    if held.at.is_some() {
-        held.at = Some(at);
-    }
     let row = held.row;
     if let Some(local) = objects.objects.get(row).map(|o| o.local) {
         objects.put(row, Place { at, ..local }, true);
@@ -605,6 +602,20 @@ mod tests {
         s.scripts.state.objects.stand(CHILD, [11.0, 0.0, 0.0], NO_TURN);
         frame(&mut s);
         assert_eq!(at(&mut s, CHILD), [11.0, 0.0, 0.0]);
+
+        let slide = |kind: i32, along: f32, z: f32| {
+            let to = format!(r#", "type": {{"i": {kind}}}, "alongaxis": {{"r": {along:.2}}}, "z": {{"r": {z:.1}}}"#);
+            named(CHILD, &to)
+        };
+        for (kind, along, z, stands) in [(0, 0.75, 0.0, 12.5), (1, 0.0, 1.5, 11.5), (1, 0.0, 9.0, 13.0)] {
+            run(&mut s, "R15MoveLinearConstraintTouchInteractNode", &slide(kind, along, z));
+            frame(&mut s);
+            assert_eq!(at(&mut s, CHILD), [stands, 0.0, 0.0]);
+        }
+        run(&mut s, "R15LinearPositionConstraintLockToPosNode", &on(CHILD, r#", "arg1": {"r": 0.5}"#));
+        run(&mut s, "R15MoveLinearConstraintTouchInteractNode", &slide(0, 0.0, 0.0));
+        frame(&mut s);
+        assert_eq!(at(&mut s, CHILD), [12.0, 0.0, 0.0], "a locked slider goes back to where it is locked");
     }
 
     #[test]

@@ -140,6 +140,11 @@ pub mod tests {
         s.map = map_file::for_match(s.info.mode, level);
         s.start_scripts();
         assert!(s.scripts.on);
+        // Without scripts of the map's own, what they would hear stays in `heard`.
+        s.scripts.map = None;
+        // As every tick of the server does.
+        s.gear.teams.extend(s.peers.iter().map(|(a, p)| (*a, p.team)));
+        s.gear.slots.extend(s.peers.iter().filter_map(|(a, p)| p.slot.map(|slot| (*a, slot as u32))));
         s
     }
 
