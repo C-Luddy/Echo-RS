@@ -5324,10 +5324,10 @@ impl Session {
             scoring = sc;
         }
         if !own_goal
-            && let Some(d) = self.arena.tracker.shot_distance(goal, scoring_team)
-            && scoring.points(d, goal.zone(d)).is_none()
+            && let Some(from) = self.arena.tracker.shot_from(goal, scoring_team)
+            && scoring.points(from.distance_m, from.zone).is_none()
         {
-            info!(slot = owner, distance_m = d, private = self.arena.private, "2-point goal with 2-pointers off: not counted, the disc goes on");
+            info!(slot = owner, distance_m = from.distance_m, private = self.arena.private, "2-point goal with 2-pointers off: not counted, the disc goes on");
             return;
         }
         self.goal_scored(goal_idx);

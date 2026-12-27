@@ -49,7 +49,6 @@ const ACTS: Names = &[
 
 /// Step, outputs, inputs. The answer is no, 0 or an empty text.
 const NOTHING: &[(&str, Names, Names)] = &[
-    ("AmbientSoundExpression", &["loddistance"], PART),
     ("CanvasElementAttributesExpression", &["canvasposition.y", "position.x", "position.y", "prefsize.y", "size.x", "size.y"], &["actor", "component", "element"]),
     ("CanvasUIExpression", &["resolutionheight", "resolutionwidth", "scale"], &["actor", "component", "elementname"]),
     ("CheckPermissionExpression", &["microphone"], &[]),
@@ -140,7 +139,6 @@ const NAMES: &[(&str, Names, Names)] = &[
     ("R15NetBodyTypeToStatGroupExpression", &["statgroup"], &["bodytype"]),
     ("R15NetEquippedItemExpression", &["item"], &["itemslot", "loadoutinstance"]),
     ("R15NetGunOwnerUserIdExpression", &["output"], PART),
-    ("R15NetGunTypeExpression", &["output"], PART),
     ("R15NetIAPIdExpression", &["output"], &[]),
     ("R15NetLoggedInUserExpression", &["bodytype"], &[]),
     ("R15NetMagazineGetStateExpression", &["output"], &["magazinecomponent", "selfactor"]),

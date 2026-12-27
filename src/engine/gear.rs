@@ -960,23 +960,31 @@ pub enum Told {
     Respawned,
 }
 
-/// The numbers of an explosion of a map's object. Its scripts set them; until then it does no damage.
-#[derive(Clone, Copy, Debug, Default)]
+/// The numbers of an explosion of a map's object, from the map file or its scripts. Without them it does no damage.
+#[derive(Clone, Copy, Debug)]
 pub struct Blast {
     pub near: f32,
     pub far: f32,
     pub near_damage: f32,
     pub far_damage: f32,
+    /// The exponent of the way from near to far; 1 is a straight line.
+    pub falloff: f32,
     pub through_walls: bool,
 }
 
+impl Default for Blast {
+    fn default() -> Blast {
+        Blast { near: 0.0, far: 0.0, near_damage: 0.0, far_damage: 0.0, falloff: 1.0, through_walls: false }
+    }
+}
+
 impl Blast {
-    /// As native works it out, with the exponent 1 (the level has it, the map file doesn't).
+    /// As native works it out.
     fn damage(&self, distance: f32) -> f32 {
         if self.near_damage <= 0.0 {
             return 0.0;
         }
-        let t = if self.far > self.near { ((distance - self.near) / (self.far - self.near)).clamp(0.0, 1.0) } else { 0.0 };
+        let t = if self.far > self.near { ((distance - self.near) / (self.far - self.near)).clamp(0.0, 1.0).powf(self.falloff) } else { 0.0 };
         self.near_damage * (1.0 - t) + self.far_damage * t
     }
 }
@@ -6578,7 +6586,7 @@ mod tests {
         let (mut g, me, them, _) = two_in_the_area();
         // 0.5 m in front of the first head, 0.8 m from the second's.
         let at = [43.3, 1.87, -25.3];
-        let mut blast = Blast { near: 0.6, far: 1.0, near_damage: 40.0, far_damage: 0.0, through_walls: true };
+        let mut blast = Blast { near: 0.6, far: 1.0, near_damage: 40.0, far_damage: 0.0, falloff: 1.0, through_walls: true };
         assert_eq!(g.script_blast_count(at, &blast), 2);
         let (v, hits) = g.script_blast(7, 9, at, &blast, 0.0);
         assert_eq!((hits, v.iter().filter(|o| o.ty == EXPLOSION_PLAYER_DAMAGE).count()), (2, 2));

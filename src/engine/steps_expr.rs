@@ -2,7 +2,7 @@
 //! `scripts` for how these files work.)
 
 use echo_script::{Act, Call, HostStep, Value, symbol};
-use echo_server_map::name_hash_after;
+use echo_server_map::{Field, ServerMap, SetValue, name_hash_after};
 
 use super::steps_objects::{is_nobody, own_if_unset, slot_in};
 use super::*;
@@ -14,15 +14,27 @@ const ARENA_BODY: u64 = symbol("arena");
 const COMBAT_BODY: u64 = symbol("combat");
 /// Types of parts named in the log, at most.
 const MOST_NAMED: usize = 64;
+/// Tags scripts give, on top of the map's own.
 const MOST_TAGS: usize = 256;
 
 #[derive(Default)]
 pub struct State {
     /// Types of parts a script asked for that this server knows nothing about, named in the log once each.
     unknown_parts: Vec<u64>,
-    /// Tags scripts gave to objects, and those a script asked for in vain.
-    pub tags: Vec<(u64, u64)>,
+    /// The tags of objects: those of the level, and what scripts gave and took away since.
+    pub tags: HashSet<(u64, u64)>,
+    of_level: usize,
+    /// Tags a script asked for in vain.
     unknown_tags: Vec<u64>,
+}
+
+impl State {
+    pub fn of_file(map: &ServerMap) -> State {
+        let rows = [Field::Tags, Field::PlainTags].into_iter().flat_map(|field| map.scripts.values.all(field));
+        let tag = |object: u64, value: &SetValue| if let SetValue::Symbol(tag) = value { Some((object, *tag)) } else { None };
+        let tags: HashSet<_> = rows.flat_map(|(object, tags)| tags.iter().filter_map(move |t| tag(object, t))).collect();
+        State { of_level: tags.len(), tags, ..State::default() }
+    }
 }
 
 pub fn steps() -> Vec<HostStep<Session>> {
@@ -41,13 +53,11 @@ pub fn steps() -> Vec<HostStep<Session>> {
         HostStep::ask("ActorHasTagExpression", "output", &["actor", "component", "tag"], has_tag),
         HostStep::act("AddTagNode", &["actorname", "componentname", "tag"], |s, c| {
             let tag = (own_if_unset(c, 0), c.symbol(2));
-            let tags = &mut s.scripts.state.expr.tags;
-            if !tags.contains(&tag) {
-                if tags.len() >= MOST_TAGS {
-                    return Act::Dropped;
-                }
-                tags.push(tag);
+            let state = &mut s.scripts.state.expr;
+            if state.tags.len() >= state.of_level + MOST_TAGS && !state.tags.contains(&tag) {
+                return Act::Dropped;
             }
+            state.tags.insert(tag);
             Act::Done
         }),
         HostStep::ask("SymbolConcatExpression", "value_out", &["value_l", "value_r"], |_, c| {
@@ -153,8 +163,7 @@ fn is_there(s: &Session, c: &Call) -> bool {
     actor == c.actor || if slot_in(actor).is_some() { s.player_slot(actor).is_some() } else { s.scripts.state.objects.knows(actor) }
 }
 
-/// Whether a script gave the object this tag. A player has the one of his kind of body; which ones other objects have
-/// from the start the map file doesn't say.
+/// Whether the object has this tag from its level or from a script. A player has the one of his kind of body.
 fn has_tag(s: &mut Session, c: &Call) -> Value {
     let (object, tag) = (own_if_unset(c, 0), c.symbol(2));
     let player = s.player_slot(object).and_then(|slot| s.slot_addr[slot]);
@@ -163,7 +172,7 @@ fn has_tag(s: &mut Session, c: &Call) -> Value {
     let has = state.tags.contains(&(object, tag)) || body == Some(true);
     if !has && body.is_none() && object != LOCAL_PLAYER && state.unknown_tags.len() < MOST_NAMED && !state.unknown_tags.contains(&tag) {
         state.unknown_tags.push(tag);
-        warn!(script = c.script, tag = format_args!("{tag:016x}"), "a script asks for a tag this server knows nothing about: the answer is no");
+        warn!(script = c.script, tag = format_args!("{tag:016x}"), "a script asks for a tag that neither the map file nor a script gave the object: the answer is no (said once for each tag)");
     }
     Value::Flag(has)
 }

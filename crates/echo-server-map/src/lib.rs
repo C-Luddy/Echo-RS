@@ -12,6 +12,7 @@ pub mod programs;
 mod read;
 mod refs;
 mod scripts;
+mod values;
 
 use std::fmt;
 
@@ -20,6 +21,7 @@ pub use map::*;
 pub use matches::{Against, Lock, Match, Teams, Test, When};
 pub use refs::{ClientRow, fingerprint};
 pub use scripts::{BitField, FromGame, Missing, ObjectList, Program, Run, Scripts, SetValue, WhyMissing};
+pub use values::{Field, Values};
 
 use read::Reader;
 
@@ -67,6 +69,11 @@ pub mod limits {
     pub const LIST_VALUES: usize = 1_024;
     pub const ALL_LIST_VALUES: usize = 4_096;
     pub const BIT_FIELDS: usize = 1_024;
+    /// Rows of `scripts.values`, the fields of one, the values of one field, and all of a file.
+    pub const VALUE_ROWS: usize = 4_096;
+    pub const VALUE_FIELDS: usize = 32;
+    pub const VALUES_OF_A_FIELD: usize = 32;
+    pub const VALUES: usize = 16_384;
     /// Unpacked, one and all of them.
     pub const PROGRAM_BYTES: usize = 1 << 20;
     pub const PROGRAMS_BYTES: usize = 8 << 20;

@@ -71,6 +71,11 @@ fn a_file_keeps_no_more_than_it_says() {
     many["scripts"]["parts"] =
         (0..400).map(|k| json!({"object": name(k), "has": vec![json!({"type": name(1), "name": name(2)}); 100]})).collect();
 
+    let mut on_components = yard.clone();
+    let explosion = format!("{:016x}", echo_server_map::name_hash("R14NetExplosion"));
+    on_components["scripts"]["values"] =
+        (0..4_096).map(|k| json!({"object": name(k), "type": explosion, "name": name(k), "fields": {"fardamage": {"r": 1}}})).collect();
+
     // Values and steps as short as they can be written.
     let mut dense = yard.clone();
     let steps: Vec<_> = (0..9_000).map(|k| json!({"id": format!("{k:x}"), "do": "Say"})).collect();
@@ -94,7 +99,7 @@ fn a_file_keeps_no_more_than_it_says() {
     }));
 
     for (what, json) in
-        [("a small map", &yard), ("many objects and parts", &many), ("a dense program", &dense), ("many start values", &starts)]
+        [("a small map", &yard), ("many objects and parts", &many), ("many values of components", &on_components), ("a dense program", &dense), ("many start values", &starts)]
     {
         let (kept, says) = kept(json);
         println!("{what}: keeps {kept}, says {says}");

@@ -3,7 +3,7 @@
 
 use echo_script::{Act, Call, HostStep, Value};
 
-use super::steps_damage::{broken_or_not, change, life};
+use super::steps_damage::{broken_or_not, change, life, most_health, most_shield};
 use super::steps_objects::{four, numbers, own_if_unset};
 use super::steps_players::{in_seat, player_input, side, team_size};
 use super::*;
@@ -36,17 +36,16 @@ pub fn steps() -> Vec<HostStep<Session>> {
         }),
         HostStep::act("RemoveTagNode", &["actorname", "componentname", "tag"], |s, c| {
             let tag = (own_if_unset(c, 0), c.symbol(2));
-            s.scripts.state.expr.tags.retain(|t| *t != tag);
+            s.scripts.state.expr.tags.remove(&tag);
             Act::Done
         }),
         HostStep::ask("R15NetDamageableExpression", "currenthealth", DAMAGEABLE, |s, c| Value::Real(life(s, c).map_or(0.0, |l| l.health))),
         HostStep::ask("R15NetDamageableExpression", "currentshield", DAMAGEABLE, |s, c| Value::Real(life(s, c).map_or(0.0, |l| l.shield))),
         HostStep::ask("R15NetDamageableExpression", "maxhealth", DAMAGEABLE, |s, c| {
-            Value::Real(broken_or_not(s, c).map_or_else(|| life(s, c).map_or(0.0, |_| ScriptLife::MAX_HEALTH), |(_, max)| max))
+            Value::Real(broken_or_not(s, c).map_or_else(|| most_health(s, c), |(_, max)| max))
         }),
         HostStep::ask("R15NetDamageableExpression", "maxshield", DAMAGEABLE, |s, c| {
-            let has_shield = broken_or_not(s, c).is_none() && life(s, c).is_some();
-            Value::Real(if has_shield { ScriptLife::MAX_SHIELD } else { 0.0 })
+            Value::Real(most_shield(s, c))
         }),
         HostStep::ask("R15NetDamageableExpression", "dead", DAMAGEABLE, |s, c| Value::Flag(life(s, c).is_some_and(|l| l.dead))),
         HostStep::ask("R15NetTeamCountExpression", "teamcount", &["teamid"], |s, c| Value::Int(team_size(s, c.int(0)))),

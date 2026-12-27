@@ -33,7 +33,24 @@ pub struct Goal {
     pub zone_centre: [f32; 3],
     /// Where the scoring zones after the first begin (metres). None: where the server's own do.
     pub zones_from_m: Option<Vec<f32>>,
+    /// Zones with a centre of their own. If there are any, they count instead of the two above.
+    pub zones: Vec<Zone>,
     pub scored_by: Discs,
+}
+
+/// Everything within `radius` of `centre` (mm).
+pub struct Zone {
+    pub n: usize,
+    pub centre: [f32; 3],
+    pub radius: f32,
+}
+
+/// Where a throw at a goal came from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Throw {
+    pub distance_m: f32,
+    /// 0 to 2.
+    pub zone: usize,
 }
 
 /// The discs a goal takes.
@@ -79,15 +96,28 @@ impl Discs {
 }
 
 impl Goal {
-    /// How far a throw released at `start` (mm) was from the zones' centre (metres).
-    pub fn zone_distance(&self, start: [i32; 3]) -> f32 {
-        let c = self.zone_centre;
-        let d = [start[0] as f32 - c[0], start[1] as f32 - c[1], start[2] as f32 - c[2]];
-        (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() / 1000.0
+    /// A throw released at `start` (mm), as this goal's zones measure it.
+    pub fn throw_from(&self, start: [i32; 3]) -> Throw {
+        let mm_to = |c: [f32; 3]| {
+            let d = [start[0] as f32 - c[0], start[1] as f32 - c[1], start[2] as f32 - c[2]];
+            (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
+        };
+        match self.zones.iter().find(|zone| mm_to(zone.centre) <= zone.radius).or(self.zones.last()) {
+            Some(zone) => Throw { distance_m: mm_to(zone.centre) / 1000.0, zone: zone.n },
+            None => {
+                let distance_m = mm_to(self.zone_centre) / 1000.0;
+                Throw { distance_m, zone: self.zone(distance_m) }
+            }
+        }
     }
 
-    /// The scoring zone of a throw from `distance_m` away (`zone_distance`): 0 to 2, the farthest one points exist for.
-    pub fn zone(&self, distance_m: f32) -> usize {
+    /// A slam dunk.
+    pub fn from_inside(&self) -> Throw {
+        Throw { distance_m: 0.0, zone: self.zones.first().map_or_else(|| self.zone(0.0), |zone| zone.n) }
+    }
+
+    /// The zone at this distance, the farthest one points exist for at most.
+    fn zone(&self, distance_m: f32) -> usize {
         match &self.zones_from_m {
             Some(from) => from.iter().filter(|m| distance_m >= **m).count().min(2),
             None => stats::zone_of(distance_m),
@@ -107,7 +137,7 @@ impl Goal {
 /// The arena's two goals.
 pub fn stock() -> Arc<[Goal]> {
     static STOCK: LazyLock<Arc<[Goal]>> = LazyLock::new(|| {
-        let goal = |area, name, team, zone_centre| Goal { area, object: symbol(name), defended_by: Some(team), zone_centre, zones_from_m: None, scored_by: Discs::default() };
+        let goal = |area, name, team, zone_centre| Goal { area, object: symbol(name), defended_by: Some(team), zone_centre, zones_from_m: None, zones: Vec::new(), scored_by: Discs::default() };
         Arc::new([
             goal(BLUE_GOAL, "blue_goal", TEAM_BLUE, [0.0, 44.0, -36_737.0]),
             goal(ORANGE_GOAL, "orange_goal", TEAM_ORANGE, [0.0, 0.0, 36_708.0]),
@@ -146,6 +176,7 @@ pub fn of_file(places: &Places, main: Option<u64>) -> Arc<[Goal]> {
             defended_by,
             zone_centre: g.zone_centre.map(|c| (c * 1000.0) as f32),
             zones_from_m: g.zones_from_m.as_ref().map(|from| from.iter().map(|m| *m as f32).collect()),
+            zones: g.zones.iter().map(|z| Zone { n: z.n.into(), centre: z.centre.map(|c| (c * 1000.0) as f32), radius: (z.radius_m * 1000.0) as f32 }).collect(),
             scored_by: Discs::of_file(&g.scored_by, main),
         }
     });
@@ -381,15 +412,20 @@ mod tests {
     fn zones_are_the_goal_s_own() {
         let goals = stock();
         let (blue, orange) = (&goals[0], &goals[1]);
-        assert!((orange.zone_distance([0, 0, 36_000 - 7_500]) - 8.208).abs() < 0.01);
-        let zone = |g: &Goal, start| g.zone(g.zone_distance(start));
+        assert!((orange.throw_from([0, 0, 36_000 - 7_500]).distance_m - 8.208).abs() < 0.01);
+        let zone = |g: &Goal, start| g.throw_from(start).zone;
         assert_eq!(zone(orange, [0, 0, 36_000 - 7_500]), 1);
         assert_eq!(zone(orange, [0, 0, 36_000 - 7_000]), 0);
         assert_eq!(zone(blue, [0, 44, -36_000 + 7_000]), 0, "the goal at -z");
         assert_eq!(zone(blue, [0, 0, 36_000 - 7_000]), 2, "its zones are around the other end");
-        let own = |zones_from_m| Goal { area: BLUE_GOAL, object: 1, defended_by: None, zone_centre: [0.0; 3], zones_from_m: Some(zones_from_m), scored_by: Discs::default() };
+        let own = |zones_from_m| Goal { area: BLUE_GOAL, object: 1, defended_by: None, zone_centre: [0.0; 3], zones_from_m: Some(zones_from_m), zones: Vec::new(), scored_by: Discs::default() };
         assert_eq!([4.9, 5.0, 25.0, 45.0].map(|m| own(vec![5.0, 20.0, 40.0]).zone(m)), [0, 1, 2, 2], "no points beyond the third");
         assert_eq!(own(vec![]).zone(60.0), 0);
+        // Balls with centres of their own, the middle zone not used: beyond both it is the last.
+        let ball = |n, x: f32, radius| Zone { n, centre: [x, 0.0, 0.0], radius };
+        let apart = Goal { zones: vec![ball(0, 0.0, 5_000.0), ball(2, 20_000.0, 3_000.0)], ..own(vec![5.0]) };
+        assert_eq!([0, 5_000, 10_000, 18_000, 90_000].map(|x| apart.throw_from([x, 0, 0]).zone), [0, 0, 2, 2, 2]);
+        assert_eq!((apart.throw_from([18_000, 0, 0]).distance_m, apart.from_inside().zone), (2.0, 0));
         assert_eq!((own(vec![]).scoring_team(Some(TEAM_ORANGE)), own(vec![]).scoring_team(None)), (Some(TEAM_ORANGE), None));
     }
 
@@ -403,6 +439,7 @@ mod tests {
             defended_by: Some(team),
             zone_centre: [x, 5.0, 0.0],
             zones_from_m: None,
+            zones: Vec::new(),
             scored_by: Discs::default(),
         };
         let f = Field::new(&[goal(30.0, TEAM_BLUE), goal(50.0, TEAM_ORANGE)], 7);
@@ -424,7 +461,7 @@ mod tests {
     fn points_follow_the_host_then_the_map_then_the_arena() {
         use crate::engine::balance::Scoring;
         let stock = stock();
-        let own = Goal { area: BLUE_GOAL, object: 1, defended_by: None, zone_centre: [0.0; 3], zones_from_m: Some(vec![1.0]), scored_by: Discs::default() };
+        let own = Goal { area: BLUE_GOAL, object: 1, defended_by: None, zone_centre: [0.0; 3], zones_from_m: Some(vec![1.0]), zones: Vec::new(), scored_by: Discs::default() };
         let points = |sc: Scoring, g: &Goal, d| sc.points(d, g.zone(d));
         let close = Scoring { close_points: 1, close_m: 2.0, ..Scoring::default() };
         assert_eq!(points(close, &own, 1.5), Some(1), "the host's close zone");

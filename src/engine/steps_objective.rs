@@ -203,8 +203,8 @@ impl Session {
         }
         let tracker = self.arena.shot.as_ref().map_or(&self.arena.tracker, |s| &s.tracker);
         let goal = &self.arena.goals[goal];
-        let from = goal.scoring_team(tracker.owner_and_team().map(|l| l.1)).and_then(|team| tracker.shot_distance(goal, team));
-        from.is_some_and(|d| self.arena.public().scoring(self.arena.private).points(d, goal.zone(d)).is_none())
+        let from = goal.scoring_team(tracker.owner_and_team().map(|l| l.1)).and_then(|team| tracker.shot_from(goal, team));
+        from.is_some_and(|from| self.arena.public().scoring(self.arena.private).points(from.distance_m, from.zone).is_none())
     }
 
     /// Who scored and from how far, for scripts to ask and for the players' games to show. What the goal does is for the
@@ -373,7 +373,7 @@ mod tests {
     #[test]
     fn goals_are_the_map_s_own() {
         let mut s = playing();
-        let goal = |area, object, defended_by| Goal { area, object, defended_by, zone_centre: [0.0; 3], zones_from_m: None, scored_by: Default::default() };
+        let goal = |area, object, defended_by| Goal { area, object, defended_by, zone_centre: [0.0; 3], zones_from_m: None, zones: Vec::new(), scored_by: Default::default() };
         s.arena.goals = Arc::new([goal(ORANGE_GOAL, 0xa1, Some(TEAM_BLUE)), goal(BLUE_GOAL, 0xa2, None)]);
         s.arena.disc_at = Some([0, 0, 30_000]);
         s.arena.server_disc = false;

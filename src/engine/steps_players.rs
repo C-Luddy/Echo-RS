@@ -7,6 +7,7 @@
 //! A player's actor carries it in its low half.
 
 use echo_script::{Act, Call, Event, HostStep, Text, Value, symbol};
+use echo_server_map::{Field, SetValue};
 
 use super::*;
 use crate::engine::balance;
@@ -275,14 +276,13 @@ pub fn steps() -> Vec<HostStep<Session>> {
         HostStep::ask("R15NetTeamAlignmentExpression", "output", &["teamidx"], side),
         HostStep::ask("R15NetTeamByAlignmentExpression", "output", &["alignment"], side),
         // `customization`: the side whose suit he wears, here always his own.
-        HostStep::ask("R15NetAlignmentExpression", "output", &["actor", "component", "customization"], |s, c| alignment(player_input(s, c, 0))),
+        HostStep::ask("R15NetAlignmentExpression", "output", &["actor", "component", "customization"], |s, c| Value::Int(side_of(s, c, 0, 1).map_or(NONE, i32::from))),
         HostStep::ask("R15NetOnSameAlignmentExpression", "output", &["actor", "actorb", "component", "componentb"], |s, c| {
-            let of = |s: &mut Session, k| player_input(s, c, k).and_then(|u| u.alignment());
-            let a = of(s, 0);
-            Value::Flag(a.is_some() && a == of(s, 1))
+            let a = side_of(s, c, 0, 2);
+            Value::Flag(a.is_some() && a == side_of(s, c, 1, 3))
         }),
         HostStep::ask("R15NetIsOnAlignmentExpression", "output", &["actor", "team", "teamselect", "component"], is_on_alignment),
-        HostStep::act("R15AlignmentSwitchNode", &["actor", "component"], |s, c| Act::Exit(player_input(s, c, 0).and_then(|u| u.alignment()).map_or(0, |a| a + 1))),
+        HostStep::act("R15AlignmentSwitchNode", &["actor", "component"], |s, c| Act::Exit(side_of(s, c, 0, 1).map_or(0, |a| a + 1))),
         HostStep::act("R15NetChangeTeamNode", &["newteamid", "userid", "wait"], change_team).price(4),
         HostStep::act("R15NetRealignTeamsNode", &["alignments.0", "alignments.1", "alignments.used", "alignments.padding"], realign).price(16),
     ];
@@ -424,6 +424,23 @@ fn alignment(user: Option<User>) -> Value {
     Value::Int(user.and_then(|u| u.alignment()).map_or(NONE, i32::from))
 }
 
+/// The side of the player or object in input `k`: 0 blue, 1 orange. `part`: the input that names the object's component.
+/// "Nobody" is on none, though elsewhere it stands for the script's own object.
+fn side_of(s: &mut Session, c: &Call, k: usize, part: usize) -> Option<u8> {
+    if id_in(c.input(k)).is_some() {
+        return player_input(s, c, k)?.alignment();
+    }
+    if c.symbol(k) == Event::NOBODY {
+        return None;
+    }
+    let (object, part) = (steps_objects::own_if_unset(c, k), steps_values::part(c, part));
+    let teams = |field| steps_values::value_of(s, object, part, field);
+    match teams(Field::Team).or_else(|| teams(Field::PlainTeam))? {
+        SetValue::Int(teams) if teams & 3 != 0 => Some((teams & 3).trailing_zeros() as u8),
+        _ => None,
+    }
+}
+
 fn username(s: &mut Session, c: &Call) -> Text {
     let named = user(s, c).and_then(|u| s.scripts.state.players.names.get(u.slot).copied());
     named.unwrap_or_else(|| Text::new("[INVALID]"))
@@ -486,7 +503,7 @@ fn is_on_alignment(s: &mut Session, c: &Call) -> Value {
         3 => c.int(1),
         _ => return Value::Flag(false),
     };
-    Value::Flag(player_input(s, c, 0).and_then(|u| u.alignment()).is_some_and(|a| i32::from(a) == wanted))
+    Value::Flag(side_of(s, c, 0, 3).is_some_and(|a| i32::from(a) == wanted))
 }
 
 fn is(s: &Session, what: u16) -> Value {
@@ -799,6 +816,7 @@ pub(super) mod tests {
                 ("R15NetDamageableLastHitShooterExpression" | "R15NetCaptureVolumePossessionExpression", _) => "symbol",
                 ("R15NetCaptureVolumeAlignmentConversionTimeExpression" | "R15NetPayloadDistAlongTrackExpression", _) => "real",
                 ("R15NetCaptureVolumeNumClaimsExpression", _) => "int",
+                ("R15MaxHealthExpression" | "R15MaxShieldExpression", _) | (_, "maxhealth" | "maxshield" | "priority" | "mass" | "output.y" | "loddistance") => "real",
                 (_, "routput" | "realval" | "out_current.x" | "out_current.y" | "output.x" | "output.z") | ("realexpblend" | "R15NetServerTimeModExpression" | "R15CurrentHealthExpression" | "R15CurrentShieldExpression", _) | (_, "currenthealth" | "currentshield" | "headpos.x" | "headpos.z" | "velocity.y") => "real",
                 (_, "teamid" | "teamslot" | "blueteamcount" | "lastscorepoints" | "ioutput" | "useridx" | "intval" | "size" | "sizem1" | "maxsize") => "int",
                 ("R15NetAlignmentExpression" | "R15NetInt" | "R15NetFriendsExpression", _) | (_, "intvalue") => "int",

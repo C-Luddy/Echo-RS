@@ -4,6 +4,7 @@ use crate::map::{Flow, MapObject, Mode, ServerMap, Writer};
 use crate::matches::Match;
 use crate::read::*;
 use crate::refs::RULES_SCRIPTS;
+use crate::values::{self, Values};
 use crate::{Code, Problem, blob, json, limits, name_hash};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -22,6 +23,7 @@ pub struct Scripts {
     /// The lists of objects, in the level's order.
     pub lists: Vec<ObjectList>,
     pub bits: Vec<BitField>,
+    pub values: Values,
 }
 
 /// A list as its object has it when the match begins.
@@ -162,7 +164,7 @@ pub enum WhyMissing {
 }
 
 pub fn read(r: &mut Reader, v: &Value, at: &At) -> Scripts {
-    let o = r.object(v, at, &["programs", "run", "missing", "parts", "locals", "lists", "bits"]);
+    let o = r.object(v, at, &["programs", "run", "missing", "parts", "locals", "lists", "bits", "values"]);
     let programs = r.optional(&o, "programs", list(0, limits::PROGRAMS, program)).unwrap_or_default();
     if programs.iter().map(|p| p.size).sum::<usize>() > limits::PROGRAMS_BYTES {
         r.problem(Code::TooBig, at, format!("the programs unpack to over {} bytes in all", limits::PROGRAMS_BYTES));
@@ -206,6 +208,7 @@ pub fn read(r: &mut Reader, v: &Value, at: &At) -> Scripts {
     Scripts {
         lists,
         bits: r.optional(&o, "bits", list(0, limits::BIT_FIELDS, bit_field)).unwrap_or_default(),
+        values: r.optional(&o, "values", values::read).unwrap_or_default(),
         parts: r.optional(&o, "parts", list(0, limits::OBJECTS_WITH_PARTS, parts)).unwrap_or_default().into_iter().collect(),
         locals: r.optional(&o, "locals", list(0, limits::LOCALS, local)).unwrap_or_default().into_iter().collect(),
         programs,
@@ -268,7 +271,7 @@ fn run(r: &mut Reader, v: &Value, at: &At) -> Run {
 }
 
 /// A plain input of F 10.3, such as `{"i": 5}`.
-fn set_value(r: &mut Reader, v: &Value, at: &At) -> SetValue {
+pub(crate) fn set_value(r: &mut Reader, v: &Value, at: &At) -> SetValue {
     let Some((kind, value)) = v.as_object().filter(|o| o.len() == 1).and_then(|o| o.iter().next()) else {
         r.bad(at, "must look like {\"i\": 5}, with one of i, r, b, s, a, t, v");
         return SetValue::None;

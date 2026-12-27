@@ -352,9 +352,19 @@ pub struct Goal {
     pub zone_centre: Point,
     /// None: the server's own distances. Empty: every throw is zone 0.
     pub zones_from_m: Option<Vec<f64>>,
+    /// Zones with a centre of their own, by rising `n`. If there are any, they count instead of the two above.
+    pub zones: Vec<GoalZone>,
     /// The object scripts know the goal by.
     pub target: Option<String>,
     pub object: Option<MapObject>,
+}
+
+/// A throw from within this ball counts as one from zone `n`.
+#[derive(Clone, Copy, Debug)]
+pub struct GoalZone {
+    pub n: u8,
+    pub centre: Point,
+    pub radius_m: f64,
 }
 
 /// Which discs can score in a goal.
@@ -1171,11 +1181,26 @@ fn rising(r: &mut Reader, at: &At, values: impl Iterator<Item = f64> + Clone, eq
 }
 
 fn goal(r: &mut Reader, v: &Value, at: &At) -> Goal {
-    let o = r.object(v, at, &["id", "defended_by", "box", "zone_centre", "zones_from_m", "target", "scored_by"]);
+    let o = r.object(v, at, &["id", "defended_by", "box", "zone_centre", "zones_from_m", "zones", "target", "scored_by"]);
     let area = r.required(&o, "box", cuboid);
     let zones_from_m = |r: &mut Reader, v: &Value, at: &At| {
         let list = list(0, 7, factor)(r, v, at);
         rising(r, at, list.iter().copied(), false);
+        list
+    };
+    let zone = |r: &mut Reader, v: &Value, at: &At| {
+        let o = r.object(v, at, &["n", "centre", "radius_m"]);
+        let radius_m = r.required(&o, "radius_m", factor);
+        if o.has("radius_m") && radius_m <= 0.0 {
+            r.bad(&at.field("radius_m"), "must be above 0");
+        }
+        GoalZone { n: r.required(&o, "n", whole(0, 2)) as u8, centre: r.required(&o, "centre", point), radius_m }
+    };
+    let zones = |r: &mut Reader, v: &Value, at: &At| {
+        let list = list(1, 3, zone)(r, v, at);
+        if !list.is_sorted_by(|a, b| a.n < b.n) {
+            r.bad(at, "n must rise");
+        }
         list
     };
     let scored_by = |r: &mut Reader, v: &Value, at: &At| match v.as_str() {
@@ -1194,6 +1219,7 @@ fn goal(r: &mut Reader, v: &Value, at: &At) -> Goal {
         area,
         zone_centre: r.optional(&o, "zone_centre", point).unwrap_or(area.centre),
         zones_from_m: r.optional(&o, "zones_from_m", zones_from_m),
+        zones: r.optional(&o, "zones", zones).unwrap_or_default(),
         target: r.optional(&o, "target", object_name),
         object: None,
     }

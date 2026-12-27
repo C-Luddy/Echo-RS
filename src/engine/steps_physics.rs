@@ -32,6 +32,8 @@ const DISC_SPEED_MAX: f32 = 78.0;
 const DISC_SPIN_MAX: f32 = 140.0;
 /// What a player's grab has in the game. It is refused for an object with more.
 const HAND_PRIORITY: f32 = 5.0;
+/// Objects whose priority a script may ask for after it was set.
+const MOST_PRIORITIES: usize = 1024;
 
 const SPEED_OF: &[&str] = &["actor", "component", "space", "tfcomponent", "angvelrep"];
 const SET_SPEED: &[&str] = &["actor", "component", "allownonintegrating", "velocity", "velocity.x", "velocity.y", "velocity.z"];
@@ -111,7 +113,12 @@ pub fn steps() -> Vec<HostStep<Session>> {
         HostStep::act("R15NetChangeGrabbableNode", CHANGE_GRABBABLE, |_, _| Act::Done),
         HostStep::act("R15ForceHoldReleaseNode", &["hand", "allowregrab"], |_, _| Act::Done),
         HostStep::act("SetPhysicsPriorityNode", &["actor", "component", "priority"], |s, c| {
-            s.set_priority(own_if_unset(c, 0), c.real(2));
+            let (object, priority) = (own_if_unset(c, 0), c.real(2));
+            let set = &mut s.scripts.state.values.priorities;
+            if set.len() < MOST_PRIORITIES || set.contains_key(&object) {
+                set.insert(object, priority);
+            }
+            s.set_priority(object, priority);
             Act::Done
         }),
         HostStep::act("R15SetFrisbeeSlowOnGrabNode", &["actor", "arg1", "component"], |_, _| Act::Done),

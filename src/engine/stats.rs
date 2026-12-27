@@ -28,7 +28,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use super::goal::{Field, Goal};
+use super::goal::{Field, Goal, Throw};
 use super::session::{TEAM_BLUE, TEAM_ORANGE};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -191,7 +191,7 @@ pub const THREE_POINT_MM: f32 = 8_000.0;
 pub const ZONE_2_MM: f32 = 55_000.0;
 
 /// The scoring zone of a goal thrown from `distance_m` from its goal's zone
-/// centre (`Goal::zone_distance`): 0 inside `THREE_POINT_MM`, 2 from `ZONE_2_MM`,
+/// centre (`Goal::throw_from`): 0 inside `THREE_POINT_MM`, 2 from `ZONE_2_MM`,
 /// else 1.
 pub fn zone_of(distance_m: f32) -> usize {
     let mm = distance_m * 1000.0;
@@ -626,19 +626,19 @@ impl DiscTracker {
     }
 
     /// How far out a shot of `scoring_team` into `goal` was thrown from, as
-    /// its zones measure it (metres). 0 for a slam dunk; `None` for an own
+    /// its zones measure it. 0 for a slam dunk; `None` for an own
     /// goal (no shot of the scoring team's).
-    pub fn shot_distance(&self, goal: &Goal, scoring_team: u8) -> Option<f32> {
+    pub fn shot_from(&self, goal: &Goal, scoring_team: u8) -> Option<Throw> {
         let (scorer, team) = self.owner?;
         if self.bumper(scoring_team)
             && let Some((_, _, start)) = self.bumped
         {
-            return Some(goal.zone_distance(start));
+            return Some(goal.throw_from(start));
         }
         if team != scoring_team {
             return None;
         }
-        Some(self.flight.filter(|f| f.thrower == scorer).map_or(0.0, |f| goal.zone_distance(f.start)))
+        Some(self.flight.filter(|f| f.thrower == scorer).map_or_else(|| goal.from_inside(), |f| goal.throw_from(f.start)))
     }
 
     /// A shot by the current owner into `goal`, crossing at `at`, for
@@ -646,10 +646,10 @@ impl DiscTracker {
     /// messages carry.
     pub fn goal(&mut self, t_us: u64, at: [i32; 3], goal: &Goal, scoring_team: u8, sc: &super::balance::Scoring) -> GoalInfo {
         let speed = self.velocity(0).map(len).unwrap_or(0.0);
-        let pts = |d: f32| sc.points(d, goal.zone(d)).unwrap_or(sc.zone_points[goal.zone(d)]);
+        let pts = |from: Throw| sc.points(from.distance_m, from.zone).unwrap_or(sc.zone_points[from.zone]);
         // A slam dunk (the disc still in a hand) has no disc speed and no
         // distance: the hand's own speed is not the disc's.
-        let mut info = GoalInfo { points: pts(0.0), goal_type: GOAL_SLAM_DUNK, assister: None, scorer: None, speed: 0.0, distance: 0.0 };
+        let mut info = GoalInfo { points: pts(goal.from_inside()), goal_type: GOAL_SLAM_DUNK, assister: None, scorer: None, speed: 0.0, distance: 0.0 };
         let Some((scorer, team)) = self.owner else { return info };
         if self.bumper(scoring_team)
             && let Some((thrower, _, start)) = self.bumped
@@ -658,9 +658,9 @@ impl DiscTracker {
             // goal, measured from the throw's release.
             info.speed = speed;
             info.distance = len(sub(at, start)) / 1000.0;
-            let zd = goal.zone_distance(start);
-            let long = goal.zone(zd) > 0;
-            info.points = pts(zd);
+            let from = goal.throw_from(start);
+            let long = from.zone > 0;
+            info.points = pts(from);
             info.goal_type = if long { GOAL_LONG_BUMPER_SHOT } else { GOAL_BUMPER_SHOT };
             info.scorer = Some(thrower);
             self.credits.push((thrower, Stat::ShotsOnGoal));
@@ -678,16 +678,16 @@ impl DiscTracker {
             if let Some(f) = flight {
                 info.speed = speed;
                 info.distance = len(sub(at, f.start)) / 1000.0;
-                info.points = pts(goal.zone_distance(f.start));
+                info.points = pts(goal.throw_from(f.start));
             }
             return info;
         }
         if let Some(f) = flight {
             info.speed = speed;
             info.distance = len(sub(at, f.start)) / 1000.0;
-            let zd = goal.zone_distance(f.start);
-            let long = goal.zone(zd) > 0;
-            info.points = pts(zd);
+            let from = goal.throw_from(f.start);
+            let long = from.zone > 0;
+            info.points = pts(from);
             // Native's list: slam dunk, inside, long, bounce, long bounce,
             // headbutt, long headbutt (bumper shots need the level: not told apart).
             info.goal_type = match (f.hit, f.bounced, long) {

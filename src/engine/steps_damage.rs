@@ -4,6 +4,7 @@
 //! `scripts` for how these files work.)
 
 use echo_script::{Act, Call, HostStep, Value};
+use echo_server_map::Field;
 
 use super::steps_objects::own_if_unset;
 use super::steps_players::{self, NOBODY, player_input};
@@ -28,10 +29,10 @@ pub fn steps() -> Vec<HostStep<Session>> {
     vec![
         HostStep::ask("R15CurrentHealthExpression", "output", &["actor", "component"], |s, c| Value::Real(life(s, c).map_or(0.0, |l| l.health))),
         HostStep::ask("R15MaxHealthExpression", "output", &["actor", "component"], |s, c| {
-            Value::Real(broken_or_not(s, c).map_or_else(|| life(s, c).map_or(0.0, |_| ScriptLife::MAX_HEALTH), |(_, max)| max))
+            Value::Real(broken_or_not(s, c).map_or_else(|| most_health(s, c), |(_, max)| max))
         }),
         HostStep::ask("R15CurrentShieldExpression", "output", &["actor", "component"], |s, c| Value::Real(life(s, c).map_or(0.0, |l| l.shield))),
-        HostStep::ask("R15MaxShieldExpression", "output", &["actor", "component"], |s, c| Value::Real(life(s, c).map_or(0.0, |_| ScriptLife::MAX_SHIELD))),
+        HostStep::ask("R15MaxShieldExpression", "output", &["actor", "component"], |s, c| Value::Real(most_shield(s, c))),
         HostStep::ask("R15NetDamageableIsDeadExpression", "output", &["actor", "component"], |s, c| Value::Flag(life(s, c).is_some_and(|l| l.dead))),
         HostStep::ask("R15NetDamageableLastHitShooterExpression", "output", &["actor", "component"], last_shooter),
         // Hits a player's own game counts for its own show: a server has none.
@@ -111,6 +112,22 @@ fn breakable(s: &Session, c: &Call) -> Option<u16> {
 /// Its health and the most it can have.
 pub fn broken_or_not(s: &Session, c: &Call) -> Option<(f32, f32)> {
     s.gear.barrier_life(breakable(s, c)?)
+}
+
+/// Of a player, or of an object that this server gives no health: what its level says.
+pub fn most_health(s: &mut Session, c: &Call) -> f32 {
+    match life(s, c) {
+        Some(_) => ScriptLife::MAX_HEALTH,
+        None => steps_values::real_of(s, own_if_unset(c, 0), steps_values::part(c, 1), Field::MaxHealth).unwrap_or(0.0),
+    }
+}
+
+/// A player's shield, or what the object's level says. The server gives walls none.
+pub fn most_shield(s: &mut Session, c: &Call) -> f32 {
+    if breakable(s, c).is_none() && life(s, c).is_some() {
+        return ScriptLife::MAX_SHIELD;
+    }
+    steps_values::real_of(s, own_if_unset(c, 0), steps_values::part(c, 1), Field::MaxShield).unwrap_or(0.0)
 }
 
 /// The life of the player in input 0. All players' are read once in a frame, on the first question.

@@ -94,11 +94,18 @@ impl Reader {
             self.bad(at, "must be an object");
         }
         for name in fields.into_iter().flat_map(Map::keys) {
-            if !known.contains(&name.as_str()) && self.warnings.len() < limits::PROBLEMS && self.unknown.insert(clip(name)) {
-                self.warn(at.field(name), "unknown field, ignored");
+            if !known.contains(&name.as_str()) {
+                self.unused(&at.field(name), name, "unknown field, ignored");
             }
         }
         Object { fields, at }
+    }
+
+    /// A warning about something this server doesn't know, once per `name`.
+    pub fn unused(&mut self, at: &At, name: &str, text: &str) {
+        if self.warnings.len() < limits::PROBLEMS && self.unknown.insert(clip(name)) {
+            self.warn(at, text);
+        }
     }
 
     pub fn required<T: Default>(&mut self, o: &Object, name: &str, read: impl FnOnce(&mut Reader, &Value, &At) -> T) -> T {

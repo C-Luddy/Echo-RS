@@ -67,6 +67,7 @@ mod steps_payload;
 mod steps_physics;
 mod steps_players;
 mod steps_sources;
+mod steps_values;
 mod steps_weapons;
 #[cfg(test)]
 mod whole_match;
@@ -105,6 +106,7 @@ pub struct State {
     payload: steps_payload::State,
     pub(super) lobby_owner: steps_lobby_owner::State,
     more_players: steps_more_players::State,
+    values: steps_values::State,
 }
 
 #[derive(Default)]
@@ -262,6 +264,7 @@ impl Host for Session {
                 steps_payload::steps(),
                 steps_lobby_owner::steps(),
                 steps_more_players::steps(),
+                steps_values::steps(),
             ]
             .into_iter()
             .flatten()
@@ -337,7 +340,12 @@ impl Session {
         let Some(file) = self.map.clone() else { return };
         let Some(ScriptStart { rows, handles, levels, vars }) = file.scripts(self.info.mode) else { return };
         let (seed, count) = (rand::random::<u64>().max(1), rows.len());
-        let mut state = State { bits: steps_bits::State::of_file(file.map()), lists: steps_lists::State::of_file(file.map()), ..State::default() };
+        let mut state = State {
+            bits: steps_bits::State::of_file(file.map()),
+            lists: steps_lists::State::of_file(file.map()),
+            expr: steps_expr::State::of_file(file.map()),
+            ..State::default()
+        };
         let map = Map::new(rows, seed, Limits::default()).map_err(|p| p.text);
         match map.and_then(|map| steps_objects::start(&mut state.objects, file.map()).map(|()| map)) {
             Ok(mut map) => {

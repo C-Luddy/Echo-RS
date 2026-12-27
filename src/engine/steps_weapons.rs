@@ -6,6 +6,7 @@
 //! script gives is a loan: his own choice comes back when the match is over.
 
 use echo_script::{Act, Call, Event, HostStep, Value, symbol};
+use echo_server_map::{Field, SetValue};
 
 use super::steps_players::{self, User, player_input};
 use super::*;
@@ -58,7 +59,7 @@ pub struct State {
     read_in: u64,
     kits: [Option<Kit>; MAX_SLOTS],
     loans: Vec<Loan>,
-    /// Explosions by object and part, with the numbers scripts gave them.
+    /// Explosions by object and part whose numbers scripts changed. The others have those of the map file.
     blasts: HashMap<(u64, u64), Blast>,
     /// How many players the last query found in each one's reach.
     reached: HashMap<(u64, u64), i32>,
@@ -88,6 +89,7 @@ pub fn steps() -> Vec<HostStep<Session>> {
         HostStep::act("R15NetExplosionSetFarDamageRadiusNode", OF_BLAST, |s, c| set_blast(s, c, |b| b.far = amount(c))),
         HostStep::act("R15NetExplosionSetNearDamageNode", OF_BLAST, |s, c| set_blast(s, c, |b| b.near_damage = amount(c))),
         HostStep::act("R15NetExplosionSetFarDamageNode", OF_BLAST, |s, c| set_blast(s, c, |b| b.far_damage = amount(c))),
+        HostStep::act("R15NetExplosionSetDamageFalloffExponentNode", OF_BLAST, |s, c| set_blast(s, c, |b| b.falloff = amount(c))),
         HostStep::act("R15NetExplosionSetUseOcclusionNode", OF_BLAST, |s, c| set_blast(s, c, |b| b.through_walls = !c.flag(1))),
         // It has no owner here, whom this would spare.
         HostStep::act("R15NetExplosionSetOwnerDamageModifierNode", OF_BLAST, |_, _| Act::Done),
@@ -101,13 +103,32 @@ pub fn steps() -> Vec<HostStep<Session>> {
     ]
 }
 
+/// `component_flags` of an explosion: it heals what it reaches.
+const HEALS: i32 = 0x200;
+
 /// The step's object and the part of it that explodes, which input `part` names.
 fn blast_key(c: &Call, part: usize) -> (u64, u64) {
     (steps_objects::own_if_unset(c, 0), c.symbol(part))
 }
 
 fn blast(s: &Session, key: (u64, u64)) -> Blast {
-    s.scripts.state.weapons.blasts.get(&key).copied().unwrap_or_default()
+    s.scripts.state.weapons.blasts.get(&key).copied().unwrap_or_else(|| blast_of_level(s, key))
+}
+
+fn blast_of_level(s: &Session, (object, part): (u64, u64)) -> Blast {
+    let part = Some(part).filter(|part| !steps_objects::is_nobody(*part));
+    let number = |field| steps_values::real_of(s, object, part, field).map(|x| x.max(0.0).min(MOST));
+    // Healing isn't done here, and must not become damage.
+    let heals = matches!(steps_values::value_of(s, object, part, Field::BlastFlags), Some(SetValue::Int(flags)) if flags & HEALS != 0);
+    let damage = |field| number(field).filter(|_| !heals).unwrap_or(0.0);
+    Blast {
+        near: number(Field::BlastNear).unwrap_or(0.0),
+        far: number(Field::BlastFar).unwrap_or(0.0),
+        near_damage: damage(Field::BlastNearDamage),
+        far_damage: damage(Field::BlastFarDamage),
+        falloff: number(Field::BlastFalloff).unwrap_or(1.0),
+        ..Blast::default()
+    }
 }
 
 /// A radius or a damage.
@@ -116,12 +137,13 @@ fn amount(c: &Call) -> f32 {
 }
 
 fn set_blast(s: &mut Session, c: &Call, change: impl FnOnce(&mut Blast)) -> Act {
-    let blasts = &mut s.scripts.state.weapons.blasts;
     let key = blast_key(c, 2);
+    let before = blast(s, key);
+    let blasts = &mut s.scripts.state.weapons.blasts;
     if blasts.len() >= MOST_BLASTS && !blasts.contains_key(&key) {
         return Act::Dropped;
     }
-    change(blasts.entry(key).or_default());
+    change(blasts.entry(key).or_insert(before));
     Act::Done
 }
 
@@ -135,7 +157,7 @@ fn explode(s: &mut Session, c: &Call) -> Act {
     let duds = &mut s.scripts.state.weapons.duds;
     if blast.near_damage <= 0.0 && stun <= 0.0 && duds.len() < 64 && !duds.contains(&(object, part)) {
         duds.push((object, part));
-        warn!(script = c.script, object = format_args!("{object:016x}"), "an explosion without a damage goes off and hurts nobody: a script has to set its damage and radius first");
+        warn!(script = c.script, object = format_args!("{object:016x}"), "an explosion without a damage goes off and hurts nobody: neither the map file nor a script gave it one, or it heals");
     }
     let at = s.scripts.state.objects.place(object).at;
     let (messages, hits) = s.gear.script_blast(object, part, at, &blast, stun);
