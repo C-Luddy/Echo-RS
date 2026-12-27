@@ -3,6 +3,29 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.9.2 (2026-12-27)
+
+### Fixed
+- The first grab of every lobby prop and disc, and of the disc in each arena match,
+  was refused, so it took two. In between, the prop was in the player's hand in their
+  own game and still in its place on the server: it stuttered, and showed twice.
+- Lobby discs and props no longer go through the panes and grids over the lobby's
+  openings, the doors to the combat room, or its barriers while they are up. The
+  server did not have those surfaces.
+- The stock lobby's walls on the server came from a changed lobby: pieces of wall
+  were missing, and there were walls where the game has none. They are the
+  game's own now.
+- An ordnance could recharge early: the refund of an earlier one (changed at a
+  station, an ARC MINE put back, or thrown by whoever had the slot before) still
+  came and counted for the new one. There is one timer per player now, as in the game.
+- Blasts and STUN FIELDs hit the training dummies where they stand. Most were up to
+  2.7 m off on the server, each only two or three points; they are the game's own
+  16 body parts now, in the lobby and the war rooms. A STUN FIELD needs the body or
+  head and grows as the game's does, a METEOR does its damage by the part it hits,
+  and a dummy already stunned is not stunned again.
+- A spectator whose game sends no equipment waited 45 s for the players' and the
+  disc's places. They come once the match has loaded.
+
 ## 0.9.1 (2026-12-27)
 
 The server's networking now follows the game's own server throughout: what it

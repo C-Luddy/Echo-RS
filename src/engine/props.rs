@@ -807,8 +807,7 @@ impl Entry {
         }
         let Some((mut b, at)) = self.sim else { return };
         b.fly(walls, shape, now.saturating_duration_since(at).as_secs_f32());
-        // Out through a gap in the lobby's collision (a window, a doorway's
-        // barrier the server has no shape for): it would fly on for ever.
+        // Out through a gap in the lobby's collision: it would fly on for ever.
         if walls.is_some_and(|w| !w.contains(b.p)) {
             tracing::debug!(entry = entry_of(&self.record), at = ?b.p, "lobby object left the lobby: back where it started");
             self.go_home(now);
@@ -869,6 +868,9 @@ pub struct Props {
     /// The shared objects fly in the christmas lobby (`set_room`; none: this
     /// server has only the stock one).
     room: Option<bool>,
+    /// The combat room's barriers that are up: a bit each, in the order of
+    /// `LOBBY_BARRIER_VARS`.
+    barriers: u16,
 }
 
 /// What the objects of one [`Props`] bounce off: its own lobby's surfaces, or
@@ -963,7 +965,7 @@ impl Props {
         let sat = sets.iter().filter(|s| s.id == FURY_SET).flat_map(|s| &s.entries).find(|e| entry_of(&e.record) == super::xmas::SAT);
         let rot = sat.map_or([0.0, 0.0, 0.0, 1.0], |e| rotation(&e.record));
         let xmas = xmas.then(|| Xmas { sat: super::xmas::CubeSat::new(now, rot), sat_taken: false, timers: super::xmas::Timers::new(now), events: Vec::new() });
-        let mut p = Self { sets, pilot: None, flight: None, vars: Vec::new(), qc: QuarterCourt::default(), qc_holder: None, fury, fury_ctl, xmas, bullets: Vec::new(), back: Vec::new(), knocked: None, lent: None, room: None };
+        let mut p = Self { sets, pilot: None, flight: None, vars: Vec::new(), qc: QuarterCourt::default(), qc_holder: None, fury, fury_ctl, xmas, bullets: Vec::new(), back: Vec::new(), knocked: None, lent: None, room: None, barriers: (1 << LOBBY_BARRIER_VARS.len()) - 1 };
         if let Some(e) = p.xmas.is_some().then(|| p.entry_mut(super::xmas::SAT_SNOWBALL)).flatten() {
             e.broken = true;
             p.snowball_vars(super::xmas::SAT_SNOWBALL, true);
@@ -998,12 +1000,12 @@ impl Props {
 
     /// What these objects bounce off.
     fn walls(&self) -> Option<&'static Walls> {
-        if self.xmas.is_some() { Some(super::walls::christmas()) } else { super::walls::solid(super::msg::LEVEL_SOCIAL) }
+        Some(super::walls::lobby(self.xmas.is_some(), self.barriers))
     }
 
     fn rooms(&self) -> Rooms {
         let own = self.walls();
-        Rooms { own, shared: if self.room == Some(true) { Some(super::walls::christmas()) } else { own } }
+        Rooms { own, shared: if self.room == Some(true) { Some(super::walls::lobby(true, self.barriers)) } else { own } }
     }
 
     /// Whether everyone here is in the christmas lobby: the objects shared
@@ -1043,7 +1045,7 @@ impl Props {
     /// when they do.
     fn follow_other_room(&mut self) {
         let Some(christmas) = self.room else { return };
-        let other = if christmas { self.walls() } else { Some(super::walls::christmas()) };
+        let other = if christmas { self.walls() } else { Some(super::walls::lobby(true, self.barriers)) };
         let Some(other) = other else { return };
         let own = self.xmas.is_some();
         for s in &mut self.sets {
@@ -1503,8 +1505,10 @@ impl Props {
 
     /// The combat room's barriers that are down now (net handles).
     pub fn set_barriers_down(&mut self, down: &[u16]) {
-        for (h, var) in LOBBY_BARRIER_VARS {
+        self.barriers = 0;
+        for (i, (h, var)) in LOBBY_BARRIER_VARS.into_iter().enumerate() {
             let up = !down.contains(&h);
+            self.barriers |= u16::from(up) << i;
             // Untouched barriers stay as the baseline has them (up).
             if up && !self.vars.iter().any(|e| e.0 == var) {
                 continue;
@@ -2493,6 +2497,42 @@ mod tests {
         let v = p.vars();
         assert!(v.contains(&(0x6a2a_ca43_5523_d9d2, 1)));
         assert!(!v.iter().any(|e| e.0 == 0x7452_cb20_8066_2e3a));
+    }
+
+    /// The panes over the lobby's openings (collision its actors carry), where
+    /// native's discs turn: (48.88 s and 28.54 s of native-match-20261116,
+    /// 276.44 s, the native server's own, of netrec-info-20261118). In both
+    /// lobbies, and the doors to the combat room. One of its barriers, while
+    /// it is up.
+    #[test]
+    fn nothing_thrown_gets_through_a_pane_or_a_barrier_that_is_up() {
+        let crosses = |w: &Walls, at: [f32; 3], v: [f32; 3]| {
+            let mut b = Body { p: std::array::from_fn(|k| at[k] - v[k] * 0.08), v, q: [0.0, 0.0, 0.0, 1.0], w: [0.0; 3] };
+            let way = |p: [f32; 3]| (0..3).map(|k| (p[k] - at[k]) * v[k]).sum::<f32>();
+            (0..60).any(|_| {
+                b.fly(Some(w), body::disc(), 1.0 / 120.0);
+                way(b.p) > 0.45 * v.iter().map(|x| x * x).sum::<f32>().sqrt()
+            })
+        };
+        let panes = [
+            ([-9.22, 7.15, -4.88], [6.7, -3.5, 4.8]),
+            ([-33.25, 1.5, -18.02], [-8.2, -0.4, -3.7]),
+            ([-34.22, 0.75, -16.85], [4.0, 0.3, 4.9]),
+            ([6.25, 1.5, -20.3], [9.0, 0.0, 0.0]),
+            ([20.76, 1.5, 4.57], [4.5, 0.0, -7.8]),
+        ];
+        for christmas in [false, true] {
+            let mut p = Props::season(christmas);
+            for (at, v) in panes {
+                assert!(!crosses(p.walls().unwrap(), at, v), "christmas {christmas}: through the pane at {at:?}");
+            }
+            let (at, v) = ([31.5013, 0.6076, -58.3365], [2.0, 0.0, -7.7]);
+            assert!(!crosses(p.walls().unwrap(), at, v), "up");
+            p.set_barriers_down(&[58]);
+            assert!(crosses(p.walls().unwrap(), at, v), "broken");
+            p.set_barriers_down(&[59]);
+            assert!(!crosses(p.walls().unwrap(), at, v), "back up");
+        }
     }
 
     /// Native's gear stations (netrec-20261208_043130_7844): slot 1 takes

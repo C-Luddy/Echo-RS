@@ -540,8 +540,8 @@ mod tests {
     #[test]
     fn every_map_with_a_loose_object_has_walls() {
         assert!(walls::solid(LEVEL_ARENA).is_some_and(|w| w.triangles() < walls::of(LEVEL_ARENA).expect("arena").triangles()), "the arena's solid set leaves out the bodies the disc flies through");
-        // The lobby with both its sections: well over the main level's 171k.
-        assert!(walls::solid(LEVEL_SOCIAL).expect("lobby").triangles() > 250_000);
+        // The lobby with both its sections: well over the main level's 90k.
+        assert!(walls::solid(LEVEL_SOCIAL).expect("lobby").triangles() > 180_000);
     }
 
     /// Thrown about for 12 s, no object goes through a wall, and its own

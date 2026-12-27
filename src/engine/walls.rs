@@ -9,7 +9,7 @@
 //! of cells. A map is loaded the first time one of its matches asks.
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use super::combat::{LEVEL_COMBUSTION, LEVEL_DYSON, LEVEL_FISSION, LEVEL_GAUSS};
 
@@ -18,6 +18,8 @@ const CELL: f32 = 2.0;
 pub type Tri = [[f32; 3]; 3];
 
 pub struct Walls {
+    /// The walls these stand in, if they are only what comes and goes there.
+    base: Option<&'static Walls>,
     tris: Vec<Tri>,
     grid: HashMap<(i32, i32, i32), Vec<u32>>,
     /// The corners of the box around every triangle.
@@ -63,35 +65,64 @@ pub fn christmas() -> &'static Walls {
     XMAS.get_or_init(|| Walls::parse(include_bytes!("data/lobby_xmas_collision.bin")))
 }
 
+/// What a loose lobby object bounces off: that lobby's surfaces, and those of
+/// the combat room's barriers that are up (`up`: a bit each, in the order of
+/// lobby_combat_barriers.txt).
+pub fn lobby(is_christmas: bool, up: u16) -> &'static Walls {
+    type Made = HashMap<(bool, u16), &'static Walls>;
+    static MADE: OnceLock<Mutex<Made>> = OnceLock::new();
+    let base = if is_christmas { christmas() } else { solid(super::msg::LEVEL_SOCIAL).expect("the lobby has walls") };
+    if up == 0 {
+        return base;
+    }
+    let mut made = MADE.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner());
+    // Kept for good: a few KB for each set of barriers that was ever up.
+    made.entry((is_christmas, up)).or_insert_with(|| {
+        let tris = bodies(include_bytes!("data/lobby_barrier_collision.bin")).into_iter().enumerate().filter(|(i, _)| up & (1 << i) != 0).flat_map(|(_, t)| t).collect();
+        Box::leak(Box::new(Walls { base: Some(base), lo: base.lo, hi: base.hi, ..Walls::new(tris) }))
+    })
+}
+
+/// The bodies of a collision file: `u32 bodies`, then per body `u32 vertices,
+/// u32 triangles`, the vertices (3 x i16 centimetres) and the triangles (3 x
+/// u16 indices).
+fn bodies(b: &[u8]) -> Vec<Vec<Tri>> {
+    let u32_at = |o: usize| b.get(o..o + 4).map_or(0, |s| u32::from_le_bytes(s.try_into().expect("4"))) as usize;
+    let i16_at = |o: usize| i16::from_le_bytes([b[o], b[o + 1]]);
+    let u16_at = |o: usize| usize::from(u16::from_le_bytes([b[o], b[o + 1]]));
+    let mut out = Vec::new();
+    let mut o = 4;
+    for _ in 0..u32_at(0) {
+        let (nv, nt) = (u32_at(o), u32_at(o + 4));
+        o += 8;
+        if o + 6 * (nv + nt) > b.len() {
+            break;
+        }
+        let verts: Vec<[f32; 3]> = (0..nv).map(|i| std::array::from_fn(|k| f32::from(i16_at(o + 6 * i + 2 * k)) / 100.0)).collect();
+        o += 6 * nv;
+        let mut tris = Vec::with_capacity(nt);
+        for i in 0..nt {
+            let ix: [usize; 3] = std::array::from_fn(|k| u16_at(o + 6 * i + 2 * k));
+            if ix.iter().all(|&v| v < verts.len()) {
+                tris.push(ix.map(|v| verts[v]));
+            }
+        }
+        o += 6 * nt;
+        out.push(tris);
+    }
+    out
+}
+
 fn key(p: [f32; 3]) -> (i32, i32, i32) {
     ((p[0] / CELL).floor() as i32, (p[1] / CELL).floor() as i32, (p[2] / CELL).floor() as i32)
 }
 
 impl Walls {
-    /// `u32 bodies`, then per body `u32 vertices, u32 triangles`, the vertices
-    /// (3 x i16 centimetres) and the triangles (3 x u16 indices).
     fn parse(b: &[u8]) -> Self {
-        let u32_at = |o: usize| b.get(o..o + 4).map_or(0, |s| u32::from_le_bytes(s.try_into().expect("4"))) as usize;
-        let i16_at = |o: usize| i16::from_le_bytes([b[o], b[o + 1]]);
-        let u16_at = |o: usize| usize::from(u16::from_le_bytes([b[o], b[o + 1]]));
-        let mut tris = Vec::new();
-        let mut o = 4;
-        for _ in 0..u32_at(0) {
-            let (nv, nt) = (u32_at(o), u32_at(o + 4));
-            o += 8;
-            if o + 6 * (nv + nt) > b.len() {
-                break;
-            }
-            let verts: Vec<[f32; 3]> = (0..nv).map(|i| std::array::from_fn(|k| f32::from(i16_at(o + 6 * i + 2 * k)) / 100.0)).collect();
-            o += 6 * nv;
-            for i in 0..nt {
-                let ix: [usize; 3] = std::array::from_fn(|k| u16_at(o + 6 * i + 2 * k));
-                if ix.iter().all(|&v| v < verts.len()) {
-                    tris.push(ix.map(|v| verts[v]));
-                }
-            }
-            o += 6 * nt;
-        }
+        Self::new(bodies(b).into_iter().flatten().collect())
+    }
+
+    fn new(tris: Vec<Tri>) -> Self {
         let mut grid: HashMap<(i32, i32, i32), Vec<u32>> = HashMap::new();
         for (i, t) in tris.iter().enumerate() {
             let lo = key(std::array::from_fn(|k| t[0][k].min(t[1][k]).min(t[2][k])));
@@ -111,7 +142,7 @@ impl Walls {
                 hi[k] = hi[k].max(v[k]);
             }
         }
-        Self { tris, grid, lo, hi }
+        Self { base: None, tris, grid, lo, hi }
     }
 
     /// `p` is inside the box around the level's surfaces: anything beyond it
@@ -139,6 +170,9 @@ impl Walls {
     /// metres at each end (a blast on a surface, or a mine on one, touches
     /// that surface itself).
     pub fn blocked(&self, a: [f32; 3], b: [f32; 3], skip: f32) -> bool {
+        if self.base.is_some_and(|w| w.blocked(a, b, skip)) {
+            return true;
+        }
         let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
         let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
         if len <= skip + skip {
@@ -173,6 +207,12 @@ impl Walls {
     /// The first surface along `a + t d` (t in 0..=1): its `t` and unit
     /// normal, turned to face against `d`.
     pub fn first_hit(&self, a: [f32; 3], d: [f32; 3]) -> Option<(f32, [f32; 3])> {
+        let own = self.first_own_hit(a, d);
+        let other = self.base.and_then(|w| w.first_hit(a, d));
+        if own.is_none_or(|o| other.is_some_and(|w| w.0 < o.0)) { other } else { own }
+    }
+
+    fn first_own_hit(&self, a: [f32; 3], d: [f32; 3]) -> Option<(f32, [f32; 3])> {
         let b = [a[0] + d[0], a[1] + d[1], a[2] + d[2]];
         let lo = key(std::array::from_fn(|k| a[k].min(b[k])));
         let hi = key(std::array::from_fn(|k| a[k].max(b[k])));
@@ -215,6 +255,7 @@ impl Walls {
 impl Walls {
     /// Every surface that comes within `r` of `p`.
     pub fn around(&self, p: [f32; 3], r: f32) -> Vec<Tri> {
+        let mut all = self.base.map(|w| w.around(p, r)).unwrap_or_default();
         let (lo, hi) = (key(p.map(|x| x - r)), key(p.map(|x| x + r)));
         let mut near: Vec<u32> = Vec::new();
         for x in lo.0..=hi.0 {
@@ -229,7 +270,8 @@ impl Walls {
         }
         near.sort_unstable();
         near.dedup();
-        near.into_iter().map(|i| self.tris[i as usize]).collect()
+        all.extend(near.into_iter().map(|i| self.tris[i as usize]));
+        all
     }
 }
 
@@ -312,7 +354,7 @@ mod tests {
     #[test]
     fn the_christmas_lobby_has_its_room_and_the_wings() {
         let (w, stock) = (christmas(), of(super::super::msg::LEVEL_SOCIAL).expect("lobby"));
-        assert_eq!(w.triangles(), 369_379);
+        assert_eq!(w.triangles(), 372_303);
         for (k, (lo, hi)) in [(-59.78, 78.75), (-9.74, 12.54), (-79.61, 22.61)].into_iter().enumerate() {
             assert!((w.lo[k] - lo).abs() < 0.01 && (w.hi[k] - hi).abs() < 0.01, "axis {k}: {} to {}", w.lo[k], w.hi[k]);
         }
@@ -325,7 +367,7 @@ mod tests {
     #[test]
     fn a_triangle_between_blocks_and_one_behind_does_not() {
         let tri = [[0.0, -1.0, -1.0], [0.0, 1.0, -1.0], [0.0, 0.0, 2.0]];
-        let mut w = Walls { tris: vec![tri], grid: HashMap::new(), lo: [f32::MIN; 3], hi: [f32::MAX; 3] };
+        let mut w = Walls { base: None, tris: vec![tri], grid: HashMap::new(), lo: [f32::MIN; 3], hi: [f32::MAX; 3] };
         w.grid.insert((0, 0, 0), vec![0]);
         w.grid.insert((-1, 0, 0), vec![0]);
         w.grid.insert((-1, -1, -1), vec![0]);

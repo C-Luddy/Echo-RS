@@ -1060,8 +1060,28 @@ Everything below is read from echovr.exe (EchoDecomp) or the recordings, not cho
   (`tools/prop_flights.py`, `replay_flights`): ours a second on is within 5 cm in 12,127 of 12,385 looks, and stopped where
   native went on in 4 (252 at the old 0.2). Not native's: the Fury's steering (what turns it is unknown), and objects that
   leave the lobby go home (native lets them fly off for good: a snowball in netrec-native-xmas-20261220).
+- **First grab** (0.9.2): `TouchEntry::untouched` counts as nobody's since the session began. Made at the first request and
+  counted from then, that request was always too old (`may_take`: since <= stamp), so every object took two grabs.
+- **Lobby panes** (0.9.2): actors carry collision too (type 0x96832b652460ecde, see `gen_combat_collision.py`), flags 900af0c4
+  and 900af080. Native's discs and toys turn there in 6 recordings, its own server-flown ones included; none goes through.
+  The 900af080 ones, the doors to the combat room and its barriers (`walls::lobby`) are taken as solid like them, with no
+  recording of an object there. Left out: the combat room's four spawn gates (shape 2dd57c023b49ebe1), and bodies 8006f0c4.
+- **The game install the collision comes from must be stock**: up to 0.9.1 lobby_collision.bin was a modded mpl_lobby_b2.
+  The stock one has 5 kept bodies: 20848, 21266, 21083, 20933 and 6078 triangles.
 - **Private round clock**: loses a frame on each step into certain match states (`clock_state`).
 - **Not confirmed** (never in a recording): `SR15NetCancelGoal`'s component number (inferred), an ARC MINE stun actually passing on,
   `PropertyModifiersAdd` / socket / tether / `RemoveStun` / `InputPullPin` / `CooldownRefundRequest` (relayed as the handlers read).
   Not sent: `SynchronizeCreateMagazine` (native sends a joiner the ordnance already out, before their level listens for it;
   the actor type in it is unknown).
+
+## Dummies, pouch timer, spectators (2026-12-27)
+
+- Dummies: `src/engine/data/dummies.txt` from `tools/gen_dummies.py` (`--check`), 16 boxes each. Native tests a blast
+  against each part's box and reports its middle (0x001992d0); `stun` and `arc` leave arms and legs out. Known misses of
+  ours: a COMET on the far side of a thin pane (walls are kept to 1 cm), a METEOR within 1 cm of its reach.
+- Pouch: one wait per pouch (`CR15NetMagazinePouchCS::UpdateServer`, 0x00d86790); `Gear::end_wait`.
+- Boost, brake, thrusters and stunned are bits 8, 9, 10/11 and 0 of the 28 at bit 132 of `PlayerStateMsg`; the listener's
+  game plays their sounds when a bit flips between two states (0x00cce580). Passed on unchanged: none lost in the
+  2026-12-08 recordings (103 boosts). A sender's stall longer than a boost (~0.2 s) loses it, on native too.
+- Places: the server gives none. The game picks its spawn from team and team slot; bodies are +-250 m in 1 mm steps.
+  A spectator sends no body or state, and native sends none for them.

@@ -537,65 +537,91 @@ const DAMAGEABLE: [u8; 8] = [0x8e, 0xc2, 0x1d, 0x00, 0xd3, 0x15, 0x99, 0x3f];
 /// Gear stations: eight sets of fifteen bits, one bit per player slot.
 const STATIONS: u32 = 8;
 const STATION_SLOTS: u32 = 15;
-/// The area's training dummies: each body part's place, where native's splash
-/// markers report it hit (the same bytes for every blast), and the hit code
-/// native's markers carry for each (`LocallyTrackedDamage` byte 32). Dummy
-/// 0x0d's three parts are native's (lobby recordings 2026-11-16 and
-/// 2026-12-08); 0x17's two, where native's METEOR and DOT FIELD marked it
-/// (2026-11-16); 0x16's highest place, where native marked it. The other ten's
-/// come from the lobby level's own actors, their parts at the heights over the
-/// actor's place where native's markers sit on the three that were recorded
-/// (1.07-1.82 m). The code is the dummy's slot among the area's damageables;
-/// a stun names it by its slot among the punchables (`DUMMY_PUNCHABLE`).
-const DUMMIES: &[(&[[f32; 3]], u32)] = &[
-    (&[[f32::from_bits(0x422f_ccec), f32::from_bits(0x3f8f_c60a), f32::from_bits(0xc1cb_6388)], [f32::from_bits(0x4230_9c5c), f32::from_bits(0x3f9c_c266), f32::from_bits(0xc1c9_4d74)]], 0x17),
-    (
-        &[
-            [f32::from_bits(0x425f_0a45), f32::from_bits(0x3fa3_799c), f32::from_bits(0xc09d_0ef3)],
-            [f32::from_bits(0x425f_7ee4), f32::from_bits(0x3ffe_da2f), f32::from_bits(0xc0b3_1cdf)],
-            [f32::from_bits(0x425f_691a), f32::from_bits(0x401c_a014), f32::from_bits(0xc0b3_e06d)],
-        ],
-        0x0d,
-    ),
-    (&[[50.26, 4.91, -8.09], [50.314, 4.269, -7.979], [50.314, 4.569, -7.979]], 0x16),
-    (&[[46.805, 1.732, 0.068], [46.805, 2.032, 0.068], [46.805, 2.382, 0.068]], 0x0b),
-    (&[[67.956, 0.809, -11.514], [67.956, 1.109, -11.514], [67.956, 1.459, -11.514]], 0x0c),
-    (&[[59.146, 3.046, -10.599], [59.146, 3.346, -10.599], [59.146, 3.696, -10.599]], 0x0e),
-    (&[[55.797, -1.528, -4.009], [55.797, -1.228, -4.009], [55.797, -0.878, -4.009]], 0x0f),
-    (&[[48.145, -1.543, -1.435], [48.145, -1.243, -1.435], [48.145, -0.893, -1.435]], 0x10),
-    (&[[51.891, 3.259, 1.322], [51.891, 3.559, 1.322], [51.891, 3.909, 1.322]], 0x11),
-    (&[[65.270, -1.469, -10.760], [65.270, -1.169, -10.760], [65.270, -0.819, -10.760]], 0x12),
-    (&[[69.535, 6.378, 2.401], [69.535, 6.678, 2.401], [69.535, 7.028, 2.401]], 0x13),
-    (&[[61.832, -3.413, -5.483], [61.832, -3.113, -5.483], [61.832, -2.763, -5.483]], 0x14),
-    (&[[60.522, 0.673, -10.121], [60.522, 0.973, -10.121], [60.522, 1.323, -10.121]], 0x15),
-];
+/// A training dummy: its slot among its level's damageables (the hit code
+/// native's markers carry, `LocallyTrackedDamage` byte 32), and its parts.
+struct Dummy {
+    code: u32,
+    parts: Vec<DummyPart>,
+}
+
+/// One of a dummy's 16 bodies: the box around it (lowest and highest corner).
+/// Native tests a blast against that box and measures to its middle, which is
+/// also the point it reports (0x001992d0).
+#[derive(Clone, Copy)]
+struct DummyPart {
+    low: [f32; 3],
+    high: [f32; 3],
+    limb: Limb,
+}
+
+/// The body part a dummy's body counts as; a blast hits each at most once.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Limb {
+    LeftArm,
+    LeftLeg,
+    Torso,
+    Head,
+    RightLeg,
+    RightArm,
+}
+
+impl DummyPart {
+    fn middle(&self) -> [f32; 3] {
+        std::array::from_fn(|k| (self.low[k] + self.high[k]) / 2.0)
+    }
+
+    /// How far `p` is from the box (0 inside).
+    fn gap(&self, p: [f32; 3]) -> f32 {
+        dist(p, std::array::from_fn(|k| p[k].clamp(self.low[k], self.high[k])))
+    }
+}
+
+/// Which parts of a dummy a blast hits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Aim {
+    /// Any; of several the first in the level's order (every part hurt alike).
+    Any,
+    /// Any, the torso and head before arms and legs, which a METEOR hurts less.
+    Vitals,
+    /// The torso and head only: native leaves arms and legs out for the damage
+    /// types `stun` and `arc` (0x00cb61d0).
+    TorsoAndHead,
+}
+
+/// The lobby combat room's dummies (codes 0x0b..=0x17) and a match's war
+/// rooms' (0..=11), from the game's levels (`tools/gen_dummies.py`).
+fn dummies(war_room: bool) -> &'static [Dummy] {
+    static ALL: OnceLock<[Vec<Dummy>; 2]> = OnceLock::new();
+    &ALL.get_or_init(|| {
+        let mut all = [Vec::new(), Vec::new()];
+        for line in include_str!("data/dummies.txt").lines().filter(|l| !l.starts_with('#')) {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            let c: Vec<f32> = f[3..].iter().map(|x| x.parse().expect("a number")).collect();
+            let (code, part): (u32, usize) = (f[1].parse().expect("slot"), f[2].parse().expect("part"));
+            let limb = match part {
+                0..=2 => Limb::LeftArm,
+                3..=5 => Limb::LeftLeg,
+                8 => Limb::Head,
+                9..=11 => Limb::RightLeg,
+                12..=14 => Limb::RightArm,
+                _ => Limb::Torso,
+            };
+            let list: &mut Vec<Dummy> = &mut all[usize::from(f[0] == "war_room")];
+            if part == 0 {
+                list.push(Dummy { code, parts: Vec::new() });
+            }
+            list.last_mut().expect("part 0 first").parts.push(DummyPart { low: [c[0], c[1], c[2]], high: [c[3], c[4], c[5]], limb });
+        }
+        all
+    })[usize::from(war_room)]
+}
 /// The lobby's damageables are eleven barriers, then the dummies; only the
 /// dummies can be punched or stunned: dummy 0x0b is punchable 0, and 0x17 the
 /// 0x0c native's stuns on it name.
 const DUMMY_PUNCHABLE: u32 = 0x0b;
-/// A dummy part's size: a blast reaches it this much further, and a METEOR's
-/// falloff is measured from its surface (native: 40 at 1.17 m from the part,
-/// 20 at 1.75 m, halfway down its 1.0-1.75 m falloff).
+/// A dummy's distance from a blast is given this far short of the part's
+/// middle, as a player's is to their body's surface.
 const DUMMY_PART_RADIUS: f32 = 0.375;
-/// A match's war rooms' twelve training dummies (the war room level's
-/// damageables, `0bef8d109eafa108`, pool slots 0..11): their bodies, 1.3 m over
-/// the actors' places (bullets hit them 1.2-1.4 m up), and their pool slot,
-/// which markers name (`[slot u32][1]`, in the war room's space).
-const WAR_ROOM_DUMMIES: &[[f32; 3]] = &[
-    [205.675, -9.571, -187.111],
-    [195.879, -6.424, -182.117],
-    [210.663, -9.635, -204.388],
-    [203.512, -9.565, -213.805],
-    [181.457, -13.832, -200.085],
-    [185.552, -7.452, -211.445],
-    [-168.535, -13.832, 199.912],
-    [-146.802, -9.694, 185.853],
-    [-139.36, -9.329, 195.551],
-    [-144.683, -9.479, 213.064],
-    [-164.103, -7.412, 188.919],
-    [-153.959, -6.095, 217.622],
-];
-const WAR_ROOM_DUMMY_RADIUS: f32 = 0.5;
 /// A hit code with this bit is a war room dummy's (its marker goes in the war
 /// room's space).
 const WAR_ROOM_CODE: u32 = 1 << 31;
@@ -1006,6 +1032,9 @@ pub struct Gear {
     mag_at: HashMap<[u8; 8], ([f32; 3], Instant)>,
     /// Until when each player is stunned: an explosion stuns nobody twice.
     stunned: HashMap<SocketAddr, Instant>,
+    /// The same for the training dummies, by code: until when, and how long
+    /// the last stun was (a punch's lasts as long as the one before it).
+    dummy_stunned: HashMap<u32, (Instant, Duration)>,
     /// ARC MINE stuns about to pass on (see `ArcChain`).
     chains: Vec<ArcChain>,
     /// Where each player's last reported thrown ordnance is, whichever it was
@@ -1151,6 +1180,7 @@ impl Gear {
             checks: super::checks::Checks::default(),
             mag_at: HashMap::new(),
             stunned: HashMap::new(),
+            dummy_stunned: HashMap::new(),
             chains: Vec::new(),
             thrown_at: HashMap::new(),
             thrown_seen: HashMap::new(),
@@ -1295,8 +1325,11 @@ impl Gear {
             ABILITY_COOLDOWN | PLAYER_RESPAWN => {
                 self.tac_running.remove(&from);
             }
-            SPAWN_MAGAZINE | DEPOSIT_MAGAZINE => {
+            SPAWN_MAGAZINE | DEPOSIT_MAGAZINE | COOLDOWN_REFUND_REQUEST => {
                 self.owed_refund.remove(&from);
+                if d.len() >= 8 {
+                    self.end_wait(arr8(d, 0));
+                }
             }
             MAGAZINE_STATE if d.len() == 24 => {
                 let state = arr8(d, 16);
@@ -1324,6 +1357,18 @@ impl Gear {
             }
             _ => {}
         }
+    }
+
+    /// A pouch's wait for its next ordnance is over, or will not come: native
+    /// has one timer per pouch, not one per throw (`CR15NetMagazinePouchCS`,
+    /// 0x00d86790). It ends with the refund, one the client asked for (another
+    /// ordnance chosen), or the ordnance put back, and an ordnance still out
+    /// when the pouch is full again starts none. Left to run, the old refund
+    /// recharged the next ordnance early (native Combustion 2026-11-16: an ARC
+    /// MINE taken out at 287.2 s, put back and taken out again at 293.3 s came
+    /// back at 318.3 s, 25 s after the second time only).
+    fn end_wait(&mut self, pouch: [u8; 8]) {
+        self.later.retain(|(_, _, o)| !(matches!(o.ty, COOLDOWN_ACTIVE | COOLDOWN_REFUND) && o.body.get(..8) == Some(pouch.as_slice())));
     }
 
     /// Recharges the server owes and never sent: an ordnance whose
@@ -1505,6 +1550,11 @@ impl Gear {
     /// stunned.
     fn stun_out(&mut self, space: &[u8; 8], hit: &Hit, secs: f32, by: SocketAddr, now: Instant) -> Option<Out> {
         let Some(who) = hit.3 else {
+            if self.dummy_stunned.get(&hit.4).is_some_and(|(t, _)| *t > now) {
+                return None;
+            }
+            let lasts = Duration::from_secs_f32(secs.clamp(0.0, 60.0));
+            self.dummy_stunned.insert(hit.4, (now + lasts, lasts));
             let (space, slot) = if hit.4 & WAR_ROOM_CODE != 0 { (&WAR_ROOM_SPACE, hit.4 & !WAR_ROOM_CODE) } else { (space, hit.4.saturating_sub(DUMMY_PUNCHABLE)) };
             return Some(out(To::All, STUN_MSG, &[space.as_slice(), &u64::from(slot).to_le_bytes()].concat()));
         };
@@ -1646,6 +1696,8 @@ impl Gear {
         self.thrown_seen.remove(&who);
         self.spawned_at.remove(&who);
         self.owed_refund.remove(&who);
+        // The next player in this slot has the same pouch: not this one's refund.
+        self.later.retain(|(_, from, o)| *from != who || !matches!(o.ty, COOLDOWN_ACTIVE | COOLDOWN_REFUND));
         self.tac_running.remove(&who);
         let mags = &self.mags;
         self.mag_at.retain(|k, _| mags.get(k).is_some_and(|m| m.thrower != who));
@@ -1705,22 +1757,31 @@ impl Gear {
             .fold((0.0, "torso"), |best, x| if x.0 > best.0 { x } else { best })
     }
 
+    /// `table`'s multiplier for the part of dummy `code` whose middle is `at`.
+    fn dummy_part_mult(&self, code: u32, at: [f32; 3], table: &str) -> f32 {
+        let limb = dummies(self.in_match).iter().find(|d| d.code == code & !WAR_ROOM_CODE).and_then(|d| d.parts.iter().find(|p| p.middle() == at)).map_or(Limb::Torso, |p| p.limb);
+        let part = match limb {
+            Limb::Torso => "torso",
+            Limb::Head => "head",
+            Limb::LeftArm | Limb::RightArm => "arm",
+            Limb::LeftLeg | Limb::RightLeg => "leg",
+        };
+        let w = if self.in_match { combat_weapons() } else { weapons() };
+        w.pointer(&format!("/damage_table/{table}/{part}")).and_then(Value::as_f64).unwrap_or(1.0) as f32
+    }
+
     /// Everything an explosion at `at` from `by` reaches: (victim id, reported position, distance, player).
     /// Each player where their game last put them: native's server never
     /// rewinds anyone (`CR15NetExplosionCS`), nor moves a body on from its
     /// newest state.
     fn victims(&self, at: [f32; 3], radius: f32, by: Option<SocketAddr>) -> Vec<Hit> {
-        self.victims_reach(at, radius, by, false, BODY_RADIUS)
+        self.victims_reach(at, radius, by, false, BODY_RADIUS, Aim::TorsoAndHead)
     }
 
-    /// `victims`; with `through_walls` (the DOT FIELD, the one effect that
+    /// `victims`; a player is reached `body` beyond `radius`, a dummy where
+    /// `aim` says. With `through_walls` (the DOT FIELD, the one effect that
     /// reaches through walls) only a standing ENERGY BARRIER shields.
-    fn victims_in(&self, at: [f32; 3], radius: f32, by: Option<SocketAddr>, through_walls: bool) -> Vec<Hit> {
-        self.victims_reach(at, radius, by, through_walls, BODY_RADIUS)
-    }
-
-    /// `victims_in`; a player is reached `body` beyond `radius`.
-    fn victims_reach(&self, at: [f32; 3], radius: f32, by: Option<SocketAddr>, through_walls: bool, body: f32) -> Vec<Hit> {
+    fn victims_reach(&self, at: [f32; 3], radius: f32, by: Option<SocketAddr>, through_walls: bool, body: f32, aim: Aim) -> Vec<Hit> {
         let mut v = Vec::new();
         for (a, (slot, p)) in &self.bodies {
             // Only players in the combat area can be hit (no stun or damage in the lobby).
@@ -1734,23 +1795,28 @@ impl Gear {
                 v.push((self.id_of(a, *slot), [p[0], p[1] - BODY_DROP, p[2]], d, Some(*a), PLAYER_CODE));
             }
         }
-        // The lobby's training dummies (none in a match).
-        // Each is hit at its nearest part in sight (native tries every one); the distance is to the part's surface.
-        for (parts, code) in DUMMIES.iter().filter(|_| !self.in_match) {
-            let near = parts
-                .iter()
-                .map(|p| (*p, dist(at, *p)))
-                .filter(|(p, d)| *d <= radius + DUMMY_PART_RADIUS && !self.blocked_in(at, *p, through_walls))
-                .min_by(|a, b| a.1.total_cmp(&b.1));
-            if let Some((p, d)) = near {
-                v.push((NO_PLAYER, p, (d - DUMMY_PART_RADIUS).max(0.0), None, *code));
+        // The training dummies: the lobby's, or a match's war rooms'. Native
+        // (0x001992d0): a part is hit when the blast touches its box and sees
+        // its middle; of one limb's parts the nearest counts, of the limbs the
+        // one hurt most, the first in the level's order if they are alike.
+        for dummy in dummies(self.in_match) {
+            let mut best: Option<(Limb, [f32; 3], f32)> = None;
+            for part in &dummy.parts {
+                let vital = matches!(part.limb, Limb::Torso | Limb::Head);
+                if (aim == Aim::TorsoAndHead && !vital) || part.gap(at) > radius {
+                    continue;
+                }
+                let (middle, better) = (part.middle(), |b: &(Limb, [f32; 3], f32), d: f32| {
+                    if b.0 == part.limb { d < b.2 } else { aim == Aim::Vitals && vital && !matches!(b.0, Limb::Torso | Limb::Head) }
+                });
+                let d = dist(at, middle);
+                if best.as_ref().is_none_or(|b| better(b, d)) && !self.blocked_in(at, middle, through_walls) {
+                    best = Some((part.limb, middle, d));
+                }
             }
-        }
-        // A match's war room dummies.
-        for (i, p) in WAR_ROOM_DUMMIES.iter().enumerate().filter(|_| self.in_match) {
-            let d = dist(at, *p);
-            if d <= radius + WAR_ROOM_DUMMY_RADIUS && !self.blocked_in(at, *p, through_walls) {
-                v.push((NO_PLAYER, *p, (d - WAR_ROOM_DUMMY_RADIUS).max(0.0), None, WAR_ROOM_CODE | i as u32));
+            if let Some((_, middle, d)) = best {
+                let code = if self.in_match { WAR_ROOM_CODE | dummy.code } else { dummy.code };
+                v.push((NO_PLAYER, middle, (d - DUMMY_PART_RADIUS).max(0.0), None, code));
             }
         }
         v
@@ -2416,7 +2482,7 @@ impl Gear {
     /// A player is reached `body` beyond `radius`.
     fn explode_on(&self, kind: [u8; 8], id: [u8; 8], at: [f32; 3], radius: f32, by: SocketAddr, body: f32) -> (Vec<Out>, Vec<Hit>) {
         let space = self.space;
-        let hits = self.victims_reach(at, radius, Some(by), false, body);
+        let hits = self.victims_reach(at, radius, Some(by), false, body, if kind == EX_ROCKET { Aim::Vitals } else { Aim::Any });
         debug!(kind = %hex8(kind), x = at[0], y = at[1], z = at[2], radius, hits = hits.len(), "explosion");
         if hits.is_empty() {
             let b = [space.as_slice(), &kind, &id].concat();
@@ -2541,7 +2607,16 @@ impl Gear {
         match ty {
             // A dummy the sender's game stunned (a punch): to the others, as
             // it came. Dropped here, only the puncher saw it stunned.
-            STUN_MSG => vec![out(To::Others, ty, d)],
+            STUN_MSG => {
+                if d.len() == 16 {
+                    let slot = u32::from_le_bytes(d[8..12].try_into().expect("4")) & 0xffff;
+                    let code = if d[..8] == WAR_ROOM_SPACE { WAR_ROOM_CODE | slot } else { slot + DUMMY_PUNCHABLE };
+                    if let Some(s) = self.dummy_stunned.get_mut(&code) {
+                        s.0 = now + s.1;
+                    }
+                }
+                vec![out(To::Others, ty, d)]
+            }
             _ if PASSED_ON.contains(&ty) => vec![out(To::Others, ty, d)],
             INPUT_PULL_PIN => vec![out(To::All, REPLICATE_PULL_PIN, d)],
             COOLDOWN_REFUND_REQUEST if d.len() == 16 => vec![out(To::Others, COOLDOWN_REFUND, d)],
@@ -2734,7 +2809,7 @@ impl Gear {
                     return v;
                 }
                 let index = u32::from(u16::from_le_bytes([target[0], target[1]]));
-                let dummy = !self.in_match && DUMMIES.iter().any(|(_, c)| *c == index);
+                let dummy = !self.in_match && dummies(false).iter().any(|d| d.code == index);
                 if target[4..8] == HANDLE_KIND && !dummy {
                     // The level's barriers, or a sublevel's (Fission's climax).
                     let known = self.barrier_in(&d[40..44], target);
@@ -2870,6 +2945,10 @@ impl Gear {
                                 wp("scout_aoe", "min_explosion_damage", 1.0)
                             }
                         }
+                        // A METEOR: the whole 40, by the part it hit, however far
+                        // off (native: 40.0 at 1.17 m from a chest, exactly
+                        // 20.0 at 1.75 m from a leg).
+                        None if kind == EX_ROCKET => damage(0.0) * self.dummy_part_mult(code, pos, table),
                         _ => damage(dd),
                     };
                     let amount = base * if own { own_scale } else { 1.0 };
@@ -2944,7 +3023,7 @@ impl Gear {
                         // the DET's last position report, how old it is, and
                         // whether it came after the DET was spawned (else the
                         // position is an earlier throw's).
-                        let nearest = DUMMIES.iter().filter(|_| !self.in_match).flat_map(|(ps, _)| ps.iter()).map(|p| dist(at, *p)).fold(f32::INFINITY, f32::min);
+                        let nearest = dummies(self.in_match).iter().flat_map(|d| &d.parts).map(|p| p.gap(at)).fold(f32::INFINITY, f32::min);
                         debug!(
                             %thrower,
                             own_reports = self.mag_at.contains_key(&id),
@@ -3195,7 +3274,7 @@ impl Gear {
             // Walls and barriers in the way shield (`victims`).
             let at = n.at;
             let hits: Vec<Hit> = self
-                .victims(at, (radius - BODY_RADIUS).max(0.0), Some(n.thrower))
+                .victims_reach(at, radius, Some(n.thrower), false, 0.0, Aim::Any)
                 .into_iter()
                 .filter(|h| h.3.is_none_or(|a| self.alive(a) && !self.immune(&a, "stun_imm")))
                 .collect();
@@ -3675,15 +3754,14 @@ impl Gear {
             while f.next <= now && f.next < f.until {
                 f.next += f.every;
                 // A DOT FIELD reaches exactly its radius (to the body's line, no
-                // body width added: the field players are shown is that size).
-                // A STUN FIELD grows to its full size (`stun_reach`), measured the same way.
-                let grown = stun_reach(f.next.saturating_duration_since(f.start));
-                let reach = if f.kind == EX_DOT { (f.radius - BODY_RADIUS).max(0.0) } else { (grown + STUN_BODY_PAD - BODY_RADIUS).max(0.0) };
-                // The DOT FIELD reaches through walls; a STUN FIELD does not.
-                let mut hits = self.victims_in(f.at, reach, Some(f.thrower), f.kind == EX_DOT);
-                if f.kind != EX_DOT {
-                    hits.retain(|h| h.3.is_some() || dist(f.at, h.1) <= grown - STUN_DUMMY_SLACK);
-                }
+                // body width added: the field players are shown is that size),
+                // through walls. A STUN FIELD grows to its full size
+                // (`stun_reach`); walls stop it.
+                let hits = if f.kind == EX_DOT {
+                    self.victims_reach(f.at, f.radius, Some(f.thrower), true, 0.0, Aim::Any)
+                } else {
+                    self.victims_reach(f.at, stun_reach(f.next.saturating_duration_since(f.start)), Some(f.thrower), false, STUN_BODY_PAD, Aim::TorsoAndHead)
+                };
                 if f.kind == EX_DOT {
                     let tick = weapons().pointer("/grenade_properties/dot/damage_per_tick").and_then(Value::as_f64).unwrap_or(4.0) as f32;
                     for (victim, pos, _, who, code) in &hits {
@@ -3892,22 +3970,21 @@ fn ordnance_health(item: [u8; 8]) -> f32 {
 }
 
 /// A STUN FIELD's radius `t` after it went off (`grenade_properties.stun`):
-/// growing to `target_aoe_radius` (1 m) over `growth_time` (0.5 s), eased out
-/// by `growth_exponent` (3: fast first, then slowing). Native (social lobby
-/// 2026-12-08, a rolling field): a player 0.85-0.98 m off in its first 0.2 s
-/// and 1.19 m off at 0.58 s was left alone, then stunned at 1.16 m at 0.60 s;
-/// (2026-11-16) a dummy 0.99 m off at 0.41 s was not hit, at 0.92 m it was.
+/// growing to `target_aoe_radius` (1 m) over `growth_time` (0.5 s) by
+/// `growth_exponent` (3: slowly first, then fast). Native (social lobby
+/// 2026-11-16): one rolling at a dummy, 0.68 m from its chest at 0.437 s and
+/// 0.61 m at 0.459 s, stunned it at 0.449 s; growing fast first it would have
+/// at 0.35 s. (2026-12-08) A player 0.85-0.98 m off in its first 0.2 s and
+/// 1.19 m off at 0.58 s was left alone, then stunned at 1.16 m at 0.60 s.
 fn stun_reach(t: Duration) -> f32 {
     let g = |k: &str, def: f64| weapons().pointer(&format!("/grenade_properties/stun/{k}")).and_then(Value::as_f64).unwrap_or(def) as f32;
     let (full, grow, exp) = (g("target_aoe_radius", 1.0), g("growth_time", 0.5).max(0.0), g("growth_exponent", 3.0).max(0.01));
     let p = if grow <= 0.0 { 1.0 } else { (t.as_secs_f32() / grow).clamp(0.0, 1.0) };
-    full * (1.0 - (1.0 - p).powf(exp))
+    full * p.powf(exp)
 }
 /// A STUN FIELD reaches a player this far past its radius, measured to the
 /// body's line (`body_dist`): native stunned at 1.16 m, not at 1.19 m.
 const STUN_BODY_PAD: f32 = 0.175;
-/// And a dummy part this far inside it (native: hit at 0.92 m, not at 0.99 m).
-const STUN_DUMMY_SLACK: f32 = 0.05;
 
 /// UMBRAL VEIL's stand-in for games without EchoCombat: a DETONATOR puff this often.
 const VEIL_PUFF_EVERY: Duration = Duration::from_secs(2);
@@ -4416,11 +4493,19 @@ mod tests {
         assert_eq!(unhex("a45180dac9c72de3"), gun("scout").to_vec(), "COMET symbol");
     }
 
+    /// Native's bytes, but the place at `at` may differ in its last bits: a
+    /// part's middle is worked out from the level's shapes (0.001 mm).
+    fn same_but_for_rounding(ours: &[u8], native: &[u8], at: usize) {
+        assert_eq!((&ours[..at], &ours[at + 12..]), (&native[..at], &native[at + 12..]));
+        let off = dist(f3(ours, at), f3(native, at));
+        assert!(off < 0.00001, "{off} m off");
+    }
+
     #[test]
     fn meteor_on_the_dummy_matches_native() {
         let v = Gear::new().on_message(addr(), ACTIVATE_EXPLOSION, &explosion([43.83, 1.195, -25.31]), Instant::now());
-        assert_eq!(v[1].body, unhex("26452bfcf77799cbdc354e7e5c3d0ab3eccc2f420ac68f3f8863cbc100000000ffffffffffffffff060404dd10903ea0"));
-        assert_eq!(v[0].body, unhex("26452bfcf77799cb8da7eb67bd590f1100002042eccc2f420ac68f3f8863cbc11700000001000000"));
+        same_but_for_rounding(&v[1].body, &unhex("26452bfcf77799cbdc354e7e5c3d0ab3eccc2f420ac68f3f8863cbc100000000ffffffffffffffff060404dd10903ea0"), 16);
+        same_but_for_rounding(&v[0].body, &unhex("26452bfcf77799cb8da7eb67bd590f1100002042eccc2f420ac68f3f8863cbc11700000001000000"), 20);
     }
 
     #[test]
@@ -5690,7 +5775,7 @@ mod tests {
     /// one and stuns it, and a DETONATOR's blast reaches them.
     #[test]
     fn war_room_dummies_take_every_field_mine_and_blast() {
-        let d = WAR_ROOM_DUMMIES[0];
+        let d = dummies(true)[0].parts[6].middle();
         let near = [d[0] + 0.6, d[1], d[2]];
         let dummy_stuns = |v: &[(SocketAddr, Out)]| v.iter().filter(|(_, o)| o.ty == STUN_MSG).count();
         for kind in [EX_STUN, EX_DOT] {
@@ -5706,15 +5791,6 @@ mod tests {
             } else {
                 assert!(v.iter().any(|(_, o)| o.ty == TRACKED_DAMAGE), "dot damage marker");
             }
-        }
-        // Two lobby dummies in one STUN FIELD: both stunned.
-        let (mut g, me, _them, t0) = two_in_the_area();
-        let (a, b) = (DUMMIES[1].0[0], DUMMIES[2].0[0]);
-        let mid = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, (a[2] + b[2]) / 2.0];
-        if dist(a, mid) < 0.9 {
-            g.thrown_at.insert(me, mid);
-            g.fields.push(Field { kind: EX_STUN, mag: [0; 8], at: mid, thrower: me, until: t0 + Duration::from_secs(6), next: t0, every: Duration::from_millis(250), radius: stun_reach(Duration::MAX), start: t0, hit: Vec::new(), moved: t0, tracked: true });
-            assert_eq!(dummy_stuns(&g.due(t0 + Duration::from_secs(3))), 2);
         }
         // An ARC MINE by a war room dummy, nobody else near.
         let (mut g, me, them, t0) = two_in_the_area();
@@ -5942,15 +6018,14 @@ mod tests {
         assert!(g.neutrons.is_empty(), "too far apart");
     }
 
-    /// STUN FIELD: nothing when it goes off, 1 m from 0.5 s on, eased out
+    /// STUN FIELD: nothing when it goes off, 1 m from 0.5 s on, slowly first
     /// (native's: a player 1.19 m off at 0.58 s left alone, 1.16 m at 0.60 s stunned).
     #[test]
     fn stun_field_grows_to_its_settings_size() {
         assert!(stun_reach(Duration::ZERO).abs() < 0.01);
         let early = stun_reach(Duration::from_millis(183)) + STUN_BODY_PAD;
         assert!(early < 0.98, "{early}");
-        let mid = stun_reach(Duration::from_millis(250));
-        assert!(mid > 0.8 && mid < 1.0, "{mid}");
+        assert!((stun_reach(Duration::from_millis(250)) - 0.125).abs() < 0.01);
         assert!((stun_reach(Duration::from_secs(1)) - 1.0).abs() < 0.01);
         assert!((stun_reach(Duration::MAX) - 1.0).abs() < 0.01);
         let full = stun_reach(Duration::from_millis(600)) + STUN_BODY_PAD;
@@ -5985,7 +6060,7 @@ mod tests {
     #[test]
     fn a_stun_names_the_dummy_it_is_on() {
         let (mut g, me, _, t0) = two_in_the_area();
-        let mut slots: Vec<u32> = DUMMIES.iter().map(|d| d.1 - DUMMY_PUNCHABLE).collect();
+        let mut slots: Vec<u32> = dummies(false).iter().map(|d| d.code - DUMMY_PUNCHABLE).collect();
         slots.sort_unstable();
         assert_eq!(slots, (0..13).collect::<Vec<_>>());
         let mut stun = |code: u32| {
@@ -5996,6 +6071,149 @@ mod tests {
         assert_eq!(stun(0x0b), unhex("26452bfcf77799cb0000000000000000"));
         assert_eq!(stun(WAR_ROOM_CODE), unhex("0bef8d109eafa1080000000000000000"));
         assert_eq!(stun(WAR_ROOM_CODE | 11), unhex("0bef8d109eafa1080b00000000000000"));
+    }
+
+    /// The dummies' parts are the game's own: every point native reported on
+    /// one is the middle of one of their boxes.
+    #[test]
+    fn dummies_stand_where_native_hits_them() {
+        assert_eq!((dummies(false).len(), dummies(true).len()), (13, 12));
+        assert!(dummies(false).iter().chain(dummies(true)).all(|d| d.parts.len() == 16));
+        for (war_room, code, at) in [
+            (false, 0x17, "eccc2f420ac68f3f8863cbc1"),
+            (false, 0x17, "5c9c304266c29c3f744dc9c1"),
+            (false, 0x0d, "450a5f429c79a33ff30e9dc0"),
+            (false, 0x0d, "e47e5f422fdafe3fdf1cb3c0"),
+            (true, 0, "ba714d43e8361ac198c43bc3"),
+        ] {
+            let at = f3(&unhex(at), 0);
+            let dummy = dummies(war_room).iter().find(|d| d.code == code).expect("code");
+            let off = dummy.parts.iter().map(|p| dist(p.middle(), at)).fold(f32::INFINITY, f32::min);
+            assert!(off < 0.001, "{code:#x}: {off}");
+        }
+    }
+
+    /// Native's METEORs on dummy 0x0d (2026-11-16 and 2026-12-08): 20 on a
+    /// leg at the edge of the blast, 40 on its body, near or far.
+    #[test]
+    fn meteor_damage_on_a_dummy_goes_by_the_part() {
+        let chest = dummies(false).iter().find(|d| d.code == 0x0d).expect("0x0d").parts[15];
+        let leg = dummies(false).iter().find(|d| d.code == 0x0d).expect("0x0d").parts[5];
+        // Straight down from the foot, and straight out from the chest.
+        let under = [leg.middle()[0], leg.low[1] - 1.6, leg.middle()[2]];
+        let above = [chest.middle()[0], chest.high[1] + 1.0, chest.middle()[2]];
+        for (at, want) in [(under, 20.0), (above, 40.0)] {
+            let v = Gear::new().on_message(addr(), ACTIVATE_EXPLOSION, &explosion(at), Instant::now());
+            let m = v.iter().find(|o| o.ty == TRACKED_DAMAGE && o.body[32..36] == 0x0du32.to_le_bytes()).expect("marker");
+            assert_eq!(f32_at(&m.body, 16), want);
+        }
+    }
+
+    /// Native's lobby STUN FIELD of 2026-11-16, 83.173 s: its grenade's path
+    /// as recorded, past the dummy by the entrance, stunned at 83.622 s on the
+    /// chest. Then never again, though it stays in the field.
+    #[test]
+    fn a_rolling_stun_field_stuns_a_dummy_when_native_did() {
+        let (mut g, me, _, t0) = two_in_the_area();
+        let (from, to) = ([41.92f32, 1.19, -24.33], [43.34f32, 1.29, -25.24]);
+        g.fields.push(Field { kind: EX_STUN, mag: [7; 8], at: from, thrower: me, until: t0 + Duration::from_secs(6), next: t0, every: Duration::from_millis(8), radius: stun_reach(Duration::MAX), start: t0, hit: Vec::new(), moved: t0, tracked: true });
+        let mut stuns = Vec::new();
+        for ms in 0..1500u64 {
+            let k = ((ms as f32 + 8.0) / 534.0).min(1.0);
+            g.mag_at.insert([7; 8], (std::array::from_fn(|i| from[i] + (to[i] - from[i]) * k), t0));
+            for (_, o) in g.due(t0 + Duration::from_millis(ms)) {
+                if o.ty == EXPLOSION_PLAYER_DAMAGE && o.body[32..40] == NO_PLAYER {
+                    assert!(dist(f3(&o.body, 16), f3(&unhex("eccc2f420ac68f3f8863cbc1"), 0)) < 0.00001, "the chest");
+                } else if o.ty == STUN_MSG {
+                    stuns.push(ms);
+                }
+            }
+        }
+        assert_eq!(stuns.len(), 1, "{stuns:?}");
+        assert!((434..=464).contains(&stuns[0]), "{stuns:?}");
+    }
+
+    /// A STUN FIELD at a dummy's hand does nothing to it (native leaves arms
+    /// and legs out), a DOT FIELD there hurts it; the first limb in the
+    /// level's order is the one named.
+    #[test]
+    fn a_stun_field_needs_the_torso_or_head() {
+        let (g, me, _, _) = two_in_the_area();
+        let dummy = dummies(false).iter().find(|d| d.code == 0x17).expect("0x17");
+        let hand = dummy.parts[2].middle();
+        let on = |r: f32, aim: Aim| g.victims_reach(hand, r, Some(me), true, 0.0, aim).into_iter().find(|h| h.3.is_none() && h.4 == 0x17).map(|h| h.1);
+        assert_eq!(on(0.2, Aim::TorsoAndHead), None);
+        assert_eq!(on(0.2, Aim::Any), Some(hand));
+        assert_eq!(on(0.2, Aim::Vitals), Some(hand), "nothing better in reach");
+        // The right arm and the chest in reach too: still the left arm.
+        assert_eq!(on(2.5, Aim::Any), Some(hand));
+        assert!(on(2.5, Aim::Vitals).is_some_and(|p| p != hand));
+        assert!(on(2.5, Aim::TorsoAndHead).is_some_and(|p| p != hand));
+    }
+
+    /// A dummy already stunned is not stunned again until it is over
+    /// (native: `Blast::stun`), whoever stuns it, a punch included.
+    #[test]
+    fn a_stunned_dummy_is_not_stunned_again() {
+        let (mut g, me, them, t0) = two_in_the_area();
+        let space = g.space;
+        let hit = |code| (NO_PLAYER, [0.0; 3], 0.0, None, code);
+        let s = Duration::from_secs_f32;
+        assert!(g.stun_out(&space, &hit(0x0b), 1.75, me, t0).is_some());
+        assert!(g.stun_out(&space, &hit(0x0b), 1.75, them, t0 + s(1.7)).is_none());
+        assert!(g.stun_out(&space, &hit(0x0c), 1.75, me, t0 + s(1.7)).is_some(), "another dummy");
+        assert!(g.stun_out(&space, &hit(0x0b), 1.75, me, t0 + s(1.8)).is_some());
+        let punched = t0 + s(4.0);
+        g.on_message(me, STUN_MSG, &unhex("26452bfcf77799cb0000000000000000"), punched);
+        assert!(g.stun_out(&space, &hit(0x0b), 1.75, them, punched + s(1.0)).is_none());
+        assert!(g.stun_out(&space, &hit(0x0b), 1.75, them, punched + s(1.8)).is_some());
+    }
+
+    /// One wait per pouch, as native: an earlier ordnance's refund does not
+    /// recharge the next one early, whether the first was put back, changed
+    /// for another, still out, or somebody else's who had the slot.
+    #[test]
+    fn an_earlier_ordnance_does_not_recharge_the_next_one() {
+        let pouch = "f134d5099974113f";
+        let spawn = |g: &mut Gear, who, item: [u8; 8], mag: &str, t| g.on_message(who, SPAWN_MAGAZINE, &[unhex(&format!("{pouch}01000000211e8241da8ec03faea66dc1")).as_slice(), &item, &unhex(mag)].concat(), t);
+        let throw = |g: &mut Gear, who, mag: &str, t| g.on_message(who, MAGAZINE_STATE, &unhex(&format!("26452bfcf77799cb{mag}a9509fd4dfc72de3")), t);
+        let s = Duration::from_secs_f32;
+        // Refunds from 0 to 100 s, in tenths.
+        let refunds = |g: &mut Gear, t0: Instant, from: u32| -> Vec<u32> {
+            (from..1000).filter(|i| g.due(t0 + s(*i as f32 / 10.0)).iter().any(|(_, o)| o.ty == COOLDOWN_REFUND)).collect()
+        };
+        let (a, b) = ("658d84f5712baa05", "05f47928f5f6ff2b");
+        // Native Combustion, 287.18 s on: 25 s after the second time out.
+        let (mut g, me, _, t0) = two_in_the_area();
+        spawn(&mut g, me, ITEM_ARC, a, t0);
+        g.on_message(me, DEPOSIT_MAGAZINE, &unhex(&format!("{pouch}{a}")), t0 + s(4.4));
+        spawn(&mut g, me, ITEM_ARC, b, t0 + s(6.1));
+        assert_eq!(refunds(&mut g, t0, 61), vec![311]);
+        // A DETONATOR used, then a STUN FIELD chosen at a station and thrown
+        // 10 s later: 6 s of field and its own 35 s, not the DETONATOR's.
+        let (mut g, me, _, t0) = two_in_the_area();
+        spawn(&mut g, me, ITEM_DET, a, t0);
+        throw(&mut g, me, a, t0);
+        g.due(t0 + s(1.0));
+        g.on_message(me, COOLDOWN_REFUND_REQUEST, &unhex(&format!("{pouch}58c51a933fe33556")), t0 + s(5.0));
+        spawn(&mut g, me, ITEM_STUN, b, t0 + s(9.0));
+        throw(&mut g, me, b, t0 + s(10.0));
+        assert_eq!(refunds(&mut g, t0, 100), vec![510]);
+        // Changed while the first still rolls: its end starts no wait.
+        let (mut g, me, _, t0) = two_in_the_area();
+        spawn(&mut g, me, ITEM_STUN, a, t0);
+        throw(&mut g, me, a, t0);
+        g.on_message(me, COOLDOWN_REFUND_REQUEST, &unhex(&format!("{pouch}58c51a933fe33556")), t0 + s(2.0));
+        assert!((20..1000).all(|i| g.due(t0 + s(i as f32 / 10.0)).iter().all(|(_, o)| o.ty != COOLDOWN_ACTIVE && o.ty != COOLDOWN_REFUND)));
+        // Its owner left: whoever takes the slot next has the same pouch.
+        let (mut g, me, them, t0) = two_in_the_area();
+        spawn(&mut g, me, ITEM_DET, a, t0);
+        throw(&mut g, me, a, t0);
+        g.due(t0 + s(1.0));
+        g.forget(me);
+        spawn(&mut g, them, ITEM_STUN, b, t0 + s(19.0));
+        throw(&mut g, them, b, t0 + s(20.0));
+        assert_eq!(refunds(&mut g, t0, 200), vec![610]);
     }
 
     /// A dummy a player's game stunned: to the others as it came, as native.

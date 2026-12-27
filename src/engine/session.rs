@@ -557,7 +557,7 @@ const JOIN_ROSTER_MAX: usize = 9;
 /// scripts then start in a frame of their own, as for a player joining later.
 const REVEAL_AFTER_SPAWN: Duration = Duration::from_millis(500);
 const REVEAL_EVERY: Duration = Duration::from_millis(150);
-/// A game that never spawns (a spectator's sends no equipment update) counts
+/// A game that watches and sends no equipment update (some do) counts
 /// as in the match this long after it confirmed the match's vars, the last
 /// thing a game waits for on its loading screen (it is in under a second on).
 const REVEAL_LOADED_WAIT: Duration = Duration::from_secs(4);
@@ -604,10 +604,15 @@ impl Peer {
     /// its own first equipment update (its spawn); they start 50-150 ms
     /// after. Ours sent them from the join, before its own body existed, and
     /// a late joiner's client then let it stun and block anywhere in the
-    /// lobby and during arena goals. A client that never sends one (a
-    /// spectator, if any) gets them after `SPAWN_WAIT_MAX`.
+    /// lobby and during arena goals. A client that never sends one gets them
+    /// after `SPAWN_WAIT_MAX`; one watching, `REVEAL_LOADED_WAIT` after it
+    /// confirmed the match's vars (native 2026-11-19: 3-4 s after it joined;
+    /// ours could leave a spectator 45 s with nobody and no disc in place).
     fn spawned(&self) -> bool {
-        self.equipment.is_some() || self.joined_at.is_some_and(|t| t.elapsed() > SPAWN_WAIT_MAX)
+        let watching = matches!(self.team, TEAM_SPECTATOR | TEAM_MODERATOR);
+        self.equipment.is_some()
+            || (watching && self.loaded_at.is_some_and(|t| t.elapsed() >= REVEAL_LOADED_WAIT))
+            || self.joined_at.is_some_and(|t| t.elapsed() > SPAWN_WAIT_MAX)
     }
 
     /// Whether it is settled which lobby this player is in: their game said,
@@ -625,11 +630,9 @@ impl Peer {
     }
 
     /// Whether the game is in the match by now, its first frames in the
-    /// level behind it: a player's has spawned; one watching (it never
-    /// spawns) confirmed the match's vars `REVEAL_LOADED_WAIT` ago.
+    /// level behind it (see `spawned`).
     fn in_match(&self) -> bool {
-        let watching = matches!(self.team, TEAM_SPECTATOR | TEAM_MODERATOR);
-        self.spawned() || (watching && self.loaded_at.is_some_and(|t| t.elapsed() >= REVEAL_LOADED_WAIT))
+        self.spawned()
     }
 
     fn new(t: Transport) -> Self {
@@ -778,6 +781,14 @@ struct TouchEntry {
 impl TouchEntry {
     fn new(owner: u32, generation: u8) -> Self {
         Self { owner, generation, held: false, seen: owner, kept: false, since: 0, sent: 0, pos: [0.0; 3], held_at: 0 }
+    }
+
+    /// Nobody's since the session began. Native has an entry for every object
+    /// from its first frame; here it is made at the first request, and counted
+    /// from then, that request (what its player saw is always a little older)
+    /// was refused: every object took two grabs the first time.
+    fn untouched() -> Self {
+        Self { since: 1, ..Self::new(u32::MAX, 0) }
     }
 
     /// `SetOwner`: what the owner before sent is forgotten.
@@ -4242,7 +4253,7 @@ impl Session {
                 self.arena.park_disc();
             }
         }
-        self.touch.entry(key).or_insert(TouchEntry::new(u32::MAX, 0));
+        self.touch.entry(key).or_insert(TouchEntry::untouched());
         if self.arena_level {
             self.sync_disc_touch();
         }
@@ -4861,6 +4872,9 @@ impl Session {
         }
         if first {
             debug!(%from, "spawned: other players' bodies now sent to it");
+            if let Some(p) = self.peers.get(&from).filter(|p| matches!(p.team, TEAM_SPECTATOR | TEAM_MODERATOR)) {
+                info!(slot = ?p.slot, after = ?p.joined_at.map(|t| t.elapsed()), "a spectator's game sent its equipment");
+            }
         }
         // (Those it has not been told of yet: with their introduction.)
         let unseen = self.peers.get(&from).map(|p| p.unseen.clone()).unwrap_or_default();
@@ -7376,6 +7390,9 @@ impl Session {
             // The combat room's barriers: their vars follow them (native).
             let down = self.gear.barriers_down();
             self.props.set_barriers_down(&down);
+            if let Some(x) = self.xmas_props.as_mut() {
+                x.set_barriers_down(&down);
+            }
             // Versioned vars keep the baseline's high word; ours is the low one.
             self.props
                 .vars()
@@ -9797,6 +9814,7 @@ mod server_mute_tests {
             r[0x0c..0x10].copy_from_slice(&(i as u32).to_le_bytes());
             r[0x10..0x14].copy_from_slice(&u32::MAX.to_le_bytes());
             r[0x14..0x18].copy_from_slice(&12u32.to_le_bytes());
+            r[0x20] = 1; // seen: the server's first state
             r[0x28] = 1;
             let before = s.peers[&a[i]].t.queued_reliable.len();
             s.on_touch(a[i], &r);
@@ -9817,6 +9835,7 @@ mod server_mute_tests {
             r[8..12].copy_from_slice(&(i as u32).to_le_bytes());
             r[0x0c..0x10].copy_from_slice(&(i as u32).to_le_bytes());
             r[0x10..0x14].copy_from_slice(&u32::MAX.to_le_bytes());
+            r[0x20] = 1; // seen: the server's first state
             r[0x28] = 1;
             let before = s.peers[&a[i]].t.queued_reliable.len();
             s.on_touch(a[i], &r);
@@ -9940,6 +9959,7 @@ mod server_mute_tests {
             r[0x0c..0x10].copy_from_slice(&(i as u32).to_le_bytes());
             r[0x10..0x14].copy_from_slice(&believed.to_le_bytes());
             r[0x14..0x18].copy_from_slice(&3u32.to_le_bytes());
+            r[0x20] = 1; // seen: the server's first state
             s.on_touch(a[i], &r);
             s.peers[&a[i]].t.queued_reliable.last().unwrap().0 == TOUCH_GRANTED
         };
@@ -9979,6 +9999,53 @@ mod server_mute_tests {
         // Nor does a spectator get it.
         s.peers.get_mut(&a[1]).unwrap().team = TEAM_SPECTATOR;
         assert!(!ask(&mut s, 1, 0));
+    }
+
+    /// The first grab of an object since the session began, or since the
+    /// arena's objects were laid out anew, is granted: what the player saw is
+    /// always a little older than the frame it arrives in. (0.9.1 refused it:
+    /// every object took two grabs, and stood in its place and in the hand.)
+    #[test]
+    fn the_first_grab_of_anything_is_granted() {
+        use super::super::props::{self, FURY_SET, QC_SET};
+        const NOW: u64 = 90_000_000;
+        let ask = |s: &mut Session, from: SocketAddr, object: u32, entry: u32, stamp: u64| {
+            let seq = s.touch_seq.get(&(0, u64::from(object))).copied().unwrap_or(0) + 1;
+            let mut r = [0u8; 0x30];
+            r[0..4].copy_from_slice(&object.to_le_bytes());
+            r[4..6].copy_from_slice(&seq.to_le_bytes());
+            r[0x10..0x14].copy_from_slice(&u32::MAX.to_le_bytes());
+            r[0x14..0x18].copy_from_slice(&entry.to_le_bytes());
+            r[0x18..0x20].copy_from_slice(&[0xff; 8]);
+            r[0x20..0x28].copy_from_slice(&stamp.to_le_bytes());
+            s.on_touch(from, &r);
+            s.peers[&from].t.queued_reliable.last().unwrap().0 == TOUCH_GRANTED
+        };
+        let mut s = Session::new(SessionInfo { lobby: Uuid::nil(), mode: 0, level: msg::LEVEL_SOCIAL }, 1);
+        let a: SocketAddr = "10.0.0.1:1".parse().unwrap();
+        let mut p = joined_peer(Uuid::from_u128(1));
+        (p.slot, p.generation, p.equipment) = (Some(0), Some(0), Some(vec![1; 56]));
+        s.peers.insert(a, p);
+        s.slot_addr[0] = Some(a);
+        s.frame_us = NOW;
+        for (object, entry) in [(FURY_SET, 0), (FURY_SET, 4), (QC_SET, 1), (QC_SET, 3)] {
+            assert!(s.props.has(object));
+            assert!(ask(&mut s, a, object, entry, NOW - 60_000), "{object:08x}/{entry}");
+            // From then on the server sends no state of its own of it: in no
+            // game does it stand in its place too.
+            let sent = s.props.broadcast(0, 0).iter().filter(|b| b.1[4..8] == object.to_le_bytes()).flat_map(|b| props::records(&b.1)).any(|r| u32::from(props::entry_of(&r)) == entry);
+            assert!(!sent, "{object:08x}/{entry} still the server's");
+        }
+        // The arena's disc, at first and in the match after.
+        let (mut s, a) = arena_with(&[(0, TEAM_BLUE), (1, TEAM_ORANGE)]);
+        s.arena.private = true;
+        for _ in 0..2 {
+            s.frame_us += NOW;
+            s.touch.clear();
+            s.arena.park_disc();
+            let stamp = s.frame_us - 60_000;
+            assert!(ask(&mut s, a[0], msg::DISC_OBJECT_ID, 0, stamp));
+        }
     }
 
     /// The session's clock counts from the session, whatever the machine's
@@ -10071,6 +10138,31 @@ mod server_mute_tests {
         let rel = &s.peers[&b].t.queued_reliable;
         assert!(rel.iter().any(|m| m.0 == EQUIPMENT && m.1 == vec![2; 56]), "the others' gear again");
         assert!(!rel.iter().any(|m| m.0 == ENTRANT_DATA));
+    }
+
+    /// A spectator whose game sends no equipment gets everyone's places once
+    /// it has loaded the match, not 45 s after it joined.
+    #[test]
+    fn a_spectator_sees_everyone_in_place_once_loaded() {
+        let (mut s, a) = arena_with(&[(0, TEAM_BLUE), (1, TEAM_SPECTATOR), (2, TEAM_ORANGE)]);
+        for x in &a[1..] {
+            let p = s.peers.get_mut(x).unwrap();
+            p.equipment = None;
+            p.joined_at = Some(Instant::now());
+            p.loaded_at = None;
+        }
+        let sent = |s: &mut Session, to: SocketAddr| {
+            clear_queues(s, &a);
+            s.relay_mailbox(a[0], PLAYER_STATE, 5, &[0; 64]);
+            s.relay_mailbox(a[0], PHYSICS, 6, &[0; 64]);
+            s.peers[&to].t.queued_mailbox.len()
+        };
+        assert_eq!(sent(&mut s, a[1]), 0, "still loading");
+        for x in &a[1..] {
+            s.peers.get_mut(x).unwrap().loaded_at = Some(Instant::now() - REVEAL_LOADED_WAIT);
+        }
+        assert_eq!(sent(&mut s, a[1]), 2, "loaded");
+        assert_eq!(sent(&mut s, a[2]), 0, "a player's own spawn comes first, as native");
     }
 
     /// A player the backend lost plays on. Someone sent for their seat in a
@@ -10924,6 +11016,7 @@ mod server_mute_tests {
         r[8..12].copy_from_slice(&slot.to_le_bytes());
         r[0x0c..0x10].copy_from_slice(&new_owner.to_le_bytes());
         r[0x10..0x14].copy_from_slice(&believed.to_le_bytes());
+        r[0x20] = 1; // seen: the server's first state
         r[0x28] = u8::from(contact);
         s.on_touch(from, &r);
     }
