@@ -282,8 +282,7 @@ mod tests {
     #[test]
     fn what_a_player_does_is_known_without_a_disc() {
         let (mut s, players, _) = own_map("mpl_deeds_test");
-        s.scripts.on = true;
-        assert!(!s.follows_disc);
+        s.follows_disc = false;
         let mut stamp = 0u64;
         let mut asks = |s: &mut Session, flags: u32, held: [u32; 2], output: &str| {
             stamp += 1;

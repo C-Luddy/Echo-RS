@@ -343,7 +343,12 @@ mod tests {
     /// Guards the announcer's and the scoreboard's scripts: they wait for the disc to come where a goal gives other points.
     #[test]
     fn the_disc_says_when_it_counts_differently() {
-        let mut s = private_match("arena_script_zones");
+        // The arena's own zones: 8 m around a goal, and 250 m, which is everywhere else.
+        let mut s = match_with("arena_script_zones", "echo_arena_private", |json| {
+            for goal in json["places"]["goals"].as_array_mut().unwrap() {
+                goal["zones_from_m"] = json!([8, 250]);
+            }
+        });
         let changed = |s: &mut Session| {
             let disc = s.map.as_ref().unwrap().disc().unwrap();
             let told = s.told_to_scripts();

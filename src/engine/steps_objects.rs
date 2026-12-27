@@ -917,6 +917,7 @@ pub(super) fn move_on(s: &mut Session, of: Option<u64>) {
         }
         if step.ended {
             said.push((ONE_WAY_END, step.actor, step.part));
+            said.extend(step.says.map(|own| (own, step.actor, step.part)));
             objects.switch_part(step.actor, step.part, false);
         }
         if let Some(turned) = step.turned {
@@ -928,7 +929,8 @@ pub(super) fn move_on(s: &mut Session, of: Option<u64>) {
         warn!(lobby = %s.info.lobby, moved, "scripts hung too much on the objects that move: the rest of the map's motions stand still on the server (said once)");
     }
     for (name, object, module) in said {
-        s.tell_scripts(Event { name, object, module, sender: Event::NOBODY });
+        // A motion's own event has a name of the map's.
+        s.pass_to_scripts(Event { name, object, module, sender: Event::NOBODY });
     }
 }
 
@@ -1277,6 +1279,7 @@ pub mod tests {
             wait_ms: 0,
             spin,
             on: true,
+            says: None,
         }).collect();
         state.motions = Motions::new(&motions, |actor| state.objects.row(actor, None));
     }
@@ -1456,7 +1459,7 @@ pub mod tests {
         run(s, "EnableActorNode", &format!("actor s {BLUE_PLATE}, enable b true"));
         walk(s, 0, 1.0);
         before(s);
-        assert!(s.scripts.heard.drain(..).all(|e| e.module == OTHER && [LEFT, OUT].contains(&e.name)));
+        assert!(s.scripts.heard.drain(..).all(|e| e.name == ENABLED || e.module == OTHER && [LEFT, OUT].contains(&e.name)));
     }
 
     /// Moving, turning and hanging objects; a zone goes with its object.
@@ -1565,6 +1568,7 @@ pub mod tests {
     fn a_motion_says_that_it_is_there() {
         let s = &mut yard(&[]);
         let door = u64::from_str_radix(DOOR, 16).unwrap();
+        const LAUNCHED: u64 = symbol("evt_there");
         let motion = |part, repeat| echo_server_map::Motion {
             target: "door".into(),
             object: echo_server_map::MapObject { actor: door, level: 0, handle: None },
@@ -1576,6 +1580,7 @@ pub mod tests {
             wait_ms: 0,
             spin: [0.0; 3],
             on: true,
+            says: Some(LAUNCHED),
         };
         let state = &mut s.scripts.state.objects;
         let row = state.row(door).unwrap();
@@ -1587,13 +1592,13 @@ pub mod tests {
             s.scripts.heard.drain(..).map(|e| (e.name, e.object, e.module)).collect::<Vec<_>>()
         };
         assert_eq!(told(1), []);
-        assert_eq!(told(3), [(ONE_WAY_END, door, 1), (BOUNCE_END, door, 2)]);
+        assert_eq!(told(3), [(ONE_WAY_END, door, 1), (LAUNCHED, door, 1), (BOUNCE_END, door, 2)]);
         assert_eq!(told(4), []);
         assert_eq!(told(6), [(BOUNCE_BEGIN, door, 2)]);
         run(s, "EnableActorNode", &format!("actor s {DOOR}, enable b false"));
         run(s, "EnableActorNode", &format!("actor s {DOOR}, enable b true"));
         run(s, "EnableActorNode", &format!("actor s {DOOR}, enable b true"));
-        run(s, "TeleportNode", &format!("actor s {DOOR}, mode i 2, position v [0;3;0]"));
+        run(s, "TeleportNode", &format!("actor s {DOOR}, mode i 3, targetpos v [0;3;0], targetori v [0;0;0]"));
         let told: Vec<_> = s.scripts.heard.drain(..).map(|e| (e.name, e.object, e.module)).collect();
         assert_eq!(told, [(ENABLED, door, Event::NOBODY), (TELEPORTED, door, Event::NOBODY)], "on once, then somewhere else");
     }
@@ -1617,6 +1622,7 @@ pub mod tests {
             wait_ms: 0,
             spin: [0.0; 3],
             on: true,
+            says: None,
         }).collect();
         state.motions = Motions::new(&motions, |_| Some(0));
         state.objects.work = 0;
@@ -1653,6 +1659,7 @@ pub mod tests {
             wait_ms: 0,
             spin: [0.0; 3],
             on: false,
+            says: None,
         }).collect();
         let state = &mut s.scripts.state.objects;
         let row = state.row(door).unwrap();

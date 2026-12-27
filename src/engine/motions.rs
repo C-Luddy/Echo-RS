@@ -19,6 +19,8 @@ struct Motion {
     /// Parts of the way a second.
     pace: f64,
     repeat: Repeat,
+    /// Its own event for the end of a way that isn't repeated.
+    says: Option<u64>,
     wait: f64,
     axis: V3,
     /// Radians a second about `axis`.
@@ -78,6 +80,8 @@ pub struct Step {
     /// Where it is now, and how it turned.
     pub went: Option<(V3, objects::Turn)>,
     pub ended: bool,
+    /// The motion's own event for its end.
+    pub says: Option<u64>,
     pub turned: Option<Turned>,
 }
 
@@ -103,6 +107,7 @@ impl Motions {
                 way: way.map(|x| x as f32),
                 pace: m.speed_mps / way.iter().map(|x| x * x).sum::<f64>().sqrt(),
                 repeat: m.repeat,
+                says: m.says,
                 wait: f64::from(m.wait_ms) / 1000.0,
                 axis: spin,
                 turns: objects::dot(spin, spin).sqrt(),
@@ -190,7 +195,7 @@ impl Motions {
             }
             if went.is_some() || ended || turned.is_some() {
                 let went = went.map(|(at, angle)| (at, about(m.axis, angle)));
-                tell(Step { row: m.row.into(), actor: m.actor, part: m.part, went, ended, turned });
+                tell(Step { row: m.row.into(), actor: m.actor, part: m.part, went, ended, says: m.says.filter(|_| ended), turned });
             }
             !ended
         });
@@ -221,6 +226,7 @@ mod tests {
             wait_ms: 0,
             spin: [0.0; 3],
             on: false,
+            says: None,
         }
     }
 
