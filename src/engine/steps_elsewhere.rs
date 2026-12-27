@@ -24,8 +24,14 @@ pub fn steps() -> Vec<HostStep<Session>> {
     for (rows, answer) in [(steps_left_out::NOTHING, Value::None), (steps_left_out::NAMES, NO_NAME)] {
         steps.extend(rows.iter().flat_map(|(step, outputs)| outputs.iter().map(move |o| HostStep::not_here(step, o, &[], answer))));
     }
+    steps.extend(FIXED.iter().flat_map(|(step, outputs, inputs, answer)| outputs.iter().map(move |o| HostStep::not_here(step, o, inputs, *answer))));
+    steps.extend(LOBBY_STATES.iter().map(|(name, state)| HostStep::not_here("R15NetLobbyStatusesExpression", name, &[], Value::Int(*state))));
+    // The game hands on the first value of the event that began the thread.
+    steps.extend(OF_THE_EVENT.iter().map(|step| HostStep::ask(step, "output", &[], |_, c| Value::Symbol(c.sender))));
     steps
 }
+
+const OF_THE_EVENT: Names = &["R15NetIAPIdExpression", "R15UIPage2ElementDelegateStateExpression", "UIBehaviorElementNameExpression"];
 
 const ACTS: Names = &[
     "R15LinearConstraintInteractLockToPosNode",
@@ -58,7 +64,7 @@ const NOTHING: &[(&str, Names, Names)] = &[
     ("KEYBOARDINPUTEXPRESSION", &["output"], INPUT_DEVICE),
     ("MCINPUTEXPRESSION", &["output"], INPUT_DEVICE),
     ("R15CustomizationSFXProgressBehaviorExpression", &["isplaying"], BEHAVIOR),
-    ("R15EquipmentUIExpression", &["item", "item_index", "num_types", "total_num", "type", "type_index"], EQUIPMENT),
+    ("R15EquipmentUIExpression", &["item", "type"], EQUIPMENT),
     ("R15GameExpression", &["usemppause", "vrenabled"], &[]),
     ("R15HasInputFocusExpression", &["output"], &[]),
     ("R15HeadsetConnectedExpression", &["output"], &[]),
@@ -73,7 +79,7 @@ const NOTHING: &[(&str, Names, Names)] = &[
     ("R15NetBattlePassExpression", &["offseason", "pricepremium", "seasonnumber", "title", "valid"], &[]),
     ("R15NetBattlePassStatsExpression", &["premiumunlocked", "tier"], &["userid"]),
     ("R15NetBattlePassTierExpression", &["isfree"], &["tieridx"]),
-    ("R15NetBattlePassTierFromItemIdExpression", &["tier", "valid"], &["itemid"]),
+    ("R15NetBattlePassTierFromItemIdExpression", &["valid"], &["itemid"]),
     ("R15NetBulletDamageExpression", &["output"], PART),
     ("R15NetClientProfileFlagExpression", &["exists"], &["defval", "key", "which", "xplatformid"]),
     ("R15NetCombatProfileStatIntExpression", &["exists"], STAT),
@@ -85,20 +91,17 @@ const NOTHING: &[(&str, Names, Names)] = &[
     ("R15NetGhostLODExpression", &["ghosted", "inbubble", "inpersonalspace", "insharedspace"], PART),
     ("R15NetGunLocalOwnerExpression", &["output"], PART),
     ("R15NetHasNewUnlocksExpression", &["hasnewunlocks"], &[]),
-    ("R15NetIsFriendExpression", &["index", "output"], &["xplatformid"]),
+    ("R15NetIsFriendExpression", &["output"], &["xplatformid"]),
     ("R15NetIsGhostExpression", &["output"], PART),
     ("R15NetIsItemActuallyUnlockedExpression", &["unlocked"], &["name"]),
     ("R15NetIsItemUnlockedExpression", &["unlocked"], &["name"]),
     ("R15NetIsPartyMemberExpression", &["output"], &["xplatformid"]),
     ("R15NetIsProductExpression", &["output"], &["id"]),
     ("R15NetLocalPlayerTierRewardExpression", &["xp"], &[]),
-    ("R15NetItemUnlockLevelExpression", &["arenalevel", "combatlevel", "level"], &["item"]),
-    ("R15NetMatchmakerQueueExpression", &["estimatedwaittime", "position"], &[]),
     ("R15NetMatchmakingStatsExpression", &["matchtimeaverageseconds"], &[]),
     ("R15NetMaxLevelExpression", &["maxlevel"], &[]),
     ("R15NetPartyInviteCountExpression", &["output"], &[]),
     ("R15NetPartyMemberExpression", &["islocal", "name", "xplatformid"], &["index"]),
-    ("R15NetPartyPermissionsExpression", &["combat", "pub"], &[]),
     ("R15NetProfileStatIntExpression", &["exists"], STAT),
     ("R15NetProfileStatRealExpression", &["exists"], STAT),
     ("R15NetRewardItemExpression", &["assignmentstr", "displayname", "equippable", "raritystr", "typestr", "valid"], &["itemid"]),
@@ -109,7 +112,7 @@ const NOTHING: &[(&str, Names, Names)] = &[
     ("R15NetStoreExpression", &["entrynumber", "featuredentrynumber", "hasfeatured", "valid"], &["actor"]),
     (
         "R15NetStoreSlotExpression",
-        &["bundleallowindividualpurchases", "bundlename", "discount", "hasbundle", "numrewards", "price", "uniqueslot", "valid"],
+        &["bundleallowindividualpurchases", "bundlename", "discount", "hasbundle", "price", "uniqueslot", "valid"],
         &["featured", "slotidx"],
     ),
     ("R15NetStoreSlotItemExpression", &["normalprice", "valid"], &["featured", "rewardidx", "slotidx"]),
@@ -137,11 +140,8 @@ const NAMES: &[(&str, Names, Names)] = &[
     ("R15EquipmentUIExpression", &["item_sym", "type_sym"], EQUIPMENT),
     ("R15ItemPreviewBehaviorExpression", &["item"], BEHAVIOR),
     ("R15NetBattlePassExpression", &["seasonnumbersym"], &[]),
-    ("R15NetBodyTypeToStatGroupExpression", &["statgroup"], &["bodytype"]),
     ("R15NetEquippedItemExpression", &["item"], &["itemslot", "loadoutinstance"]),
     ("R15NetGunOwnerUserIdExpression", &["output"], PART),
-    ("R15NetIAPIdExpression", &["output"], &[]),
-    ("R15NetLoggedInUserExpression", &["bodytype"], &[]),
     ("R15NetMagazineGetStateExpression", &["output"], &["magazinecomponent", "selfactor"]),
     ("R15NetMagazineOwnerExpression", &["output"], PART),
     ("R15NetMagazineTypeExpression", &["output"], PART),
@@ -149,9 +149,67 @@ const NAMES: &[(&str, Names, Names)] = &[
     ("R15NetStoreSlotItemExpression", &["rewardid"], &["featured", "rewardidx", "slotidx"]),
     ("R15Page2ElementIdentifierExpression", &["output"], PART),
     ("R15StoreItemBehaviorExpression", &["overriddenitem"], BEHAVIOR),
-    ("R15UIPage2ElementDelegateStateExpression", &["output"], &[]),
     ("R15UISettingsPageExpression", &["namesym"], &["actor", "component", "pageidx"]),
-    ("UIBehaviorElementNameExpression", &["output"], &[]),
+];
+
+/// What the game's own server answers without a player, a party, a shop or a menu of its own, where it isn't no or 0.
+const FIXED: &[(&str, Names, Names, Value)] = &[
+    ("R15EquipmentUIExpression", &["item_index", "num_types", "total_num", "type_index"], EQUIPMENT, Value::Int(-1)),
+    ("R15GameSettingsExpression", &["hud", "yaw"], &[], Value::Flag(true)),
+    ("R15GameSettingsExpression", &["voipmode"], &[], Value::Int(1)),
+    ("R15GameSettingsExpression", &["announcer", "music", "sfx", "voip"], &[], Value::Int(10)),
+    ("R15GameSettingsExpression", &["dynamicmusicmode", "personalspacemode"], &[], Value::Int(2)),
+    ("R15GameSettingsExpression", &["smoothrotationspeed"], &[], Value::Real(5.0)),
+    ("R15GameSettingsExpression", &["personalbubbleradius"], &[], Value::Real(2.0)),
+    ("R15MenuPlayerExpression", &["lhandori", "rhandori"], &[], Value::Vector([0.0, 0.0, 0.0, 1.0])),
+    ("R15MenuPlayerExpression", &["lhandori.w", "rhandori.w"], &[], Value::Real(1.0)),
+    ("R15NetBattlePassTierExpression", &["numrewards", "xpamount", "xpamounttotal"], &["tieridx"], Value::Int(-1)),
+    ("R15NetBattlePassTierFromItemIdExpression", &["tier"], &["itemid"], Value::Int(-1)),
+    ("R15NetCurrencyExpression", &["balance"], &[], Value::Int(-1)),
+    ("R15NetCurrentDestinationExpression", &["index"], &[], Value::Int(-1)),
+    ("R15NetIsFriendExpression", &["index"], &["xplatformid"], Value::Int(-1)),
+    ("R15NetIsPartyMemberExpression", &["index"], &["xplatformid"], Value::Int(-1)),
+    ("R15NetIsProductExpression", &["index"], &["id"], Value::Int(-1)),
+    ("R15NetItemUnlockLevelExpression", &["arenalevel", "combatlevel", "level"], &["item"], Value::Int(-1)),
+    ("R15NetMatchmakerQueueExpression", &["estimatedwaittime", "position"], &[], Value::Int(-1)),
+    ("R15NetPartyLobbyExpression", &["team"], &[], Value::Int(steps_players::NONE)),
+    // No party member forbids it.
+    ("R15NetPartyPermissionsExpression", &["combat", "pub"], &[], Value::Flag(true)),
+    ("R15NetSpectatorCameraSystemExpression", &["selectedteamid", "selectedteamslot"], &[], Value::Int(steps_players::NONE)),
+    ("R15NetStoreSlotExpression", &["numrewards"], &["featured", "slotidx"], Value::Int(-1)),
+];
+
+/// The game's numbers for the states of a lobby. The one a match is in stands in `steps_players`.
+const LOBBY_STATES: &[(&str, i32)] = &[
+    ("uninitialized", -1),
+    ("idle", 0),
+    ("menu", 1),
+    ("registering", 2),
+    ("creating", 4),
+    ("finding", 5),
+    ("joining", 6),
+    ("lobbyjoinqueued", 7),
+    ("joininglobby", 8),
+    ("joined", 9),
+    ("starting", 10),
+    ("completed", 12),
+    ("terminated", 13),
+    ("creationfailed", 15),
+    ("connectionfailed", 16),
+    ("needsupdate", 17),
+    ("joinerrorinternal", 18),
+    ("joinerrorbadrequest", 19),
+    ("joinerrortimeout", 20),
+    ("joinerrorlobbyinvalid", 21),
+    ("joinerrorlobbyincompatible", 22),
+    ("joinerrorlobbylocked", 24),
+    ("joinerrorlobbyfull", 25),
+    ("joinerrormissingentitlement", 26),
+    ("joinerrorpartychange", 27),
+    ("kicked", 29),
+    ("idledout", 30),
+    ("timedout", 31),
+    ("disconnected", 32),
 ];
 
 const OBJECTS: &[(&str, Names, Names)] = &[

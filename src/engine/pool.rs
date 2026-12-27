@@ -112,7 +112,10 @@ pub fn steps() -> Vec<HostStep<Session>> {
             pool.last_number = if number == i32::MAX { 0 } else { number + 1 };
             Value::Int(number)
         }),
-        HostStep::ask("R15NetPooledActorGamespaceExpression", "output", &["nodeid"], |s, _| Value::Symbol(s.info.level)),
+        HostStep::ask("R15NetPooledActorGamespaceExpression", "output", &["nodeid"], |s, c| {
+            let there = s.scripts.state.objects.row(c.symbol(0)).is_some();
+            Value::Symbol(if there { s.info.level } else { Event::NOBODY })
+        }),
         HostStep::act("R15NetPooledActorCustomParamNode", PARAM, |s, c| {
             let pool = &mut s.scripts.state.physics.pool;
             match param(c) {

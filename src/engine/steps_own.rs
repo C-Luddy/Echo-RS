@@ -192,11 +192,12 @@ impl Session {
 
     /// A shared variable as it is now: the scripts' own, else what the server's rules last sent, else its start value.
     fn net_var(&mut self, key: u64, ty: VarType) -> u64 {
+        let unknown = unknown(&ty);
         self.scripts.vars.asked_as(key, ty);
         if let Some(own) = self.scripts.vars.get(key) {
             return own;
         }
-        let (key, start) = self.scripts.vars.of_rules(key).unwrap_or((key, 0));
+        let (key, start) = self.scripts.vars.of_rules(key).unwrap_or((key, unknown));
         self.rules_vars.get(&key).or_else(|| self.combat_vars.get(&key)).copied().unwrap_or(start)
     }
 
@@ -224,9 +225,9 @@ impl Session {
                 if named.len() < MOST_NAMED && !named.contains(&key) {
                     named.push(key);
                     let (object, name) = key;
-                    warn!(script = c.script, object = format_args!("{object:016x}"), name = format_args!("{name:016x}"), "neither the map file nor this server knows the value of an object's own variable: a script gets 0");
+                    warn!(script = c.script, object = format_args!("{object:016x}"), name = format_args!("{name:016x}"), "neither the map file nor this server knows the value of an object's own variable: a script gets 0, or no name");
                 }
-                0
+                unknown(&ty)
             }
         }
     }
@@ -283,6 +284,11 @@ impl Session {
         }
         Act::Done
     }
+}
+
+/// The game's answer about a variable nobody has made: 0, and for a name "no name".
+fn unknown(ty: &VarType) -> u64 {
+    if matches!(ty, VarType::Hash) { Event::NOBODY } else { 0 }
 }
 
 #[cfg(test)]

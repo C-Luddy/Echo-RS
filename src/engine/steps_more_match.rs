@@ -87,6 +87,15 @@ pub fn steps() -> Vec<HostStep<Session>> {
         HostStep::ask("R15NetAlignmentsExpression", "alignment2", &[], |_, _| Value::Int(NONE)),
         HostStep::ask("R15NetBodyTypesExpression", "arena", &[], |_, _| Value::Symbol(symbol("arena"))),
         HostStep::ask("R15NetBodyTypesExpression", "combat", &[], |_, _| Value::Symbol(symbol("combat"))),
+        HostStep::ask_text("R15NetBodyTypeToStatGroupExpression", "statgroup", &["bodytype"], |_, c| {
+            const ARENA: u64 = symbol("arena");
+            const COMBAT: u64 = symbol("combat");
+            Text::new(match c.symbol(0) {
+                ARENA => "arena",
+                COMBAT => "combat",
+                _ => "",
+            })
+        }),
         HostStep::ask("R15NetPlayerMatchStatExpression", "realval", &["statname", "userid"], |s, c| {
             let user = player_input(s, c, 1);
             let peer = user.and_then(|u| s.peers.get(s.slot_addr.get(u.slot)?.as_ref()?));

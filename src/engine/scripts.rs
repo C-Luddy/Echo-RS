@@ -77,6 +77,8 @@ mod steps_physics;
 mod steps_places;
 mod steps_players;
 mod steps_sources;
+#[cfg(test)]
+mod steps_table;
 mod steps_values;
 mod steps_weapons;
 #[cfg(test)]
