@@ -301,6 +301,12 @@ mod tests {
         assert_eq!(at(1500), [false, true], "the other side's player only");
         assert_eq!(at(2100), [false, false]);
         assert!(settled(&s) && [PING, FOUND, LOST, PING_OVER].iter().all(|e| s.scripts.heard.iter().any(|h| h.name == *e)));
+
+        let on = format!(r#"{{"actor": {{"s": "{OBJECT:016x}"}}}}"#);
+        run(&mut s, "R15NetSensorPingNode", &on);
+        s.scripts.clock = s.scripts.clock.map(|t| t + Duration::from_secs(1));
+        let radius = answers(&mut s, &[("R15NetSensorRadiusExpression", "real output", &on)])[0].real();
+        assert!((radius - 5.0).abs() < 0.01, "{radius}: halfway from 0 to 10 m");
     }
 
     #[test]

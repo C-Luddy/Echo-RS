@@ -35,6 +35,8 @@ const PHYSICS_PART: u64 = 0x5b8c_c538_e22a_d937;
 const TRIGGER: u64 = 0x85d4_5832_e4bd_b196;
 /// The plain zone's component, which the step `EnableEvent` is about.
 const EVENT_VOLUME: u64 = symbol("ncaEvent");
+const BUTTON: u64 = 0xf557_4a73_0bbb_0428;
+const TOUCH: u64 = 0x2e40_1314_22f7_b1fc;
 const VOLUME_QUERY: u64 = 0x56e2_37cf_e345_ffb5;
 const CAPTURE_VOLUME: u64 = 0x5330_0ae1_bcf9_9b89;
 /// `CPlatformCR` and `CR15PlatformCR`.
@@ -348,11 +350,7 @@ pub fn steps() -> Vec<HostStep<Session>> {
         HostStep::act("EnableComponentNode", SWITCH, switch_part),
         HostStep::act("EnableScriptActorComponentNode", SWITCH, switch_part),
         // Scripts call the game's `EnableComponent` by this name too, and mean a zone unless they say otherwise.
-        HostStep::act("EnableEventNode", SWITCH, |s, c| {
-            let ty = if is_nobody(c.symbol(2)) { EVENT_VOLUME } else { c.symbol(2) };
-            switch_parts(s, own_if_unset(c, 0), c.symbol(1), ty, c.flag(3));
-            Act::Done
-        }),
+        HostStep::act("EnableEventNode", SWITCH, |s, c| switch_kind(s, c, EVENT_VOLUME)),
         HostStep::act("R15NetRemoteVolumeQuerySetRadiusNode", &["actor", "component", "arg1"], |s, c| {
             let radius = c.real(2);
             if !radius.is_nan() {
@@ -360,11 +358,11 @@ pub fn steps() -> Vec<HostStep<Session>> {
             }
             Act::Done
         }),
-        HostStep::act("EnablePlatformNode", SWITCH, switch_part),
-        HostStep::act("R15ENABLEPLATFORMNODE", SWITCH, switch_part),
-        HostStep::act("R15ENABLEBUTTONINTERACTNODE", SWITCH, switch_part),
-        HostStep::act("R15ENABLETOUCHINTERACTNODE", SWITCH, switch_part),
-        HostStep::act("EnablePhysicsNode", SWITCH, switch_part),
+        HostStep::act("EnablePlatformNode", SWITCH, |s, c| switch_kind(s, c, PLATFORMS[0])),
+        HostStep::act("R15ENABLEPLATFORMNODE", SWITCH, |s, c| switch_kind(s, c, PLATFORMS[1])),
+        HostStep::act("R15ENABLEBUTTONINTERACTNODE", SWITCH, |s, c| switch_kind(s, c, BUTTON)),
+        HostStep::act("R15ENABLETOUCHINTERACTNODE", SWITCH, |s, c| switch_kind(s, c, TOUCH)),
+        HostStep::act("EnablePhysicsNode", SWITCH, |s, c| switch_kind(s, c, PHYSICS_PART)),
         HostStep::act("EnableCollisionNode", &["actor", "enable", "dynamics", "affectqueries", "statics", "model"], |s, c| {
             // What only concerns walls among themselves changes nothing for players, shots and loose objects.
             if c.flag(2) || c.flag(3) {
@@ -1266,6 +1264,13 @@ fn switch_part(s: &mut Session, c: &Call) -> Act {
     Act::Done
 }
 
+/// For the steps that are named after one kind of part, which they mean if the script gives no type.
+fn switch_kind(s: &mut Session, c: &Call, kind: u64) -> Act {
+    let ty = if is_nobody(c.symbol(2)) { kind } else { c.symbol(2) };
+    switch_parts(s, own_if_unset(c, 0), c.symbol(1), ty, c.flag(3));
+    Act::Done
+}
+
 pub(super) fn switch_parts(s: &mut Session, actor: u64, part: u64, ty: u64, on: bool) {
     if is_nobody(ty) || PLATFORMS.contains(&ty) {
         switch_motions(s, actor, Some(part).filter(|p| !is_nobody(*p)), on);
@@ -1359,7 +1364,7 @@ pub mod tests {
     }
 
     /// A match on that map with a player in each of these slots.
-    fn yard(players: &[(usize, u8)]) -> Session {
+    pub fn yard(players: &[(usize, u8)]) -> Session {
         let mut s = match_with(players);
         s.scripts.on = true;
         start(&mut s.scripts.state.objects, &map()).unwrap();
@@ -1498,6 +1503,28 @@ pub mod tests {
         before(s);
         assert_eq!(heard(s), [OUT; 2], "one walked out, one left the game");
         assert_eq!(count(s, BLUE_PLATE), Value::Int(0));
+    }
+
+    #[test]
+    fn a_zone_grows_and_the_time_without_a_hand_begins_again() {
+        let s = &mut yard(&[]);
+        let inside = |s: &mut Session| ask(s, "bool", "PointInVolumeExpression", "output", &format!("volume s {BLUE_PLATE}, point v [3;0;0]"));
+        for (size, is_in) in [("1.0", false), ("2.0", true), ("0.5", false)] {
+            run(s, "EventSetScaleNode", &format!("actor s {BLUE_PLATE}, scale r {size}"));
+            assert_eq!(inside(s), Value::Flag(is_in), "{size}");
+        }
+
+        let free = |s: &mut Session| ask(s, "real", "R15TouchInteractTimeSinceLastHeldExpression", "output", &format!("actor s {DISC}")).real();
+        s.scripts.state.objects.disc_touch.free_since = Instant::now().checked_sub(Duration::from_secs(9));
+        before(s);
+        assert!(free(s) >= 9.0);
+        run(s, "R15NetResetTimeSinceHeldNode", &format!("actorname s {DISC}"));
+        before(s);
+        assert!(free(s) < 5.0);
+        let held = |s: &mut Session| ask(s, "bool", "R15TouchInteractHeldExpression", "output", &format!("actor s {DISC}"));
+        assert_eq!(held(s), Value::Flag(false));
+        s.scripts.state.objects.disc_touch.held = true;
+        assert_eq!(held(s), Value::Flag(true));
     }
 
     /// `EnableEvent` without a type or a name means the object's zone.

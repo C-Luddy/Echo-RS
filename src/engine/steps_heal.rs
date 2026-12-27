@@ -409,11 +409,12 @@ mod tests {
             ("R15NetHealBubbleExpression", "radius", &bubble),
             ("R15NetHealBubbleLinkExpression", "linkactive", &link),
             ("R15NetHealBubbleLinkExpression", "targetposition.x", &link),
+            ("R15NetHealBubbleSlotPositionExpression", "real slotposition.x", &link),
             ("R15NetHealBubbleTargetExpression", "targetactivated", &player[0]),
             ("R15NetHealBubbleTargetExpression", "targetactivated", &player[1]),
         ];
         let yes = Value::Flag(true);
-        assert_eq!(answers(&mut s, &asked), [yes, Value::Real(5.0), yes, Value::Real(1.0), yes, Value::Flag(false)]);
+        assert_eq!(answers(&mut s, &asked), [yes, Value::Real(5.0), yes, Value::Real(1.0), Value::Real(1.0), yes, Value::Flag(false)]);
         step(&mut s, "R15NetHealBubbleSetMaxHealingNode", &on(r#", "arg1": {"r": 15.0}"#));
         assert_eq!(to(&mut s, 3000), [15.0, 0.0]);
         assert_eq!(to(&mut s, 9000), [15.0, 0.0]);

@@ -156,16 +156,16 @@ pub fn steps() -> Vec<HostStep<Session>> {
     const BOX: &str = "PhysicsBoundingBoxExpression";
     let mut rows = vec![
         HostStep::act("R15PositionConstraintSetParentNode", SET_PARENT, set_parent),
-        HostStep::act("R15LinearPositionConstraintLockToPosNode", LOCK, |s, c| {
-            let along = c.real(2);
-            lock(s, c, |[start, end]| Some(std::array::from_fn(|k| start[k] + along * (end[k] - start[k]))))
-        }),
+        HostStep::act("R15LinearPositionConstraintLockToPosNode", LOCK, |s, c| lock(s, c, part(c, 1), Some(c.real(2)))),
+        // These name the part a hand takes hold of. It belongs to the line of the same object.
+        HostStep::act("R15LinearConstraintInteractLockToPosNode", LOCK, |s, c| lock(s, c, None, Some(c.real(2)))),
+        HostStep::act("R15LinearConstraintInteractUnlockNode", PART, |s, c| lock(s, c, None, None)),
         HostStep::act(
             "R15MoveLinearConstraintTouchInteractNode",
             &["actorname", "componentname", "type", "alongaxis", "x", "y", "z", "warp"],
             move_along,
         ),
-        HostStep::act("R15LinearPositionConstraintUnlockNode", PART, |s, c| lock(s, c, |_| None)),
+        HostStep::act("R15LinearPositionConstraintUnlockNode", PART, |s, c| lock(s, c, part(c, 1), None)),
         HostStep::act("R15NetChangePhysBodyTypeNode", CHANGE_TYPE, |s, c| {
             let kinds = kinds(c, 2);
             change_filter(s, own_if_unset(c, 0), |f| f.types |= kinds)
@@ -313,14 +313,16 @@ fn set_parent(s: &mut Session, c: &Call) -> Act {
     Act::Done
 }
 
-fn lock(s: &mut Session, c: &Call, to: impl FnOnce([V3; 2]) -> Option<V3>) -> Act {
+/// `along`: the share of its line where the object is held. None: it is let go.
+fn lock(s: &mut Session, c: &Call, component: Option<u64>, along: Option<f32>) -> Act {
     let actor = own_if_unset(c, 0);
     let places = &mut s.scripts.state.places;
-    let Some(held) = places.find(actor, part(c, 1), true).and_then(|k| places.held.get_mut(k)) else {
+    let Some(held) = places.find(actor, component, true).and_then(|k| places.held.get_mut(k)) else {
         return not_there(s, c, actor, "linear position constraint");
     };
-    if let Some(line) = held.line {
-        held.at = to(line).filter(|at| at.iter().all(|x| x.is_finite()));
+    if let Some([start, end]) = held.line {
+        let at = along.map(|along| std::array::from_fn(|k| start[k] + along * (end[k] - start[k])));
+        held.at = at.filter(|at: &V3| at.iter().all(|x| x.is_finite()));
     }
     Act::Done
 }
@@ -616,6 +618,15 @@ mod tests {
         run(&mut s, "R15MoveLinearConstraintTouchInteractNode", &slide(0, 0.0, 0.0));
         frame(&mut s);
         assert_eq!(at(&mut s, CHILD), [12.0, 0.0, 0.0], "a locked slider goes back to where it is locked");
+
+        let hand = format!(r#", "component": {{"s": "{:016x}"}}"#, symbol("hand"));
+        run(&mut s, "R15LinearConstraintInteractLockToPosNode", &on(CHILD, &format!(r#"{hand}, "arg1": {{"r": 0.25}}"#)));
+        frame(&mut s);
+        assert_eq!(at(&mut s, CHILD), [11.5, 0.0, 0.0], "by the part that a hand takes hold of");
+        run(&mut s, "R15LinearConstraintInteractUnlockNode", &on(CHILD, &hand));
+        s.scripts.state.objects.stand(CHILD, [11.0, 0.0, 0.0], NO_TURN);
+        frame(&mut s);
+        assert_eq!(at(&mut s, CHILD), [11.0, 0.0, 0.0]);
     }
 
     #[test]

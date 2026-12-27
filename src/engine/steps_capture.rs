@@ -200,6 +200,21 @@ mod tests {
     const POINT: u64 = symbol("capture_point_a");
     const ON_IT: [f32; 3] = [0.0, 1.0, 0.0];
 
+    #[test]
+    fn a_point_with_both_teams_on_it_is_contested() {
+        let mut s = match_with(&[(0, TEAM_BLUE), (1, TEAM_ORANGE)]);
+        s.scripts.on = true;
+        s.scripts.state.capture.volume = Some(Volume { actor: POINT, space: 7, point: Capture::ball([0.0; 3], 3.0), takes: 4.0, ran: None });
+        let on = format!(r#"{{"actor": {{"s": "{POINT:016x}"}}}}"#);
+        run(&mut s, "R15NetCaptureVolumeUnlockNode", &on);
+        let start = Instant::now();
+        for (second, teams, contested) in [(0, &[0, 1][..], true), (1, &[1], false), (2, &[], false), (3, &[0, 1], true)] {
+            let all: Vec<_> = teams.iter().map(|t| (*t, 0, ON_IT)).collect();
+            run_volume(&mut s, start + Duration::from_secs(second), &all);
+            assert_eq!(answers(&mut s, &[("R15NetCaptureVolumeContestedExpression", "output", &on)]), [Value::Flag(contested)], "{teams:?}");
+        }
+    }
+
     /// Guards capture points under a map's own scripts: who stands there takes it, only while it is open and he is alone,
     /// and scripts and players' games hear of it once.
     #[test]

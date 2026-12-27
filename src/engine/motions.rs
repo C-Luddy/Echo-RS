@@ -26,6 +26,8 @@ struct Motion {
     /// Radians a second about `axis`.
     turns: f32,
     running: bool,
+    /// Its place changes by itself, not by scripts alone.
+    goes: bool,
     /// How much of the way is behind it, 0 to 1.
     done: f64,
     /// `done` when its object was last put there.
@@ -42,7 +44,7 @@ impl Motion {
     fn go(&mut self, seconds: f64) -> (Option<(V3, f32)>, bool, Option<Turned>) {
         if self.still_waits > 0.0 {
             self.still_waits = (self.still_waits - seconds).max(0.0);
-        } else {
+        } else if self.goes {
             self.done += if self.back { -seconds } else { seconds } * self.pace;
         }
         let (mut ended, mut turned) = (false, None);
@@ -52,6 +54,8 @@ impl Motion {
                 Repeat::BackAndForth => (self.done, self.back, turned) = (1.0, true, Some(Turned::AtTheEnd)),
                 Repeat::Again => (self.done, self.still_waits) = (0.0, self.wait),
             }
+        } else if self.done < 0.0 && self.repeat == Repeat::Once {
+            self.done = 0.0;
         } else if self.done < 0.0 {
             (self.done, self.back, self.still_waits, turned) = (0.0, false, self.wait, Some(Turned::AtTheStart));
         }
@@ -112,6 +116,7 @@ impl Motions {
                 axis: spin,
                 turns: objects::dot(spin, spin).sqrt(),
                 running: m.on,
+                goes: true,
                 done: 0.0,
                 shown: 0.0,
                 back: false,
@@ -138,7 +143,7 @@ impl Motions {
         self.all[range].iter_mut().filter(move |m| part.is_none_or(|part| m.part == part))
     }
 
-    /// In m/s, for the motions of an object: all, or the one with this name.
+    /// In m/s, backwards if negative, for the motions of an object: all, or the one with this name.
     pub fn set_speed(&mut self, actor: u64, part: Option<u64>, speed: f32) {
         for m in self.named(actor, part) {
             let length = objects::dot(m.way, m.way).sqrt();
@@ -152,6 +157,13 @@ impl Motions {
     pub fn set_place(&mut self, actor: u64, part: Option<u64>, place: f32) {
         for m in self.named(actor, part) {
             m.done = place.into();
+        }
+    }
+
+    /// Whether its place changes by itself. If not, its object still goes where a script puts it.
+    pub fn set_goes(&mut self, actor: u64, part: Option<u64>, goes: bool) {
+        for m in self.named(actor, part) {
+            m.goes = goes;
         }
     }
 
@@ -265,6 +277,14 @@ mod tests {
         m.set_place(1, Some(6), 0.9);
         m.set_speed(1, Some(5), 2.0);
         assert!((play(&mut m, 3.0, -1.0) - 7.0).abs() < 0.05);
+        m.set_goes(1, None, false);
+        assert_eq!(play(&mut m, 4.0, -1.0), -1.0);
+        m.set_place(1, None, 0.5);
+        assert_eq!(play(&mut m, 5.0, -1.0), 5.0, "a script still puts it somewhere");
+        m.set_goes(1, None, true);
+        m.set_speed(1, None, -2.0);
+        assert!((play(&mut m, 6.0, -1.0) - 3.0).abs() < 0.05);
+        assert_eq!(play(&mut m, 9.0, -1.0), 0.0, "backwards it stops at the start");
     }
 
     /// Goes on frame by frame to `until` seconds; where it is then along x.

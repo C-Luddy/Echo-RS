@@ -3,7 +3,6 @@
 //! `scripts` for how these files work.)
 //!
 //! Also steps about a gun, a magazine or a bullet: those belong to `gear`, and no object a script can name here is one.
-//! And steps that slide an object between its two ends: map files don't say where those are.
 
 use echo_script::{HostStep, Value, symbol};
 
@@ -34,8 +33,6 @@ pub fn steps() -> Vec<HostStep<Session>> {
 const OF_THE_EVENT: Names = &["R15NetIAPIdExpression", "R15UIPage2ElementDelegateStateExpression", "UIBehaviorElementNameExpression"];
 
 const ACTS: Names = &[
-    "R15LinearConstraintInteractLockToPosNode",
-    "R15LinearConstraintInteractUnlockNode",
     "R15NetApplyLoadoutToActorNode",
     "R15NetBulletDestroyNode",
     "R15NetDestroyMagazineNode",

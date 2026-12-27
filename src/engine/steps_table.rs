@@ -484,6 +484,141 @@ fn steps_that_write_a_value() {
     }
 }
 
+/// What a step changes, asked right after it.
+#[test]
+fn steps_that_move_and_switch() {
+    use std::f32::consts::{FRAC_1_SQRT_2, PI};
+    const BOX: u64 = 0xb000;
+    let mut s = steps_objects::tests::yard(&[]);
+    steps_objects::tests::put_moving_walls(&mut s, 1, [0.0; 3]);
+
+    // Between 5 and 9 m along x; it sets out from 5. Seconds after the step, and where it is then.
+    for (step, list, seconds, x) in [
+        ("PlatformSetSpeedNode", "actor:xb000 arg1:r1", 1.0, 6.0),
+        ("R15PlatformSetSpeedNode", "actor:xb000 arg1:r-2", 0.25, 5.5),
+        ("PlatformSetSpeedNode", "actor:xb000 arg1:r0", 0.1, 5.5),
+        ("PlatformSetTNode", "actor:xb000 arg1:r0.5", 0.1, 7.0),
+        ("R15PlatformSetTNode", "actorname:xb000 t:r0.75", 0.1, 8.0),
+        ("R15PlatformEnableUpdateNode", "actorname:xb000 enable:b0", 0.1, 8.0),
+        ("R15PlatformSetSpeedNode", "actor:xb000 arg1:r1", 1.0, 8.0),
+        ("R15PlatformSetTNode", "actorname:xb000 t:r0.25", 0.1, 6.0),
+        ("R15PlatformEnableUpdateNode", "actorname:xb000 enable:b1", 1.0, 7.0),
+        ("R15ENABLEPLATFORMNODE", "actor:xb000 enable:b0", 1.0, 7.0),
+        ("R15PlatformSetTNode", "actorname:xb000 t:r0", 0.1, 7.0),
+        ("EnableComponentsNode", "actor:xb000 type:xe2821ac0e8dc978c enable:b1", 1.0, 6.0),
+    ] {
+        run(&mut s, step, &inputs(list));
+        s.scripts.frames += (seconds * frame_hz() as f32) as u64;
+        steps_objects::move_on(&mut s, None);
+        let at = s.scripts.state.objects.place(BOX).at[0];
+        assert!((at - x).abs() < 0.05, "{step} {list}: {at}, not {x}");
+    }
+
+    // A quarter turn about y: its own z is the world's x.
+    s.put_object(BOX, false, |p| p.turn = [0.0, FRAC_1_SQRT_2, 0.0, FRAC_1_SQRT_2]);
+    const OF: &str = "PhysicsExpression";
+    for (step, list, asked) in [
+        ("PhysicsSetWorldVelocityNode", "actor:xb000 velocity.x:r3", (OF, "linearvelocity.x", "actor:xb000 space:i1", R(3.0))),
+        ("PhysicsSetWorldVelocityNode", "actor:xb000 velocity.x:r3", (OF, "linearvelocity.z", "actor:xb000 space:i0", R(3.0))),
+        ("PhysicsSetWorldVelocityNode", "actor:xb000 velocity.x:r3", ("R15FrisbeeExpression", "speed", "actorname:xb000", R(3.0))),
+        ("PhysicsSetLocalVelocityNode", "actor:xb000 velocity.z:r2", (OF, "linearvelocity.x", "actor:xb000 space:i1", R(2.0))),
+        // Degrees, and the axis has no length of its own.
+        ("PhysicsSetWorldAngularVelocityNode", "actorname:xb000 angle:r180 axis.y:r2", (OF, "angularvelocity.y", "actor:xb000 space:i1", R(PI))),
+        ("PhysicsSetLocalAngularVelocityNode", "actorname:xb000 useradians:b1 angle:r1.5 axis.z:r1", (OF, "angularvelocity.x", "actor:xb000 space:i1", R(1.5))),
+        ("PhysicsSetLocalAngularVelocityNode", "actorname:xb000", (OF, "linearvelocity.x", "actor:xb000 space:i1", R(2.0))),
+        ("EnableScriptActorComponentNode", "actor:xb000 component:s=lamp type:s=light enable:b0", ("ComponentEnabledExpression", "output", "actor:xb000 component:s=lamp", NO)),
+        ("EnableScriptActorComponentNode", "actor:xb000 component:s=lamp type:s=light enable:b1", ("ComponentEnabledExpression", "output", "actor:xb000 component:s=lamp", YES)),
+        ("R15ENABLEBUTTONINTERACTNODE", "actor:xb000 component:s=button enable:b0", ("ComponentEnabledExpression", "output", "actor:xb000 component:s=button", NO)),
+        ("EnablePhysicsNode", "actor:xb000 component:s=body enable:b0", ("ComponentEnabledExpression", "output", "actor:xb000 component:s=body", NO)),
+    ] {
+        run(&mut s, step, &inputs(list));
+        check_in(&mut s, &[asked]);
+    }
+    let off = s.scripts.state.objects.objects.find_or_add(BOX).and_then(|row| s.scripts.state.objects.objects.get(row)).map(|o| o.off);
+    assert_eq!(off, Some(steps_objects::objects::off::WALLS | steps_objects::objects::off::PHYSICS), "its physics alone");
+}
+
+/// Values and modifiers scripts have set.
+#[test]
+fn steps_with_something_to_find() {
+    let mut s = scene();
+    for (step, list, asked) in [
+        ("R15NetAddModifierTagNode", "actor:@0 modifiername:s=quick duration:r-1", ("R15NetPropertyModifierHasTypeExpression", "output", "actor:@0 modifier:s=quick", YES)),
+        ("R15NetAddModifierTagNode", "actor:@0 modifiername:s=quick duration:r-1", ("R15NetPropertyModifierHasTypeExpression", "output", "actor:@2 modifier:s=quick", NO)),
+        ("R15NetSetLobbyOwnerIntNode", "key:t=rounds val:i5", ("R15NetLobbyOwnerIntExpression", "output", "key:t=rounds defval:i7", I(5))),
+        ("R15NetSetLobbyOwnerIntNode", "key:t=rounds val:i5", ("R15NetLobbyOwnerIntExpression", "exists", "key:t=rounds", YES)),
+        ("R15NetSetLobbyOwnerRealNode", "key:t=pace val:r1.5", ("R15NetLobbyOwnerRealExpression", "output", "key:t=pace defval:r7", R(1.5))),
+        ("EditBlackboardValueNode", "valuename:s=a valtype:s=REAL realval:r2.5", ("BlackboardRealExpression", "realval", "valuename:s=a", R(2.5))),
+        ("EditBlackboardValueNode", "valuename:s=b valtype:s=FLAG flagval:b1", ("BlackboardFlagExpression", "flagval", "valuename:s=b", YES)),
+        ("EditBlackboardValueNode", "valuename:s=c valtype:s=SYMBOL symbolval:s=x", ("BlackboardSymbolExpression", "symbolval", "valuename:s=c", S(symbol("x")))),
+    ] {
+        run(&mut s, step, &inputs(list));
+        check_in(&mut s, &[asked]);
+    }
+    check_in(&mut s, &[("R15NetPooledActorGenerateIdExpression", "output", "", I(0)), ("R15NetPooledActorGenerateIdExpression", "output", "", I(1))]);
+    let Value::Int(now) = steps_players::tests::answers(&mut s, &[("unixtime", "int output", "{}")])[0] else { panic!() };
+    let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i32;
+    assert!((clock - 5..=clock).contains(&now), "seconds since 1970");
+}
+
+/// What the maker of the map has set on an object.
+#[test]
+fn values_of_the_map_file() {
+    use steps_values::tests::{match_with_values, row};
+    const OBJECT: u64 = 0x4b1d_77aa_93c0_5e21;
+    let mut s = match_with_values("mpl_values_table", json!([
+        row(OBJECT, "R14NetGun", "gun", json!({"type": {"s": format!("{:016x}", symbol("rifle"))}})),
+        row(OBJECT, "ncaModel", "model", json!({"transformshapes": {"i": 3}})),
+    ]));
+    check_in(&mut s, &[
+        ("R15NetGunTypeExpression", "output", "actor:x4b1d77aa93c05e21", S(symbol("rifle"))),
+        ("ModelTransformShapeCountExpression", "transforms", "actor:x4b1d77aa93c05e21", I(3)),
+        ("ModelTransformShapeCountExpression", "transforms", "actor:x123", I(0)),
+    ]);
+}
+
+/// The exit of each kind of match; a script's exits are numbered so by what wrote the map file.
+#[test]
+fn the_exit_of_each_kind_of_match() {
+    for (mode, exit) in [
+        ("echo_arena", 0),
+        ("echo_arena_private", 0),
+        ("echo_arena_practice_ai", 0),
+        ("echo_combat", 1),
+        ("echo_combat_private", 1),
+        ("echo_combat_public_ai", 1),
+        ("social_2.0", 2),
+        ("social_2.0_private", 2),
+    ] {
+        let mut s = scene();
+        s.info.mode = symbol(mode);
+        let ways: Vec<String> = (0..3).map(|k| format!(r#"{{"id": "{:x}", "do": "SetVariable", "var": 0, "in": {{"value": {{"i": {k}}}}}, "next": []}}"#, k + 2)).collect();
+        let steps = format!(r#"{{"id": "1", "do": "R15NetGameTypeNode", "in": {{}}, "next": [1, 2, 3]}}, {}"#, ways.join(", "));
+        let map = play(&mut s, &program(r#"{"name": "v", "type": "int", "hash": "0000000000000001"}"#, &steps, "", vec!["R15NetGameTypeNode"]));
+        assert_eq!(map.variable(0, "v"), Value::Int(exit), "{mode}");
+    }
+}
+
+/// Of several numbers each has its own place.
+#[test]
+fn another_scripts_vector() {
+    let mut s = scene();
+    for (kind, letters) in [("Real2", "xy"), ("Real3", "xyz"), ("Real4", "xyzw"), ("Rotation", "xyzw")] {
+        let at = "actor:x7 component:x8 variablename:x2";
+        let (set, get) = (format!("SetExternalScript{kind}"), format!("ExternalScript{kind}Expression"));
+        let value: Vec<String> = letters.chars().zip(1..).map(|(letter, n)| format!("value.{letter}:r{n}")).collect();
+        for (letter, n) in letters.chars().zip(1..) {
+            let vars = format!(r#"{{"name": "v", "type": "real", "hash": "0000000000000001"}}, {{"name": "other", "type": "{}", "hash": "0000000000000002"}}"#, kind.to_lowercase());
+            let steps = format!(
+                r#"{{"id": "1", "do": "{set}", "in": {}, "next": [1]}}, {{"id": "2", "do": "SetVariable", "var": 0, "in": {{"value": {{"x": 0}}}}, "next": []}}"#,
+                inputs(&format!("{at} {}", value.join(" ")))
+            );
+            let map = play(&mut s, &program(&vars, &steps, &format!(r#"["ask", "{get}", "output.{letter}", {}]"#, inputs(at)), vec![&set, &get]));
+            assert_eq!(map.variable(0, "v"), Value::Real(n as f32), "{get}.{letter}");
+        }
+    }
+}
+
 /// A variable of another script, or of the script itself, by its name.
 #[test]
 fn another_scripts_variable() {

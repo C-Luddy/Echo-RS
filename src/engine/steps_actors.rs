@@ -5,12 +5,12 @@ use echo_script::{Act, Call, HostStep, Value};
 use echo_server_map::{Field, SetValue, Values};
 
 use super::steps_expr::is_there;
-use super::steps_objects::{four, is_nobody, move_on, numbers, own_if_unset, switch_motions, switch_parts, vector};
+use super::steps_objects::{four, is_nobody, move_on, numbers, own_if_unset, switch_parts, vector};
 use super::*;
 
 /// Objects one step may send an event for.
 const MOST_TAGGED: usize = 64;
-/// m/s: faster than anything a map needs, and nothing leaves the world by it in one frame.
+/// m/s, either way: faster than anything a map needs, and nothing leaves the world by it in one frame.
 const FASTEST: f32 = 1000.0;
 
 const OF_KIND: &[&str] = &["actor", "type"];
@@ -62,7 +62,9 @@ pub fn steps() -> Vec<HostStep<Session>> {
         HostStep::act("PlatformSetTNode", PLATFORM, set_place).price(4),
         HostStep::act("R15PlatformSetTNode", &["actorname", "componentname", "t"], set_place).price(4),
         HostStep::act("R15PlatformEnableUpdateNode", &["actorname", "componentname", "enable"], |s, c| {
-            switch_motions(s, own_if_unset(c, 0), part(c), c.flag(2));
+            let actor = own_if_unset(c, 0);
+            move_on(s, Some(actor));
+            s.scripts.state.objects.motions.set_goes(actor, part(c), c.flag(2));
             Act::Done
         })
         .price(4),
@@ -132,7 +134,7 @@ fn set_speed(s: &mut Session, c: &Call) -> Act {
     }
     // Until now it went at the old speed.
     move_on(s, Some(actor));
-    s.scripts.state.objects.motions.set_speed(actor, part(c), speed.clamp(0.0, FASTEST));
+    s.scripts.state.objects.motions.set_speed(actor, part(c), speed.clamp(-FASTEST, FASTEST));
     Act::Done
 }
 

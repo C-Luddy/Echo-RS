@@ -389,7 +389,20 @@ mod tests {
         assert!(count(&mut s, PAYLOAD_MISC) > 0);
         assert_eq!(hold(&mut s, true, [1, 0], 3), [CLAIMS_CHANGED, POINT_DONE, CHECKPOINT]);
         assert_eq!(count(&mut s, PAYLOAD_TRACKPOINT), 1);
+        let says = |s: &mut Session, step: &str| answers(s, &[(step, "output", &on(""))])[0].flag();
+        let states = ["R15NetPayloadIsPausedExpression", "R15NetPayloadLockedExpression", "R15NetPayloadIsAutodriveExpression"];
+        assert_eq!(states.map(|step| says(&mut s, step)), [false; 3]);
         run(&mut s, "R15NetPayloadSetPausedNode", &on(r#", "arg1": {"b": true}"#));
+        run(&mut s, "R15NetPayloadSetLockedNode", &on(r#", "arg1": {"b": true}"#));
+        assert_eq!(states.map(|step| says(&mut s, step)), [true, true, false]);
+        run(&mut s, "R15NetPayloadSetLockedNode", &on(r#", "arg1": {"b": false}"#));
+        assert_eq!(states.map(|step| says(&mut s, step)), [true, false, false]);
+        let on_it = ["R15NetPayloadNumAttackersClaimingExpression", "R15NetPayloadNumDefendersClaimingExpression"].map(|step| answers(&mut s, &[(step, "int output", &on(""))])[0]);
+        assert_eq!(on_it, [Value::Int(1), Value::Int(0)]);
+        let end = s.scripts.state.payload.payload.as_ref().and_then(|p| p.points.last()).unwrap().actor;
+        let along = ["R15TrackPointDistanceAlongTrackExpression", "R15TrackPointTrackLengthExpression"]
+            .map(|step| answers(&mut s, &[(step, "real output", &format!(r#"{{"actor": {{"s": "{end:016x}"}}}}"#))])[0]);
+        assert_eq!(along, [Value::Real(12.0); 2]);
         let halted = dist(&mut s);
         assert!(hold(&mut s, true, [1, 0], 2).is_empty());
         assert_eq!(dist(&mut s), halted);
@@ -397,6 +410,7 @@ mod tests {
         run(&mut s, "R15NetPayloadSetAutoDriveNode", &on(r#", "arg1": {"b": true}, "arg2": {"r": 0.5}"#));
         assert_eq!(hold(&mut s, true, [0, 1], 2), [CLAIMS_CHANGED]);
         assert!((dist(&mut s) - halted - 1.0).abs() < 0.01, "by itself, whoever holds it");
+        assert!(says(&mut s, "R15NetPayloadIsAutodriveExpression"));
         assert_eq!(sent_speed(&s), 0.5);
         run(&mut s, "R15NetPayloadSetAutoDriveNode", &on(r#", "arg1": {"b": false}, "arg2": {"r": 0.5}"#));
         run(&mut s, "R15NetPayloadSetPausedNode", &on(r#", "arg1": {"b": false}"#));
