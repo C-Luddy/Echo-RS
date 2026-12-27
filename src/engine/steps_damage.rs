@@ -262,7 +262,7 @@ pub mod tests {
         }
         assert_eq!(vars(&s), [0x0000_01dd_0000_0000, 0x0000_01dd_0000_0000, 1], "taken");
         let mut sent = Vec::new();
-        s.scripts.vars.due(0, false, &mut sent);
+        s.scripts.vars.changed_of(0, &mut sent);
         assert_eq!(sent.len(), 2, "both go out");
         s.send_gear(first, Out::new(To::All, SET_BITS, vec![0; 8]));
         assert_eq!(vars(&s), [STAND, STAND, 1], "its player left");
@@ -454,6 +454,7 @@ pub mod tests {
         ask[0x10..0x14].fill(0xff);
         ask[0x14] = CRATE as u8;
         ask[0x18..0x20].fill(0xff);
+        ask[0x20] = 1;
         ask[0x28] = 1;
         s.on_touch(first, &ask);
         s.on_mailbox(first, PHYSICS, 7, &state);
@@ -485,7 +486,7 @@ pub mod tests {
         s.gear.hurt(who, 170.0, crate::engine::gear::HURT_EXPLOSION, [0.0; 3], [1; 8], None);
         let flag = |out: Vec<Out>| out[0].body[20] & 8 != 0;
         assert!(!flag(s.gear.script_set_health(who, 50.0)), "hurt just now");
-        s.gear.due(Instant::now() + Duration::from_secs(30));
+        s.gear.regen_frame(Instant::now() + Duration::from_secs(30), false);
         assert!(flag(s.gear.script_set_health(who, 60.0)));
     }
 
@@ -540,12 +541,11 @@ pub mod tests {
         run(&mut s, "R15DamageableRespawnNode", &respawn(false));
         assert_eq!(q(&mut s, 0)[..3], whole[..3]);
 
-        // A living player too, in a match as well, where his own game's ask for it is dropped.
+        // A living player too, in a match as well.
         s.gear.set_match(1);
         before(&mut s);
         heard(&mut s);
         run(&mut s, "R15NetDamageableSetCurrentHealthNode", &set(2.0));
-        assert!(s.gear.on_message(addr, crate::engine::gear::PLAYER_RESPAWN, &ask, Instant::now()).is_empty());
         run(&mut s, "R15DamageableRespawnNode", &respawn(false));
         assert_eq!(q(&mut s, 0)[..3], whole[..3]);
         before(&mut s);

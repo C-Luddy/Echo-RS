@@ -344,7 +344,7 @@ mod tests {
     }
 
     fn grab(s: &mut Session, slot: u32, set: u32, entry: u32) {
-        s.touch.insert((set.into(), entry), TouchEntry { owner: slot, stamp: 0, generation: 1, held: false });
+        s.touch.insert((set.into(), entry), TouchEntry::new(slot, 1));
         s.loose_granted(s.slot_addr[slot as usize].unwrap(), true, set, entry, 1);
     }
 
@@ -444,7 +444,7 @@ mod tests {
     }
 
     fn has_main_disc(s: &mut Session, slot: u32) {
-        s.touch.insert((msg::DISC_OBJECT_ID.into(), 0), TouchEntry { owner: slot, stamp: 0, generation: 1, held: false });
+        s.touch.insert((msg::DISC_OBJECT_ID.into(), 0), TouchEntry::new(slot, 1));
         (s.arena.granted, s.arena.server_disc, s.arena.disc_resets) = (slot, false, 1);
     }
 
@@ -545,6 +545,7 @@ mod tests {
             ask[4..6].copy_from_slice(&seq.to_le_bytes());
             ask[0x10..0x14].copy_from_slice(&NOBODY.to_le_bytes());
             ask[0x14..0x18].copy_from_slice(&entry.to_le_bytes());
+            ask[0x20] = 1;
             s.on_touch(from, &ask);
             if object == set {
                 assert_eq!(s.touch[&(set.into(), entry)].owner, 0, "request {seq}");
@@ -596,7 +597,7 @@ mod tests {
         use super::super::steps_players::tests::run;
         let (mut s, _) = three_discs("three_discs_out");
         let main = s.map.as_ref().and_then(|m| m.disc()).unwrap();
-        let mut told = |s: &mut Session| {
+        let told = |s: &mut Session| {
             let now = s.now_us();
             s.loose_frame(1, now);
             steps_objects::before(s);

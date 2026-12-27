@@ -159,7 +159,7 @@ Splash (2026-11-16, after the user found METEOR / COMET / DETONATOR did nothing)
 player positions come from each client's 64-byte body physics (object `8ec21d00`,
 19-bit mm fields at bits 267/286/305, minus 250000), thrown ordnance from its area
 object (`26452bfc`). `ActivateExplosion` (METEOR, COMET), DETONATOR (radius 3),
-STUN FIELD (stuns each victim once: `SR15StunMsg` target = slot, 0x0c for the dummy)
+STUN FIELD (stuns each victim once; see "Native networking pass" for whom and how)
 and DOT FIELD (ticks per `grenade_properties.dot`) send `ExplosionPlayerDamage` to all
 (victim `f234d509...` with byte 0 xor slot) plus the thrower's hit markers. The
 training dummy is only at its one recorded position (43.95, 1.12, -25.42): the dummy
@@ -845,7 +845,7 @@ level through replicated vars; we sent only state/clock/countdown, over a baseli
   falloff on barriers (one partial sample: 97 of 140 about 2 m off), `CAPTURE_ROUNDS_TO_WIN` (both native capture
   matches ended 2-0: first to two fits, a 1-1 was never seen; the rule is in the match script).
 
-## Arena disc desync fixes (2026-11-17; untested in game, not committed)
+## Arena disc desync fixes (2026-11-17; the parts on silent holders, `DISC_SILENCE`, reset counts and stamps are replaced by the "Native networking pass")
 
 - **Silent or departed holder**: in play, if the holder (`arena.granted`, else `disc_owner`) has left or sent no
   disc state for `DISC_SILENCE` (1 s; native never paused over 0.2 s), `Arena::park_disc` takes the disc: the
@@ -867,7 +867,7 @@ level through replicated vars; we sent only state/clock/countdown, over a baseli
 - Suspected, not changed. Lobby: a previous owner's records are still relayed after a grant (the arena
   drops them). Pause: nothing holds the disc server-side while paused.
 
-## Relay timing (2026-11-17; untested in game, not committed)
+## Relay timing (2026-11-17; early sends are gone since the "Native networking pass")
 
 - **Frame clock**: `engine::frame_ticks` — one `frame-clock` thread sleeps to each frame's exact time and wakes
   every game server through a watch channel (a late frame is skipped). The tokio interval it replaces lands on
@@ -1026,3 +1026,62 @@ ReVault is reached over HTTP with `EchoCombat/.mcp.json` (read-only use; nothing
   lift) is the brawler room only now; lifting it in the combat area let players stun and block outside the
   room (the host's log: slot 1 "lifted" at (32.5, 1.6, -20.6), the gun range). Guns worked before v0.1.4 with
   `VAR_HOLD` never lifted. The server still relays stuns from the combat area (its stun ordnance, unverified).
+
+## Native networking pass (2026-12-27; tests only, not played yet)
+
+Everything below is read from echovr.exe (EchoDecomp) or the recordings, not chosen.
+- **Clock**: counts from the session, never from uptime (games compare 32-bit float seconds). Server objects carry their
+  frame's own time; +60 s made games extrapolate them.
+- **Transport**: one mailbox frame per tick, newest record of each mailbox, nothing between frames; reliable resends after
+  2x RTT, 60 ms at most. `repvars.rs` has the replicated var rule. Side effect, native's too: a player whose acks take over 100 ms
+  is sent the first ~300 vars again about every 0.1 s (~45 KB/s).
+- **Ownership** (`TouchEntry`, native 0x00d29ea0 / 0x00d83a40): a grab needs a view of the object newer than the possession.
+- **Voice** numbers run 0..=1022; relayed byte for byte.
+- **Stuns**: a punch stun is the puncher's game's word (`SR15StunPlayerMsg`, dummies `SR15StunMsg [space][punchable slot]`),
+  relayed. Explosion stuns are the server's. Lobby dummies: damageable slots 0x0b..0x17 = punchables 0..0x0c. War room: 0..11
+  in space `0bef8d109eafa108`.
+- **Explosion flags** (level rows, same on all maps): METEOR, COMET, DET, DOT 0x80 owner too; STUN FIELD 0x890 stun, owner, each once;
+  ARC MINE 0x550 stun, nearest only, players only, chain; the chain explosion on every player's body 0x15d0, own team's
+  nearest, 4 m, 1.25 s later; INSTANT REPAIR 0x3380. Nobody already stunned or down is stunned.
+  NEUTRON / CIRCUIT BREAKER is the wall's own copy of the STUN FIELD explosion (EchoCombat `fix_point.py`): centred on the
+  wall as placed, owner and dummies too (netrec-combustion-20261116-server 274.526, the only one recorded).
+  Ours differs once, on the host's wish: dummies set ARC MINEs off and are stunned by them.
+- **`GameFireGun` byte 0** = 15 x weapon + the shooter's slot (assault 0, blaster 1, COMET 2, METEOR 3, magnum 4, SMG 5,
+  chain 6, rifle 7). Comparing it with slot 0's value made every other slot's COMET a METEOR.
+- **Replay check**: `replay_lobby` with `REPLAY_LEVEL` and `REPLAY_TEAMS` (who killed whom gives them) runs a native server
+  recording's client messages through `Gear` and writes both servers' answers side by side. Left over on Fission 2026-11-16:
+  3 of 55 COMET blasts at the edge of their reach, and a rolling STUN FIELD that hits 0.27 s early: native measures to the
+  posed limbs, which clients do not send.
+- **Payload lean** (`Track::turn`): each track point has a rotation in the level (`combat_<map>_track.txt`, last four
+  numbers); native blends the two either side, and the payload's centre is `PAYLOAD_CENTRE` off the track in that turned
+  frame. Every recorded frame of both maps fits (25,187: 6 mm, 0.2 degrees). Fission's lift points are level, so it sinks
+  level. "The payload never pitches" (v0.2.6) was wrong. Test data: `combat_payload_native.txt`.
+- **Rest speed** (`body::REST_SPEED`) 0.03 m/s, from every flight native's server flew itself in four lobby recordings
+  (`tools/prop_flights.py`, `replay_flights`): ours a second on is within 5 cm in 12,127 of 12,385 looks, and stopped where
+  native went on in 4 (252 at the old 0.2). Not native's: the Fury's steering (what turns it is unknown), and objects that
+  leave the lobby go home (native lets them fly off for good: a snowball in netrec-native-xmas-20261220).
+- **First grab** (0.9.2): `TouchEntry::untouched` counts as nobody's since the session began. Made at the first request and
+  counted from then, that request was always too old (`may_take`: since <= stamp), so every object took two grabs.
+- **Lobby panes** (0.9.2): actors carry collision too (type 0x96832b652460ecde, see `gen_combat_collision.py`), flags 900af0c4
+  and 900af080. Native's discs and toys turn there in 6 recordings, its own server-flown ones included; none goes through.
+  The 900af080 ones, the doors to the combat room and its barriers (`walls::lobby`) are taken as solid like them, with no
+  recording of an object there. Left out: the combat room's four spawn gates (shape 2dd57c023b49ebe1), and bodies 8006f0c4.
+- **The game install the collision comes from must be stock**: up to 0.9.1 lobby_collision.bin was a modded mpl_lobby_b2.
+  The stock one has 5 kept bodies: 20848, 21266, 21083, 20933 and 6078 triangles.
+- **Private round clock**: loses a frame on each step into certain match states (`clock_state`).
+- **Not confirmed** (never in a recording): `SR15NetCancelGoal`'s component number (inferred), an ARC MINE stun actually passing on,
+  `PropertyModifiersAdd` / socket / tether / `RemoveStun` / `InputPullPin` / `CooldownRefundRequest` (relayed as the handlers read).
+  Not sent: `SynchronizeCreateMagazine` (native sends a joiner the ordnance already out, before their level listens for it;
+  the actor type in it is unknown).
+
+## Dummies, pouch timer, spectators (2026-12-27)
+
+- Dummies: `src/engine/data/dummies.txt` from `tools/gen_dummies.py` (`--check`), 16 boxes each. Native tests a blast
+  against each part's box and reports its middle (0x001992d0); `stun` and `arc` leave arms and legs out. Known misses of
+  ours: a COMET on the far side of a thin pane (walls are kept to 1 cm), a METEOR within 1 cm of its reach.
+- Pouch: one wait per pouch (`CR15NetMagazinePouchCS::UpdateServer`, 0x00d86790); `Gear::end_wait`.
+- Boost, brake, thrusters and stunned are bits 8, 9, 10/11 and 0 of the 28 at bit 132 of `PlayerStateMsg`; the listener's
+  game plays their sounds when a bit flips between two states (0x00cce580). Passed on unchanged: none lost in the
+  2026-12-08 recordings (103 boosts). A sender's stall longer than a boost (~0.2 s) loses it, on native too.
+- Places: the server gives none. The game picks its spawn from team and team slot; bodies are +-250 m in 1 mm steps.
+  A spectator sends no body or state, and native sends none for them.

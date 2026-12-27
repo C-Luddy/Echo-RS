@@ -225,8 +225,8 @@ impl Cart {
 
     /// Where the object stands, and its rotation.
     pub fn place(&self) -> ([f32; 3], [f32; 4]) {
-        let ([x, y, z], _, turn) = self.p.pose(1.0);
-        ([x, y + PAYLOAD_RIDE, z], turn)
+        let (at, _, turn) = self.p.pose(1.0);
+        (at, turn)
     }
 
     /// The payload's record for players' games, stamped `now_us`.

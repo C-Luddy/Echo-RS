@@ -575,7 +575,7 @@ impl<'a> Surfaces<'a> {
     pub fn around(&self, p: V3, r: f32) -> Option<Vec<Tri>> {
         let most = if self.counted() { MOST_NEAR } else { usize::MAX };
         self.search(|looks| {
-            let mut near: Vec<Tri> = self.level.map(|w| w.near(p, r, self.objects.is_some(), most, looks).into_iter().map(|i| w.tris[i as usize]).collect()).unwrap_or_default();
+            let mut near: Vec<Tri> = self.level.map(|w| w.surfaces_near(p, r, self.objects.is_some(), most, looks)).unwrap_or_default();
             for door in self.doors_near(p.map(|x| x - r), p.map(|x| x + r), looks) {
                 // At least as far as `r` reaches in the door's own space, however it is stretched.
                 let grown = door.back.rows.iter().flatten().map(|x| x * x).sum::<f32>().sqrt();

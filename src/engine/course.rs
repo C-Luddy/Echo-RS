@@ -250,12 +250,30 @@ fn shape(s: &FileShape) -> Shape {
     }
 }
 
+/// A map file names no rotations of the track's points: there the payload faces the way it goes, always level. Where the
+/// track goes up or down more than along, it keeps the way it faced.
+fn level_turns(points: &[echo_server_map::TrackPoint]) -> Vec<[f32; 4]> {
+    let mut yaw = None;
+    let mut yaws: Vec<Option<f64>> = Vec::with_capacity(points.len());
+    for pair in points.windows(2) {
+        let [x, y, z] = [0, 1, 2].map(|k| pair[1].at[k] - pair[0].at[k]);
+        if x * x + z * z > y * y {
+            yaw = Some(x.atan2(z));
+        }
+        yaws.push(yaw);
+    }
+    yaws.push(yaw);
+    let first = yaws.iter().flatten().next().copied().unwrap_or(0.0);
+    yaws.into_iter().map(|yaw| (yaw.unwrap_or(first) / 2.0) as f32).map(|half| [0.0, half.sin(), 0.0, half.cos()]).collect()
+}
+
 /// None: it leads nowhere.
 fn track(points: &[echo_server_map::TrackPoint]) -> Option<Track> {
     let at = |kind| points.iter().filter(move |p| p.kind == Some(kind)).map(|p| p.m as f32);
     let end = points.last().filter(|p| points.len() > 1 && p.m > 0.0)?.m as f32;
     Some(Track {
         points: points.iter().map(|p| (p.n, p.m as f32, p.at.map(|x| x as f32))).collect(),
+        turns: level_turns(points),
         checkpoints: at(TrackKind::Checkpoint).chain([end]).collect(),
         autodrive: at(TrackKind::Stop).collect(),
     })

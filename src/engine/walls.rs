@@ -7,7 +7,8 @@
 //! cell its bounds touch); a line is tested against the triangles of the
 //! cells it passes. A map is loaded the first time one of its matches asks.
 
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 use super::combat::{LEVEL_COMBUSTION, LEVEL_DYSON, LEVEL_FISSION, LEVEL_GAUSS};
 
@@ -28,6 +29,8 @@ const MOST_NEAR: usize = 8_192;
 pub type Tri = [[f32; 3]; 3];
 
 pub struct Walls {
+    /// The walls these stand in, if they are only what comes and goes there.
+    base: Option<&'static Walls>,
     tris: Vec<Tri>,
     /// So many of them, the first ones, are solid. The disc and loose objects fly through the others.
     solid: u32,
@@ -82,6 +85,54 @@ pub fn take(looks: &mut u32, n: u32) -> bool {
     enough
 }
 
+/// What a loose lobby object bounces off: that lobby's surfaces, and those of
+/// the combat room's barriers that are up (`up`: a bit each, in the order of
+/// lobby_combat_barriers.txt).
+pub fn lobby(is_christmas: bool, up: u16) -> &'static Walls {
+    type Made = HashMap<(bool, u16), &'static Walls>;
+    static MADE: OnceLock<Mutex<Made>> = OnceLock::new();
+    let base = if is_christmas { christmas() } else { solid(super::msg::LEVEL_SOCIAL).expect("the lobby has walls") };
+    if up == 0 {
+        return base;
+    }
+    let mut made = MADE.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner());
+    // Kept for good: a few KB for each set of barriers that was ever up.
+    made.entry((is_christmas, up)).or_insert_with(|| {
+        let tris: Vec<Tri> = bodies(include_bytes!("data/lobby_barrier_collision.bin")).into_iter().enumerate().filter(|(i, _)| up & (1 << i) != 0).flat_map(|(_, t)| t).collect();
+        let solid = tris.len();
+        Box::leak(Box::new(Walls { base: Some(base), lo: base.lo, hi: base.hi, ..Walls::new(tris, solid) }))
+    })
+}
+
+/// The bodies of a collision file: `u32 bodies`, then per body `u32 vertices,
+/// u32 triangles`, the vertices (3 x i16 centimetres) and the triangles (3 x
+/// u16 indices).
+fn bodies(b: &[u8]) -> Vec<Vec<Tri>> {
+    let u32_at = |o: usize| b.get(o..o + 4).map_or(0, |s| u32::from_le_bytes(s.try_into().expect("4"))) as usize;
+    let i16_at = |o: usize| i16::from_le_bytes([b[o], b[o + 1]]);
+    let u16_at = |o: usize| usize::from(u16::from_le_bytes([b[o], b[o + 1]]));
+    let mut out = Vec::new();
+    let mut o = 4;
+    for _ in 0..u32_at(0) {
+        let (nv, nt) = (u32_at(o), u32_at(o + 4));
+        o += 8;
+        if o + 6 * (nv + nt) > b.len() {
+            break;
+        }
+        let verts: Vec<[f32; 3]> = (0..nv).map(|i| std::array::from_fn(|k| f32::from(i16_at(o + 6 * i + 2 * k)) / 100.0)).collect();
+        o += 6 * nv;
+        let mut tris = Vec::with_capacity(nt);
+        for i in 0..nt {
+            let ix: [usize; 3] = std::array::from_fn(|k| u16_at(o + 6 * i + 2 * k));
+            if ix.iter().all(|&v| v < verts.len()) {
+                tris.push(ix.map(|v| verts[v]));
+            }
+        }
+        o += 6 * nt;
+        out.push(tris);
+    }
+    out
+}
 fn key(p: [f32; 3]) -> (i32, i32, i32) {
     ((p[0] / CELL).floor() as i32, (p[1] / CELL).floor() as i32, (p[2] / CELL).floor() as i32)
 }
@@ -158,30 +209,8 @@ impl Grid {
 }
 
 impl Walls {
-    /// `u32 bodies`, then per body `u32 vertices, u32 triangles`, the vertices
-    /// (3 x i16 centimetres) and the triangles (3 x u16 indices).
     fn parse(b: &[u8]) -> Self {
-        let u32_at = |o: usize| b.get(o..o + 4).map_or(0, |s| u32::from_le_bytes(s.try_into().expect("4"))) as usize;
-        let i16_at = |o: usize| i16::from_le_bytes([b[o], b[o + 1]]);
-        let u16_at = |o: usize| usize::from(u16::from_le_bytes([b[o], b[o + 1]]));
-        let mut tris = Vec::new();
-        let mut o = 4;
-        for _ in 0..u32_at(0) {
-            let (nv, nt) = (u32_at(o), u32_at(o + 4));
-            o += 8;
-            if o + 6 * (nv + nt) > b.len() {
-                break;
-            }
-            let verts: Vec<[f32; 3]> = (0..nv).map(|i| std::array::from_fn(|k| f32::from(i16_at(o + 6 * i + 2 * k)) / 100.0)).collect();
-            o += 6 * nv;
-            for i in 0..nt {
-                let ix: [usize; 3] = std::array::from_fn(|k| u16_at(o + 6 * i + 2 * k));
-                if ix.iter().all(|&v| v < verts.len()) {
-                    tris.push(ix.map(|v| verts[v]));
-                }
-            }
-            o += 6 * nt;
-        }
+        let tris: Vec<Tri> = bodies(b).into_iter().flatten().collect();
         let solid = tris.len();
         Self::new(tris, solid)
     }
@@ -209,7 +238,7 @@ impl Walls {
                 hi[k] = hi[k].max(v[k]);
             }
         }
-        Self { tris, solid: solid as u32, grid, lo, hi }
+        Self { base: None, tris, solid: solid as u32, grid, lo, hi }
     }
 
     /// The triangles that touch a cell, by their numbers; `solid`: of the solid ones.
@@ -263,7 +292,7 @@ impl Walls {
         if len <= skip + skip {
             return false;
         }
-        self.crosses(a, d, skip / len, solid, looks)
+        self.base.is_some_and(|w| w.crosses(a, d, skip / len, solid, looks)) || self.crosses(a, d, skip / len, solid, looks)
     }
 
     /// Whether a wall crosses the line `a + t d`, `margin` of its length left out at each end.
@@ -284,7 +313,7 @@ impl Walls {
     }
 
     fn first_triangle(&self, a: [f32; 3], d: [f32; 3], solid: bool, looks: &mut u32) -> Option<(f32, Tri)> {
-        let mut best: Option<(f32, Tri)> = None;
+        let mut best = self.base.and_then(|w| w.first_triangle(a, d, solid, looks));
         self.along(a, d, solid, looks, |tri| {
             if let Some(t) = hit(tri, a, d).filter(|t| (0.0..=1.0).contains(t))
                 && best.is_none_or(|(first, _)| t < first)
@@ -362,7 +391,14 @@ fn normal(t: &Tri, d: [f32; 3]) -> Option<[f32; 3]> {
 impl Walls {
     /// Every surface that comes within `r` of `p`.
     pub fn around(&self, p: [f32; 3], r: f32) -> Vec<Tri> {
-        self.near(p, r, false, usize::MAX, &mut { MOST_LOOKS }).into_iter().map(|i| self.tris[i as usize]).collect()
+        self.surfaces_near(p, r, false, usize::MAX, &mut { MOST_LOOKS })
+    }
+
+    /// Like `near`, the surfaces themselves, with those of `base`.
+    fn surfaces_near(&self, p: [f32; 3], r: f32, solid: bool, most: usize, looks: &mut u32) -> Vec<Tri> {
+        let mut all = self.base.map(|w| w.surfaces_near(p, r, solid, most, looks)).unwrap_or_default();
+        all.extend(self.near(p, r, solid, most.saturating_sub(all.len()), looks).into_iter().map(|i| self.tris[i as usize]));
+        all
     }
 
     /// The numbers of the surfaces within `r` of `p`, or of some of them: at most `most`, and what `looks` allows.
@@ -507,7 +543,7 @@ mod tests {
     #[test]
     fn the_christmas_lobby_has_its_room_and_the_wings() {
         let (w, stock) = (christmas(), of(super::super::msg::LEVEL_SOCIAL).expect("lobby"));
-        assert_eq!(w.triangles(), 369_379);
+        assert_eq!(w.triangles(), 372_303);
         for (k, (lo, hi)) in [(-59.78, 78.75), (-9.74, 12.54), (-79.61, 22.61)].into_iter().enumerate() {
             assert!((w.lo[k] - lo).abs() < 0.01 && (w.hi[k] - hi).abs() < 0.01, "axis {k}: {} to {}", w.lo[k], w.hi[k]);
         }

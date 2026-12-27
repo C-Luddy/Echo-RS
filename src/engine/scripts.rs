@@ -93,8 +93,6 @@ const MOST_HEARD: usize = 1024;
 const MOST_REQUESTS: usize = 64;
 /// Told once for each level of the map, whose hash comes with it. A server has them all from the start.
 const LEVEL_ON: u64 = symbol("delegate_ongamespaceenabled");
-/// How long a change is repeated: updates go out unconfirmed.
-const REPEAT: Duration = Duration::from_millis(100);
 
 /// What the step files keep between frames.
 #[derive(Default)]
@@ -758,7 +756,7 @@ pub struct VarTable {
 }
 
 struct VarRow {
-    /// The session's name for it (`MapFile::session_key`).
+    /// The session's name for it.
     key: u64,
     ty: VarType,
     stream: usize,
@@ -819,8 +817,6 @@ impl Hasher for KeyHasher {
 pub struct NetVars {
     table: Arc<VarTable>,
     values: Vec<u64>,
-    /// Rows that still go out, and until when.
-    fresh: Vec<(u16, Instant)>,
     /// Every row that was ever changed.
     changed: Vec<u16>,
     /// Rows the server's own rules write in this match, see [`NetVars::follow`].
@@ -921,11 +917,6 @@ impl NetVars {
         let changed = new != *value;
         if changed {
             *value = new;
-            let until = Instant::now() + REPEAT;
-            match self.fresh.iter_mut().find(|(f, _)| *f == i) {
-                Some(f) => f.1 = until,
-                None => self.fresh.push((i, until)),
-            }
             if !self.changed.contains(&i) {
                 self.changed.push(i);
             }
@@ -936,23 +927,11 @@ impl NetVars {
         changed
     }
 
-    /// Adds to `out` what an update of `stream` carries now: the late changes, or with `all` every one there ever was.
-    /// Not those of the server's rules, which send them themselves.
-    pub fn due(&self, stream: usize, all: bool, out: &mut Vec<(u64, u64)>) {
+    /// Adds to `out` every variable of `stream` that ever changed. Not those of the server's rules, which send them
+    /// themselves.
+    pub fn changed_of(&self, stream: usize, out: &mut Vec<(u64, u64)>) {
         let row = |i: u16| Some((self.table.rows.get(usize::from(i)).filter(|r| r.stream == stream)?.key, *self.values.get(usize::from(i))?));
-        if all {
-            out.extend(self.changed.iter().filter(|i| !self.of_server.contains(i)).filter_map(|i| row(*i)));
-        } else {
-            out.extend(self.fresh.iter().filter(|(i, _)| !self.of_server.contains(i)).filter_map(|(i, _)| row(*i)));
-        }
-    }
-
-    /// After the updates went out.
-    pub fn went_out(&mut self) {
-        if !self.fresh.is_empty() {
-            let now = Instant::now();
-            self.fresh.retain(|(_, until)| *until > now);
-        }
+        out.extend(self.changed.iter().filter(|i| !self.of_server.contains(i)).filter_map(|i| row(*i)));
     }
 }
 

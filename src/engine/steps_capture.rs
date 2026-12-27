@@ -96,7 +96,7 @@ pub fn before(s: &mut Session) {
     let mut n = 0;
     for (addr, p) in &s.peers {
         // PHASE SHIFT's user can't take or hold the objective.
-        if p.stage != Stage::Joined || !matches!(p.team, TEAM_BLUE | TEAM_ORANGE) || !s.gear.present(*addr) || s.gear.immune(addr, "disable_objectives") {
+        if p.stage != Stage::Joined || !matches!(p.team, TEAM_BLUE | TEAM_ORANGE) || !s.gear.alive(*addr) || s.gear.immune(addr, "disable_objectives") {
             continue;
         }
         if let Some(at) = s.gear.body_pos(*addr)
@@ -119,7 +119,7 @@ fn run_volume(s: &mut Session, now: Instant, standing: &[(usize, u8, [f32; 3])])
         v.point.count(standing.iter().copied());
     }
     let taken = v.point.convert(dt, v.takes);
-    let (actor, news) = (v.actor, v.point.news(dt, v.space));
+    let (actor, news) = (v.actor, v.point.news(v.space));
     if taken {
         tell(s, POSSESSION_CHANGED, actor);
     }

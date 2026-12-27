@@ -19,6 +19,7 @@ pub mod gear_table;
 pub mod filter;
 pub mod god;
 pub mod replay;
+mod repvars;
 pub mod goal;
 mod link;
 pub mod map_balance;
@@ -66,17 +67,6 @@ pub struct EngineConfig {
     pub medigun: bool,
     /// What wakes the game server between packets and frames.
     pub drive: Drive,
-    /// Event drive: how long relayed player state is held to gather more
-    /// before it goes out ahead of the next server frame (0: it waits for
-    /// the frame).
-    pub relay_hold: Duration,
-}
-
-impl EngineConfig {
-    /// The session's relay hold: only in event drive.
-    fn session_relay_hold(&self) -> Option<Duration> {
-        (self.drive == Drive::Event && !self.relay_hold.is_zero()).then_some(self.relay_hold)
-    }
 }
 
 /// What runs a game server's timed work (resends, gear timers, late
@@ -393,8 +383,8 @@ async fn serve(idx: u32, port: u16, socket: &UdpSocket, mut link: Link, stop: &m
                         Err(_) => break,
                     }
                 }
+                // Answers go out with the next server frame (native).
                 if let Some(s) = session.as_mut() {
-                    s.flush_reliable();
                     send_udp(socket, s).await;
                     outbox.append(&mut s.fleet_out);
                 }
@@ -428,7 +418,6 @@ async fn serve(idx: u32, port: u16, socket: &UdpSocket, mut link: Link, stop: &m
                             info!(instance = idx, port, lobby = %s.info.lobby, events = n, "open-doors: the match's reached doors sent again");
                         }
                     }
-                    s.flush_reliable();
                     send_udp(socket, s).await;
                 }
             }
@@ -449,7 +438,6 @@ async fn serve(idx: u32, port: u16, socket: &UdpSocket, mut link: Link, stop: &m
                     // No service tick: the state checks ride on the frame.
                     veil_pass(socket, s, &mut veil).await;
                     s.poll();
-                    s.flush_reliable();
                 }
                 send_udp(socket, s).await;
                 outbox.append(&mut s.fleet_out);
@@ -838,7 +826,6 @@ fn on_fleet(
             let lobby = info.lobby;
             let mut sess = Session::new(info, cfg.arena_min_per_team);
             sess.load_ahead();
-            sess.set_relay_hold(cfg.session_relay_hold());
             #[cfg(test)]
             sess.seat_for_test(&c.settings_json);
             for k in early_keys.drain(..) {

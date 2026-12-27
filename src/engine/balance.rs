@@ -507,7 +507,7 @@ impl Default for Plan {
             sd_regulation_over_secs: 0.0,
             sd_round_over_secs: 5.0,
             round_over_secs: 15.0,
-            private_round_over_secs: 10.0,
+            private_round_over_secs: 15.0,
             post_round_over_secs: 3.0,
             celebration_secs: 10.0,
             personal_stats_secs: 15.0,

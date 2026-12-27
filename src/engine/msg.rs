@@ -130,6 +130,7 @@ pub const TOUCH_XFER_RELIABLE: u64 = h("SR15NetTouchOwnershipTransferReliable");
 pub const TOUCH_XFER_MAILBOX: u64 = h("SR15NetTouchOwnershipTransferMailbox");
 pub const TOUCH_GRANTED: u64 = h("SR15NetTouchOwnershipGranted");
 pub const TOUCH_DECLINED: u64 = h("SR15NetTouchOwnershipDeclined");
+pub const CANCEL_GOAL: u64 = h("SR15NetCancelGoal");
 pub const POST_SCORE: u64 = h("SR15NetReliablePostScoreUpdate");
 pub const STAT_UPDATE: u64 = h("SR15NetReliableStatUpdate");
 pub const TEAM_STAT_UPDATE: u64 = h("SR15NetReliableTeamStatUpdate");
@@ -327,6 +328,13 @@ pub const BTN_LOBBY: u64 = 0xc778_b098_5921_1cea;
 /// celebration's update, 0 when Lobby is pressed. The end podium (REMATCH /
 /// LOBBY) goes with it.
 pub const VAR_POST_MATCH: u64 = 0x5ef7_7e9e_acc1_27c0;
+/// On until a goal is scored in the round (name unknown; `mp_game_server_state`
+/// clears it on every goal, and sets it for a new round and a restart).
+pub const VAR_NO_GOAL_YET: u64 = 0x57d2_3680_9576_5c86;
+/// A match takes nobody new any more, or does again: sent to everyone in it,
+/// one byte (native 2026-12-09, 2026-12-08, 2026-11-20).
+pub const LOCK_ENTRANTS: u64 = h("SNSLobbyLockEntrants");
+pub const UNLOCK_ENTRANTS: u64 = h("SNSLobbyUnlockEntrants");
 /// Sent by the client by itself (twice) as post_match_celebration_update
 /// begins; not a button. Name unknown.
 pub const EV_CLIENT_AT_CELEBRATION: u64 = 0x184d_b492_6b1d_09de;
@@ -378,6 +386,8 @@ pub const SYM_NONE: u64 = 0xc8c3_3e48_347c_10b5;
 pub const SYM_PAUSED: u64 = 0x41d2_d73c_0f30_021a;
 pub const SYM_UNPAUSED: u64 = 0x23e3_8416_3cec_8162;
 pub const SYM_PAUSING: u64 = 0xb24c_4239_e89e_103e;
+/// The arena's wait between two rounds: `post_round_wait_enter`, `_update`.
+pub const ST_POST_ROUND_WAIT: [u64; 2] = [0x6077_aa3d_c058_f5dc, 0xcac7_7363_7fe7_6da5];
 pub const ST_RESTART_A: u64 = 0x6c19_a962_2753_9fac;
 pub const ST_RESTART_B: u64 = 0x3979_ba68_6488_ba64;
 
@@ -466,6 +476,8 @@ pub fn key_world_physics(frame: u64, index: u64) -> u64 {
 }
 pub const KEY_UPDATE_PINGS: u64 = 0xe32d_c7ca_d081_43a3;
 pub const VOICE_SLOT_STRIDE: u64 = 0x400;
+/// A voice packet's frame number (the low 10 bits of its word) runs 0..=1022.
+pub const VOICE_FRAMES: u16 = 1023;
 
 // ── Captured payloads ──────────────────────────────────────────────────────
 fn hex(s: &str) -> Vec<u8> {
@@ -702,26 +714,6 @@ pub fn with_var_added(payload: &[u8], hash: u64, value: u64) -> Vec<u8> {
     p.extend_from_slice(&hash.to_le_bytes());
     p.extend_from_slice(&value.to_le_bytes());
     p
-}
-
-/// `with_var_added` for many at once.
-pub fn set_vars(payload: &mut Vec<u8>, vars: &[(u64, u64)]) {
-    if payload.len() < 30 {
-        return;
-    }
-    let mut places: std::collections::HashMap<u64, usize> = vars_of(payload).iter().enumerate().map(|(i, (key, _))| (*key, 38 + i * 16)).collect();
-    for (key, value) in vars {
-        match places.get(key) {
-            Some(&at) => payload[at..at + 8].copy_from_slice(&value.to_le_bytes()),
-            None => {
-                places.insert(*key, payload.len() + 8);
-                payload.extend_from_slice(&key.to_le_bytes());
-                payload.extend_from_slice(&value.to_le_bytes());
-            }
-        }
-    }
-    let count = (payload.len() - 30) / 16;
-    payload[28..30].copy_from_slice(&(count as u16).to_le_bytes());
 }
 
 /// The cease fire var of entrant `(gen, slot)`: every entrant has its own, and

@@ -59,8 +59,6 @@ fn watch(s: &mut Session, steps: u64, late: u64, mut rules: impl FnMut(&mut Sess
         told.hear(s, players[0], step * frame_hz() / 10);
         if let Some((third, knows)) = third.as_mut().filter(|_| step <= late + 10) {
             knows.hear(s, *third, 0);
-            // He confirms his full set, as a game does: else it goes out again in place of the changes.
-            s.peers.get_mut(third).unwrap().rep_waiting.clear();
             let other: Vec<_> = knows.now.iter().filter(|(key, value)| told.now.get(*key).is_some_and(|v| v != *value)).collect();
             assert!(other.is_empty(), "the late joiner is told something else: {other:x?}");
             // In the arena all of the rules' variables go out once a second, as in the original.
@@ -80,8 +78,7 @@ fn combat_step(s: &mut Session, players: &[Player]) {
     c.step(0.1, players);
 }
 
-/// Guards players on a map file against values that jump between the running and the start ones: a full set goes out until it
-/// is confirmed. The game's own maps without a file stay as they were: there it holds the start values.
+/// Guards players against values that jump between the running and the start ones: a set goes out until it is confirmed.
 #[test]
 fn full_sets_hold_the_running_values_on_a_map_file_by_the_servers_rules() {
     use crate::engine::combat::LEVEL_DYSON;
@@ -96,7 +93,7 @@ fn full_sets_hold_the_running_values_on_a_map_file_by_the_servers_rules() {
             assert_eq!((s.map.is_some(), s.scripts.on), (has_file, false));
             let late = if has_file { 700 } else { 0 };
             let told = watch(&mut s, 1200, late, |s| combat_step(s, &[(0, true, Some([500.0; 3]), 0), (1, true, Some([500.0; 3]), 1)]));
-            assert_eq!(told.jumps.is_empty(), has_file, "{mode} on {level:016x}: {:#?}", told.jumps);
+            assert!(told.jumps.is_empty(), "{mode} on {level:016x}: {:#?}", told.jumps);
             if has_file {
                 assert_eq!(told.now[&(0, VAR_GAME_STATE)], s.combat.as_ref().unwrap().state, "{mode} on {level:016x}");
             }
@@ -176,8 +173,7 @@ fn a_variable_of_the_servers_rules_has_no_second_writer() {
     }
 }
 
-/// Guards players on a map file against the last match's values after a private restart: who won it and the rounds. The
-/// game's own maps without a file stay as they were: there nothing takes those values back.
+/// Guards players against the last match's values after a private restart: who won it and the rounds.
 #[test]
 fn a_private_restart_on_a_map_file_takes_the_last_matchs_values_back() {
     let players: [Player; 2] = [(0, true, Some([500.0; 3]), 0), (1, true, Some([500.0; 3]), 1)];
@@ -200,7 +196,6 @@ fn a_private_restart_on_a_map_file_takes_the_last_matchs_values_back() {
                 told.hear(s, first, s.frame);
                 for p in s.peers.values_mut() {
                     p.t.queued_mailbox.clear();
-                    p.rep_waiting.clear();
                 }
                 if step >= 10 && s.combat.as_ref().unwrap().phase == phase {
                     return told.now.clone();
@@ -225,6 +220,6 @@ fn a_private_restart_on_a_map_file_takes_the_last_matchs_values_back() {
         let after = until(&mut s, CombatPhase::Waiting);
         let mut old: Vec<_> = after.iter().filter(|(key, value)| before.get(*key).copied().unwrap_or(0) != **value).map(|((_, k), v)| format!("{k:016x} {v:x}")).collect();
         old.sort();
-        assert_eq!(old.is_empty(), has_file, "{level:016x}, still from the last match: {old:#?}");
+        assert!(old.is_empty(), "{level:016x}, still from the last match: {old:#?}");
     }
 }

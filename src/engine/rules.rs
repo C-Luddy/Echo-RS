@@ -306,11 +306,6 @@ impl Rules {
         self.v[ROW_GOAL_STOPS_TIME] != 0
     }
 
-    /// Starting scores (rows 0.2 / 0.3): [blue, orange].
-    pub fn start_scores(&self) -> [u32; 2] {
-        [self.v[2] as u32, self.v[3] as u32]
-    }
-
     /// The margin that ends the round early, if the mercy rule is on.
     pub fn mercy_margin(&self) -> Option<u32> {
         (self.v[ROW_MERCY_ON] != 0 && self.v[ROW_MERCY_MARGIN] > 0).then_some(self.v[ROW_MERCY_MARGIN] as u32)

@@ -301,7 +301,9 @@ impl Session {
         let Some(live) = self.fixtures.as_mut() else { return };
         let back: Vec<_> = live.loose.take_back().collect();
         for (set, entry, generation) in back {
-            self.touch.insert((set.into(), entry), TouchEntry { owner: u32::MAX, stamp: 0, generation, held: false });
+            let key = (set.into(), entry);
+            let seen = self.touch.get(&key).map_or(u32::MAX, |t| t.owner);
+            self.touch.insert(key, TouchEntry { seen, ..TouchEntry::new(u32::MAX, generation) });
             self.other_disc_touched(set, entry, u32::MAX, false);
         }
     }
@@ -321,9 +323,8 @@ impl Session {
         if self.props_slot.replace(slot) == Some(slot) {
             return;
         }
-        let stamp = self.prop_stamp(now_us);
         let (Some(live), peers) = (self.fixtures.as_mut(), &mut self.peers) else { return };
-        live.loose.broadcast(frame, stamp, |key, body| {
+        live.loose.broadcast(frame, now_us, |key, body| {
             for p in peers.values_mut().filter(|p| p.stage == Stage::Joined) {
                 p.t.queue_mailbox(PHYSICS, key, body);
             }

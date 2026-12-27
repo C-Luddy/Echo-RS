@@ -20,6 +20,15 @@ validated there against stock levels). Only "world solid" bodies are kept
 team shields. Sublevels are loaded at the level's origin (the client's
 log: "offset by (0.000, 0.000, 0.000)").
 
+The lobby's actors have collision of their own too (type 0x96832B652460ECDE,
+named by the level: 40-byte rows at its end, `[type u64][actor u64][..][enabled
+u32][kind u32][0 u32][CPhysicsResource u64]`, the body in the actor's frame):
+the panes and grids over its openings (`ACTORS`). In native recordings loose
+discs and toys turn at them over a hundred times, the native server's own too,
+and none goes through, thrown or in a hand. The combat room's 11 barriers are
+such actors as well; they come and go, so they get a file of their own
+(lobby_barrier_collision.bin, in lobby_combat_barriers.txt's order).
+
 Writes src/engine/data/combat_<map>_collision.bin (and arena_collision.bin,
 every body of mpl_arena_a, for bounce goals): u32 body count, then per
 body u32 vertex count, u32 triangle count, the vertices (3 x i16 each, world
@@ -35,6 +44,7 @@ from pathlib import Path
 # Beside this repo, or beside the one this is a worktree of.
 sys.path[:0] = [str(p / "echoquest-combat" / "tools") for p in Path(__file__).resolve().parents[2:] if (p / "echoquest-combat" / "tools").is_dir()]
 import echopkg  # noqa: E402
+import gen_combat_maps  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "src" / "engine" / "data"
@@ -76,8 +86,15 @@ LEVELS = {
 XMAS_ROOM = 0x41AED057D16A1544
 XMAS_PACKAGE = "d09afd15b1c75c04"
 ALL_BODIES = {"arena"}
+ACTOR_BODIES = 0x96832B652460ECDE
+# The flags the panes have, and the actors with them that are none: what lies
+# around in the combat room, its barriers, and its four spawn gates (nothing
+# recorded near those; rooms on both sides).
+PANE_FLAGS = {0x900AF0C4, 0x900AF080}
+BARRIER_SHAPES = {0xB5E0D135A165A52A, 0xB5E0D135A165A528}
+NOT_PANES = BARRIER_SHAPES | {0x2A164EAB3CEEC39F, 0x2DD57C023B49EBE1}
 # Written without the combat_ prefix.
-PLAIN = {"arena", "arena_solid", "lobby", "lobby_xmas"}
+PLAIN = {"arena", "arena_solid", "lobby", "lobby_xmas", "lobby_barrier"}
 
 
 def rotate(q, v):
@@ -120,31 +137,90 @@ def bodies(d: bytes):
         off = scalar + SCALAR + 80
 
 
-def level_of(path: Path, level: int) -> bytes | None:
-    """`level`'s collision from a map package: a `.kfclvl` or its unzipped folder."""
+def actor_bodies(get, level: int):
+    """The bodies of `level`'s actors in the level's frame, with their shape's name."""
+    d, t = get(ACTOR_BODIES, level), get(gen_combat_maps.NAMES, level)
+    if not d or not t:
+        sys.exit(f"no actors for {level:016x} in these packages")
+    index, table = gen_combat_maps.name_index(t), gen_combat_maps.transforms(t)
+    n = struct.unpack_from("<Q", d, 0x28)[0]
+    for i in range(n):
+        _, actor, shape = struct.unpack_from("<QQ16xQ", d, len(d) - 40 * (n - i))
+        body = get(CPHYS, shape)
+        if actor not in index or not body:
+            continue
+        row = table + 48 * index[actor]
+        q, at, by = struct.unpack_from("<4f", t, row), struct.unpack_from("<3f", t, row + 16), struct.unpack_from("<3f", t, row + 28)
+        for flags, bq, pos, scale, verts, tris in bodies(body):
+            own = [place(v, bq, pos, scale) for v in verts]
+            yield shape, flags, [place(v, q, at, by) for v in own], tris
+
+
+def place(v, q, pos, scale):
+    return tuple(p + r for p, r in zip(pos, rotate(q, (v[0] * scale[0], v[1] * scale[1], v[2] * scale[2]))))
+
+
+def package_of(path: Path, into: str) -> echopkg.Manifest:
+    """A map package: a `.kfclvl` (unzipped to `into`) or its unzipped folder."""
     if path.is_dir():
-        return echopkg.Manifest(path, XMAS_PACKAGE).get(CPHYS, level)
-    with zipfile.ZipFile(path) as z, tempfile.TemporaryDirectory() as t:
-        inside = "overlay/pkg/rad15/win10/"
+        return echopkg.Manifest(path, XMAS_PACKAGE)
+    inside = "overlay/pkg/rad15/win10/"
+    with zipfile.ZipFile(path) as z:
         for name in (f"manifests/{XMAS_PACKAGE}", f"packages/{XMAS_PACKAGE}_0"):
-            z.extract(inside + name, t)
-        return echopkg.Manifest(Path(t) / inside, XMAS_PACKAGE).get(CPHYS, level)
+            z.extract(inside + name, into)
+    return echopkg.Manifest(Path(into) / inside, XMAS_PACKAGE)
 
 
 def main() -> None:
+    with tempfile.TemporaryDirectory() as into:
+        write(into)
+
+
+def write(into: str) -> None:
     args = [a for a in sys.argv[1:] if a != "--check"]
     check, stale = len(args) < len(sys.argv) - 1, []
     m = echopkg.Manifest(Path(args[0]), "48037dc70b0ecab2")
     levels_of = dict(LEVELS)
     if len(args) > 1:
-        room = level_of(Path(args[1]), XMAS_ROOM)
+        room = package_of(Path(args[1]), into)
         levels_of = {"lobby_xmas": [XMAS_ROOM] + LEVELS["lobby"][1:]}
+    else:
+        levels_of["lobby_barrier"] = ["mpl_lobby_b_combat"]
     for name, levels in levels_of.items():
         out = []
         tri_total = 0
         lo, hi = [1e9] * 3, [-1e9] * 3
+        def add(world, tris):
+            nonlocal tri_total, lo, hi
+            assert len(world) < 65536
+            b = struct.pack("<II", len(world), len(tris))
+            for v in world:
+                cm = [round(c * 100) for c in v]
+                assert all(-32768 <= c < 32768 for c in cm), v
+                b += struct.pack("<3h", *cm)
+                lo = [min(a, c) for a, c in zip(lo, v)]
+                hi = [max(a, c) for a, c in zip(hi, v)]
+            for t in tris:
+                b += struct.pack("<3H", *t)
+            out.append(b)
+            tri_total += len(tris)
+
         for level in levels:
-            d = room if level == XMAS_ROOM else m.get(CPHYS, echopkg.sym(level))
+            christmas = level == XMAS_ROOM
+            symbol = level if christmas else echopkg.sym(level)
+            # What the christmas map does not bring is the game's own.
+            get = (lambda t, n: room.get(t, n) or m.get(t, n)) if christmas else m.get
+            if name == "lobby_barrier":
+                listed = [[float(x) for x in line.split()[4:7]] for line in (DATA / "lobby_combat_barriers.txt").read_text().splitlines() if line and line[0] != "#"]
+                found = [(world, tris) for shape, _, world, tris in actor_bodies(get, symbol) if shape in BARRIER_SHAPES]
+                assert len(found) == len(listed) == 11
+                for at in listed:
+                    middle = lambda w: [(min(v[k] for v in w) + max(v[k] for v in w)) / 2 for k in range(3)]
+                    world, tris = min(found, key=lambda f: math.dist(middle(f[0]), at))
+                    print(f"  barrier at {at}: {math.dist(middle(world), at):.2f} m off its shape's middle")
+                    add(world, tris)
+                continue
+            d = get(CPHYS, symbol)
             if not d:
                 # A file without one of its rooms is worse than none.
                 sys.exit(f"{name}: no collision for {level} in these packages")
@@ -153,21 +229,16 @@ def main() -> None:
                 print(f"  {level}: flags {flags:08x} verts {len(verts)} tris {len(tris)}{'' if kept else ' (skipped)'}")
                 if not kept or not tris:
                     continue
-                assert len(verts) < 65536
                 if not all(math.isfinite(s) and s != 0 for s in scale):
                     scale = (1.0, 1.0, 1.0)
-                world = [tuple(p + r for p, r in zip(pos, rotate(q, (v[0] * scale[0], v[1] * scale[1], v[2] * scale[2])))) for v in verts]
-                b = struct.pack("<II", len(world), len(tris))
-                for v in world:
-                    cm = [round(c * 100) for c in v]
-                    assert all(-32768 <= c < 32768 for c in cm), v
-                    b += struct.pack("<3h", *cm)
-                    lo = [min(a, c) for a, c in zip(lo, v)]
-                    hi = [max(a, c) for a, c in zip(hi, v)]
-                for t in tris:
-                    b += struct.pack("<3H", *t)
-                out.append(b)
-                tri_total += len(tris)
+                add([place(v, q, pos, scale) for v in verts], tris)
+            if name.startswith("lobby"):
+                panes = 0
+                for shape, flags, world, tris in actor_bodies(get, symbol):
+                    if flags in PANE_FLAGS and shape not in NOT_PANES:
+                        add(world, tris)
+                        panes += 1
+                print(f"  {level}: {panes} panes")
         blob = struct.pack("<I", len(out)) + b"".join(out)
         file = DATA / (f"{name}_collision.bin" if name in PLAIN else f"combat_{name}_collision.bin")
         print(name, tri_total, "triangles", len(blob), "bytes", "bounds", [round(v, 1) for v in lo], [round(v, 1) for v in hi])

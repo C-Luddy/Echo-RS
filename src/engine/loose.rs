@@ -403,7 +403,7 @@ impl Loose {
 
     /// The objects no player has, moving or not, one message a level at most. Of more than `MESSAGE_MAX` the moving ones go
     /// first, and the rest take turns.
-    pub fn broadcast(&mut self, frame: u64, stamp: u32, mut send: impl FnMut(u64, &[u8])) {
+    pub fn broadcast(&mut self, frame: u64, stamp: u64, mut send: impl FnMut(u64, &[u8])) {
         for (i, g) in self.groups.iter_mut().enumerate() {
             let (mut pick, mut n) = ([0; MESSAGE_MAX], 0);
             let (len, from) = (g.things.len(), g.turn);
@@ -425,7 +425,7 @@ impl Loose {
             let mut head = [0u8; 16];
             head[..4].copy_from_slice(&[0xff; 4]);
             head[4..8].copy_from_slice(&g.set().to_le_bytes());
-            head[8..12].copy_from_slice(&stamp.to_le_bytes());
+            head[8..16].copy_from_slice(&stamp.to_le_bytes());
             write_message(&mut self.body, &head, pick.iter().map(|k| &g.things[*k].e.record));
             send(FIRST_KEY + i as u64 * KEYS_A_SET + (frame % 180) * 0x11, &self.body);
         }

@@ -287,13 +287,13 @@ impl GearTable {
         self.gun_doing(damage).or_else(scout).map_or_else(|| heat(&Group(None)), |g| g.heat)
     }
 
-    /// A STUN FIELD's radius `t` after it went off: growing to its full size, eased out (fast first, then slowing).
-    /// Native (social lobby 2026-12-08, a rolling field): a player 0.85-0.98 m off in its first 0.2 s and 1.19 m off
-    /// at 0.58 s was left alone, then stunned at 1.16 m at 0.60 s; (2026-11-16) a dummy 0.99 m off at 0.41 s was not
-    /// hit, at 0.92 m it was.
+    /// A STUN FIELD's radius `t` after it went off: growing to its full size, slowly first, then fast. Native (social
+    /// lobby 2026-11-16): one rolling at a dummy, 0.68 m from its chest at 0.437 s and 0.61 m at 0.459 s, stunned it at
+    /// 0.449 s; growing fast first it would have at 0.35 s. (2026-12-08) A player 0.85-0.98 m off in its first 0.2 s and
+    /// 1.19 m off at 0.58 s was left alone, then stunned at 1.16 m at 0.60 s.
     pub fn stun_reach(&self, t: Duration) -> f32 {
         let p = if self.stun_growth_secs <= 0.0 { 1.0 } else { (t.as_secs_f32() / self.stun_growth_secs).clamp(0.0, 1.0) };
-        self.stun_radius * (1.0 - (1.0 - p).powf(self.stun_growth_exponent))
+        self.stun_radius * p.powf(self.stun_growth_exponent)
     }
 }
 

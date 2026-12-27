@@ -140,7 +140,7 @@ pub fn before(s: &mut Session) {
     let (mut holding, mut origin) = ([0u8; 2], u32::MAX);
     for (addr, p) in s.peers.iter().filter(|(_, p)| p.on_payload && p.stage == Stage::Joined) {
         // PHASE SHIFT's user can't take or hold the objective.
-        if !s.gear.present(*addr) || s.gear.immune(addr, "disable_objectives") {
+        if !s.gear.alive(*addr) || s.gear.immune(addr, "disable_objectives") {
             continue;
         }
         match p.team {
@@ -413,7 +413,7 @@ mod tests {
 
         run(&mut s, "R15NetPayloadResetToStartNode", &on(""));
         run(&mut s, "R15NetPayloadSetAutoDriveNode", &on(r#", "arg1": {"b": true}, "arg2": {"r": 1e30}"#));
-        run_payload(&mut s, start + Duration::from_millis(at), [0; 2], 0, true);
-        assert!((dist(&mut s) - 10.0).abs() < 0.01, "0.1 s at 100 m/s: no script gets it faster");
+        run_payload(&mut s, start + Duration::from_millis(at - 80), [0; 2], 0, true);
+        assert!((dist(&mut s) - 2.0).abs() < 0.01, "0.02 s at 100 m/s: no script gets it faster");
     }
 }

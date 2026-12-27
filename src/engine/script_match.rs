@@ -102,7 +102,6 @@ impl Session {
             self.arena.vars1.retain(|(k, _)| *k != key);
         } else {
             self.arena.set_var1(key, value);
-            self.arena.s1_until = self.frame + frame_hz();
         }
     }
 
@@ -148,7 +147,7 @@ impl Session {
         }
         if another_match {
             for p in self.peers.values_mut() {
-                p.rep_sent = false;
+                p.rep.clear();
             }
         }
     }
@@ -549,6 +548,7 @@ mod tests {
         let mut asked = [0; 2];
         // Whoever doesn't have it asks, and knows whose it is.
         let mut takes = |s: &mut Session| {
+            s.possessions();
             let owner = s.disc_touches().next().map_or(u32::MAX, |e| e.owner);
             let slot = usize::from(owner == 0);
             asked[slot] += 1;
@@ -667,26 +667,17 @@ mod tests {
                 p.rep_ready = true;
             }
             assert!(shown_next(&mut s, row.var).is_some(), "the full set");
-            for p in s.peers.values_mut() {
-                p.rep_waiting.clear();
-            }
             assert_eq!(shown_next(&mut s, row.var), None, "nothing changed");
             for state in [ST_PRE_MATCH, ST_PLAYING, ST_PRE_MATCH] {
                 if s.script_points {
                     set(&mut s, VAR_GAME_STATE, state);
                     // The rules screen of another match: everyone gets the full set again.
                     shown_next(&mut s, row.var);
-                    s.peers.values_mut().for_each(|p| p.rep_waiting.clear());
                 }
                 let before = s.arena.rules.v[rules::ROW_CATAPULT_TIME] as u32;
                 press(&mut s, row.page, row.row);
                 assert_eq!(shown_next(&mut s, row.var), Some(before + 1));
-                assert_eq!(shown_next(&mut s, row.var), Some(before + 1), "again, for a lost packet");
             }
-            for _ in 0..=frame_hz() {
-                shown_next(&mut s, row.var);
-            }
-            assert_eq!(shown_next(&mut s, row.var), None, "and then no more");
         }
     }
 
@@ -700,10 +691,12 @@ mod tests {
             let body: Vec<u8> = [0, 1, 0, 0, RULES[i].page, RULES[i].row].iter().flat_map(|v: &u32| v.to_le_bytes()).collect();
             s.on_rules_press(s.slot_addr[0].unwrap(), &body, false);
         };
-        // What this player's game shows after the next frame's full set, and what the server counts from.
+        // What this player's game shows if it asks for everything, and what the server counts from.
         let same = |s: &mut Session, slot: usize, want: [i32; 3]| {
             let addr = s.slot_addr[slot].unwrap();
-            s.peers.get_mut(&addr).unwrap().t.queued_mailbox.clear();
+            let p = s.peers.get_mut(&addr).unwrap();
+            p.t.queued_mailbox.clear();
+            p.rep.clear();
             s.frame += 1;
             s.next_script_frame();
             s.replicate();
@@ -725,7 +718,6 @@ mod tests {
         same(&mut s, 0, changed);
 
         let late = s.slot_addr[1].unwrap();
-        s.peers.values_mut().for_each(|p| p.rep_waiting.clear());
         s.on_message(late, DecodedMessage { size_bytes: 0, type_: msg::REPLICATED_READY, mailbox: 0, data: Vec::new() }, true);
         s.frame += frame_hz() / 2;
         same(&mut s, 1, changed);

@@ -68,7 +68,6 @@ impl Session {
             SCORE_BLUE | SCORE_ORANGE if a.phase == Phase::Playing && a.state == ST_PLAYING => {
                 a.end_disc();
                 a.goal(a.tick, name == SCORE_BLUE, a.last_goal.map_or(0, |g| g.points));
-                a.disc_back_at_launch = true;
                 self.decide_by_score();
             }
             START_SCORE_BLUE if waiting => self.update_rule(2),

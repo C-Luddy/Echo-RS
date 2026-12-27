@@ -104,20 +104,6 @@ impl MapBalance {
         built
     }
 
-    pub fn longest_respawn(&self) -> Option<Duration> {
-        let blocks = self.blocks();
-        let longest = |blocks: &Blocks, level: u64| -> Option<f64> {
-            let (_, body) = blocks.balance.iter().find(|(l, _)| *l == level)?;
-            let settings = balance::document(body, map_settings_name(level)?)?;
-            settings.get("spawn_timers")?.as_object()?.values().filter_map(Value::as_f64).reduce(f64::max)
-        };
-        let longer = |&(level, _): &(u64, Vec<u8>)| {
-            let own = longest(&blocks, level)?;
-            (own > longest(&msg::blocks(), level)?).then_some(own)
-        };
-        self.captured.iter().filter_map(longer).reduce(f64::max).map(Duration::from_secs_f64)
-    }
-
     /// Memory it takes, about: the captured blocks, and those for games with EchoCombat and without.
     pub fn bytes(&self) -> usize {
         self.captured.iter().map(|(_, body)| body.len() * 3).sum()
@@ -314,16 +300,6 @@ mod tests {
 
     fn arena(rules: Value) -> Value {
         document(&with_changes(LEVEL_ARENA, &[doc("mp_arena_rules", rules)]), "mp_arena_rules").unwrap()
-    }
-
-    /// Guards a map with long respawns: the server brings nobody back before his own game may ask.
-    #[test]
-    fn the_dead_wait_as_long_as_the_map_says() {
-        let captured = captured_document(LEVEL_DYSON, doc_id("mpl_combat_dyson_map_settings")).unwrap();
-        let (key, _) = captured["spawn_timers"].as_object().unwrap().iter().next().unwrap();
-        let map = |secs: f64| MapBalance::new("m", &[doc("my_map_map_settings", json!({"spawn_timers": {key.as_str(): secs}}))], &[LEVEL_DYSON]).unwrap();
-        assert_eq!(map(200.0).longest_respawn(), Some(Duration::from_secs(200)));
-        assert_eq!(map(1.0).longest_respawn(), None);
     }
 
     /// Guards the order: the server's own values, the map's, the host's.

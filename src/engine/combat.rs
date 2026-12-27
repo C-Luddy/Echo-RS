@@ -546,8 +546,6 @@ const LOCK_AT_POINTS: f32 = 0.75;
 const NEUTRAL: u16 = 2;
 /// No team converting the point.
 const NOBODY: u16 = 0xffff;
-/// While a team converts, its progress goes out this often.
-const CAPTURE_SEND_EVERY: f32 = 0.1;
 // ── Script vars (see the module notes) ─────────────────────────────────────
 /// The match's sub-phase symbol: before the team room, in it, a payload's
 /// round start (war room count), the round itself.
@@ -760,6 +758,8 @@ impl Script {
 pub struct Track {
     /// (trackpoint, metres, position)
     points: Vec<(u16, f32, [f32; 3])>,
+    /// Each point's own rotation (the level's), which the payload takes there.
+    turns: Vec<[f32; 4]>,
     checkpoints: Vec<f32>,
     /// Points flagged 0x20 (Fission's one, after its first checkpoint): where
     /// an autodrive from the checkpoint before them stops.
@@ -777,11 +777,12 @@ impl Track {
         Some(Self::parse(text))
     }
 
-    /// `trackpoint metres x y z flags` lines (flags 0x40: a checkpoint).
+    /// `trackpoint metres x y z flags rotation` lines (flags 0x40: a checkpoint).
     fn parse(text: &str) -> Self {
         let mut points = Vec::new();
         let mut checkpoints = Vec::new();
         let mut autodrive = Vec::new();
+        let mut turns = Vec::new();
         for l in text.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
             let w: Vec<&str> = l.split_whitespace().collect();
             let v: Vec<f32> = w.iter().take(5).filter_map(|x| x.parse().ok()).collect();
@@ -795,10 +796,12 @@ impl Track {
                 autodrive.push(v[1]);
             }
             points.push((v[0] as u16, v[1], [v[2], v[3], v[4]]));
+            let q: Vec<f32> = w.iter().skip(6).filter_map(|x| x.parse().ok()).collect();
+            turns.push(q.try_into().unwrap_or([0.0, 0.0, 0.0, 1.0]));
         }
         // The end is the last checkpoint.
         checkpoints.push(points.last().map_or(0.0, |p| p.1));
-        Self { points, checkpoints, autodrive }
+        Self { points, turns, checkpoints, autodrive }
     }
 
     #[cfg(test)]
@@ -810,11 +813,34 @@ impl Track {
         self.checkpoints.last().copied().unwrap_or(0.0)
     }
 
-    /// The track's own direction at `dist` (rises and drops included): the
-    /// way the payload moves.
+    /// The direction of the piece of track `d` is on (rises and drops
+    /// included): the way the payload moves (native).
     fn along(&self, d: f32) -> [f32; 3] {
-        let (a, b) = (self.pos((d - 0.5).max(0.0)), self.pos(d + 0.5));
+        let (i, _) = self.piece(d);
+        let (a, b) = (self.points[i].2, self.points[i + 1].2);
         [b[0] - a[0], b[1] - a[1], b[2] - a[2]]
+    }
+
+    /// The piece of track `d` is on (its first point's index), and how far
+    /// along it (0 to 1).
+    fn piece(&self, d: f32) -> (usize, f32) {
+        let p = &self.points;
+        let i = p.iter().position(|e| e.1 > d).unwrap_or(p.len() - 1).max(1) - 1;
+        (i, ((d - p[i].1) / (p[i + 1].1 - p[i].1).max(0.01)).clamp(0.0, 1.0))
+    }
+
+    /// The payload's rotation at `d`: that of the track points either side,
+    /// blended (native, every recorded frame of both maps within 0.2
+    /// degrees). It leans up and down Gauss's ramps by as much as 48 degrees;
+    /// the points of Fission's lift are level, so it goes down it level.
+    fn turn(&self, d: f32) -> [f32; 4] {
+        let (i, t) = self.piece(d);
+        let (a, b) = (self.turns[i], self.turns[i + 1]);
+        let dot: f32 = (0..4).map(|k| a[k] * b[k]).sum();
+        let s = if dot < 0.0 { -t } else { t };
+        let q = [0, 1, 2, 3].map(|k| a[k] * (1.0 - t) + b[k] * s);
+        let l = q.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-6);
+        q.map(|x| x / l)
     }
 
     /// How far to each side `smooth` rounds the track's corners at `d` for a
@@ -857,42 +883,27 @@ impl Track {
         [0, 1, 2].map(|k| c[k] + sum[k] / (2.0 * w))
     }
 
-    /// The rounded track's direction at `d`.
-    fn smooth_along(&self, d: f32, pspeed: f32) -> [f32; 3] {
-        let at = |d: f32| self.smooth(d, self.rounding(d, pspeed));
-        let (a, b) = (at((d - 0.1).max(0.0)), at((d + 0.1).min(self.end())));
-        [b[0] - a[0], b[1] - a[1], b[2] - a[2]]
+    /// Where the payload's centre is at `d`, the track's corners rounded by
+    /// `w`: off the track in the payload's own frame, so it leans with it.
+    fn centre(&self, d: f32, w: f32) -> [f32; 3] {
+        let (at, q) = (self.smooth(d, w), self.turn(d));
+        // `unrotate` by the inverse: turned with the payload.
+        let up = unrotate([-q[0], -q[1], -q[2], q[3]], PAYLOAD_CENTRE);
+        [0, 1, 2].map(|k| at[k] + up[k])
     }
 
-    /// Which way the payload faces at `dist`: along the track, always level
-    /// (native's payload keeps +Y up). Where the track drops (Fission's lift
-    /// after checkpoint 1: 2.79 m straight down) it faces the way it came,
-    /// then sinks. Only a near-vertical stretch used to be levelled: at the
-    /// lift's edge the track ran half flat, half down, and the payload
-    /// pitched 45 degrees nose-down (the "dive bomb").
-    fn facing(&self, dist: f32) -> [f32; 3] {
-        let dir = |d: f32| self.along(d);
-        let steep = |f: [f32; 3]| f[0] * f[0] + f[2] * f[2] < f[1] * f[1];
-        let f = dir(dist);
-        if !steep(f) {
-            return [f[0], 0.0, f[2]];
-        }
-        let mut back = dist;
-        while back > 0.0 {
-            back -= 0.5;
-            let g = dir(back.max(0.0));
-            if !steep(g) {
-                return [g[0], 0.0, g[2]];
-            }
-        }
-        [0.0, 0.0, 1.0]
+    /// How a faster payload's centre moves at `d`, for each metre of track:
+    /// the rounded corners, and its swing as it tips over a ramp.
+    fn centre_moves(&self, d: f32, pspeed: f32) -> [f32; 3] {
+        let at = |d: f32| self.centre(d, self.rounding(d, pspeed));
+        let (from, to) = ((d - 0.05).max(0.0), (d + 0.05).min(self.end()));
+        let (a, b) = (at(from), at(to));
+        [0, 1, 2].map(|k| (b[k] - a[k]) / (to - from).max(1e-3))
     }
 
     fn pos(&self, d: f32) -> [f32; 3] {
-        let p = &self.points;
-        let i = p.iter().position(|e| e.1 > d).unwrap_or(p.len() - 1).max(1);
-        let (a, b) = (p[i - 1], p[i]);
-        let t = ((d - a.1) / (b.1 - a.1).max(0.01)).clamp(0.0, 1.0);
+        let (i, t) = self.piece(d);
+        let (a, b) = (self.points[i], self.points[i + 1]);
         [0, 1, 2].map(|k| a.2[k] + (b.2[k] - a.2[k]) * t)
     }
 
@@ -949,7 +960,6 @@ pub struct Capture {
     counts: [u16; 2],
     points: [f32; 2],
     sent: Option<(u16, u16, [u16; 2], [u16; 2])>,
-    since_send: f32,
     /// Unlocked this round (native: the owner symbol stays "locked" until then).
     unlocked_once: bool,
 }
@@ -992,7 +1002,6 @@ impl Capture {
             counts: [0; 2],
             points: [0.0; 2],
             sent: None,
-            since_send: 0.0,
             unlocked_once: false,
         }
     }
@@ -1089,17 +1098,17 @@ impl Capture {
     }
 
     /// What players' games must hear of it now. Native sends nothing about a locked point.
-    pub fn news(&mut self, dt: f32, space: u64) -> Option<Out> {
+    pub fn news(&mut self, space: u64) -> Option<Out> {
         if self.locked {
             return None;
         }
-        self.since_send += dt;
         let state = (self.possession, self.converting, self.claims, self.counts);
-        if self.sent == Some(state) && (self.converting == NOBODY || self.since_send < CAPTURE_SEND_EVERY) {
+        // Native: every frame while a team is taking it (Dyson and Combustion
+        // server recordings: 4800 of 4876 updates one frame after the last).
+        if self.sent == Some(state) && self.converting == NOBODY {
             return None;
         }
         self.sent = Some(state);
-        self.since_send = 0.0;
         Some(Out::Reliable(CAPTURE_UPDATE, self.update(space)))
     }
 
@@ -1113,7 +1122,6 @@ impl Capture {
         self.counts = [0; 2];
         self.points = [0.0; 2];
         self.sent = None;
-        self.since_send = 0.0;
         self.unlocked_once = false;
     }
 
@@ -1311,17 +1319,11 @@ impl Payload {
         }
     }
 
-    /// Whether it is on the next checkpoint now. Clients draw the payload a
-    /// little ahead of the server's (they run it on from its last speed), so
-    /// players let go when they see it on the checkpoint and the server's
-    /// stopped just short: it only counted at the next push. Stopped within
-    /// CHECKPOINT_SNAP, it is there (and put exactly on it). One still pushed
-    /// runs up to it, as native's: put there early, it jumped at every
-    /// checkpoint.
+    /// Whether it is on the next checkpoint now. Native: a point that stops
+    /// it takes the rest of the way.
     fn snap_to_checkpoint(&mut self) -> bool {
-        let snap = if self.speed == 0.0 && self.hud.2 >= 0 { CHECKPOINT_SNAP } else { 0.01 };
-        let Some(&checkpoint) = self.track.checkpoints.get(self.next).filter(|&&c| self.dist >= c - snap) else { return false };
-        self.dist = self.dist.max(checkpoint);
+        let Some(&checkpoint) = self.track.checkpoints.get(self.next).filter(|&&c| self.dist >= c) else { return false };
+        self.dist = checkpoint;
         true
     }
 
@@ -1348,22 +1350,24 @@ impl Payload {
 
     /// Back to the start of the track.
     fn restart(&mut self) -> [Out; 2] {
-        let track = std::mem::replace(&mut self.track, Track { points: Vec::new(), checkpoints: Vec::new(), autodrive: Vec::new() });
+        let track = std::mem::replace(&mut self.track, Track { points: Vec::new(), turns: Vec::new(), checkpoints: Vec::new(), autodrive: Vec::new() });
         *self = Payload { pace: self.pace, sent: Some((0, 0, 0, 0)), ..Payload::new(self.handle, track) };
         [Out::Reliable(PAYLOAD_POS, self.point_message()), Out::Reliable(PAYLOAD_MISC, misc(self.handle, (0, 0, 0, 0)))]
     }
 
-    /// Where it stands (without `PAYLOAD_RIDE`), which way it moves there, and its rotation. `pspeed`: times the game's
+    /// Where its centre is, which way that moves for each metre of track, and its rotation. `pspeed`: times the game's
     /// speed.
     fn pose(&self, pspeed: f32) -> ([f32; 3], [f32; 3], [f32; 4]) {
         let round = self.track.rounding(self.dist, pspeed);
-        let along = if round > 0.0 { self.track.smooth_along(self.dist, pspeed) } else { self.track.along(self.dist) };
-        let facing = if round > 0.0 && along[0] * along[0] + along[2] * along[2] >= along[1] * along[1] {
-            [along[0], 0.0, along[2]]
+        // Along the track itself (native; down the lift too).
+        let moves = if round > 0.0 {
+            self.track.centre_moves(self.dist, pspeed)
         } else {
-            self.track.facing(self.dist)
+            let a = self.track.along(self.dist);
+            let l = dist(a, [0.0; 3]).max(1e-6);
+            a.map(|x| x / l)
         };
-        (self.track.smooth(self.dist, round), along, look_along(facing))
+        (self.track.centre(self.dist, round), moves, self.track.turn(self.dist))
     }
 
     /// The object set of `space` with the payload where it is (`Combat::payload_physics`), moving along its track at `mps`.
@@ -1385,17 +1389,14 @@ impl Payload {
         }
         d[4..8].copy_from_slice(&space.to_le_bytes()[..4]);
         d[8..16].copy_from_slice(&now_us.to_le_bytes());
-        let (at, along, turn) = self.pose(pspeed);
+        let (at, moves, turn) = self.pose(pspeed);
         let r = PHYS_HEAD_BITS + index * PHYS_RECORD_BITS;
-        let pos = [at[0], at[1] + PAYLOAD_RIDE, at[2]];
-        for (k, x) in pos.iter().enumerate() {
+        for (k, x) in at.iter().enumerate() {
             phys_set(&mut d, r + PHYS_POS + 19 * k, 19, (x * 1000.0 + 250_000.0).round().clamp(0.0, 524_287.0) as u32);
         }
         phys_set(&mut d, r + PHYS_ROT, 32, rotation_bits(turn));
-        // Velocity along the track itself (down the lift too), not the level facing.
-        let l = (along[0] * along[0] + along[1] * along[1] + along[2] * along[2]).sqrt().max(1e-6);
         for k in 0..3 {
-            phys_set(&mut d, r + PHYS_VEL + 12 * k, 12, (along[k] / l * mps * 32.0 + 1536.0).round().clamp(0.0, 4095.0) as u32);
+            phys_set(&mut d, r + PHYS_VEL + 12 * k, 12, (moves[k] * mps * 32.0 + 1536.0).round().clamp(0.0, 4095.0) as u32);
         }
         Some(d)
     }
@@ -2927,7 +2928,7 @@ impl Combat {
         if c.contested {
             out.push(Out::Event(EV_CAPTURE_CONTESTED, OBJECT_MODULE, c.handle, FILTER_ALL));
         }
-        out.extend(c.news(dt, space));
+        out.extend(c.news(space));
         let won = if c.points[0] >= to_win {
             Some(Winner::Blue)
         } else if c.points[1] >= to_win {
@@ -3072,8 +3073,8 @@ impl Combat {
 // The native server sends the match area's object set (owner ffffffff, set id
 // = the area, 4 records) with each other server frame, its time = that frame's,
 // mailbox key 0x2824 + (frame % 90) x 0x11. Only the payload's record ever
-// changes (Gauss record 0, Fission record 3): position 0.651 m above the track,
-// its own +Z along the track and +Y up, velocity along it. Without it the
+// changes (Gauss record 0, Fission record 3): the rotation of the track points
+// either side blended (`Track::turn`), velocity along the track. Without it the
 // clients' payload never moved, whatever the trackpoints said.
 /// The capture maps' match-area object set (native Dyson; Combustion's
 /// differs only in the area id at 4..8 and the time at 8..16).
@@ -3086,11 +3087,9 @@ const PHYS_ENTRY: usize = 11;
 const PHYS_POS: usize = 75;
 const PHYS_ROT: usize = 132;
 const PHYS_VEL: usize = 164;
-/// How far short of a checkpoint a payload pushed forward counts as on it (m):
-/// about how far ahead the clients draw it (1.25 m/s x ~0.25 s).
-const CHECKPOINT_SNAP: f32 = 0.35;
-/// The payload stands this far above its track's points.
-const PAYLOAD_RIDE: f32 = 0.651;
+/// The payload's centre from its track, in its own frame (so it leans with
+/// it): native's in every recorded frame of both maps, within 3 mm.
+const PAYLOAD_CENTRE: [f32; 3] = [0.0035, 0.651, 0.076];
 pub const PAYLOAD_PHYS_KEY: u64 = 0x2824;
 
 fn phys_set(d: &mut [u8], at: usize, n: usize, v: u32) {
@@ -3102,35 +3101,6 @@ fn phys_set(d: &mut [u8], at: usize, n: usize, v: u32) {
             d[i >> 3] &= !(1 << (i & 7));
         }
     }
-}
-
-/// A rotation (x, y, z, w) whose +Z is `f` and +Y as near world up as it can be.
-fn look_along(f: [f32; 3]) -> [f32; 4] {
-    let norm = |v: [f32; 3]| {
-        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-6);
-        [v[0] / l, v[1] / l, v[2] / l]
-    };
-    let cross = |a: [f32; 3], b: [f32; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-    let z = norm(f);
-    let x = norm(cross([0.0, 1.0, 0.0], z));
-    let y = cross(z, x);
-    // Columns x, y, z of the rotation matrix to a quaternion.
-    let (m00, m11, m22) = (x[0], y[1], z[2]);
-    let tr = m00 + m11 + m22;
-    let q = if tr > 0.0 {
-        let s = (tr + 1.0).sqrt() * 2.0;
-        [(y[2] - z[1]) / s, (z[0] - x[2]) / s, (x[1] - y[0]) / s, 0.25 * s]
-    } else if m00 > m11 && m00 > m22 {
-        let s = (1.0 + m00 - m11 - m22).sqrt() * 2.0;
-        [0.25 * s, (y[0] + x[1]) / s, (z[0] + x[2]) / s, (y[2] - z[1]) / s]
-    } else if m11 > m22 {
-        let s = (1.0 + m11 - m00 - m22).sqrt() * 2.0;
-        [(y[0] + x[1]) / s, 0.25 * s, (z[1] + y[2]) / s, (z[0] - x[2]) / s]
-    } else {
-        let s = (1.0 + m22 - m00 - m11).sqrt() * 2.0;
-        [(z[0] + x[2]) / s, (z[1] + y[2]) / s, 0.25 * s, (x[1] - y[0]) / s]
-    };
-    q
 }
 
 /// A rotation in a physics record: the index of the largest component (left
@@ -3289,10 +3259,11 @@ mod tests {
         assert!(v.contains(&Out::Event(FISSION_TOGGLE, OBJECT_MODULE, 0xf1, FILTER_ALL_ALT)));
         assert!(v.contains(&Out::Event(u64::MAX, OBJECT_MODULE, 0xeb, FILTER_ALL)));
         let p = c.payload.as_ref().expect("p");
-        let f = p.track.facing(57.9);
-        assert!(f[1].abs() < 1e-6 && (f[0] * f[0] + f[2] * f[2]) > 0.01, "level: {f:?}");
-        let g = p.track.facing(20.0);
-        assert!((f[0] * g[0] + f[2] * g[2]) != 0.0);
+        for d in [56.6, 57.9, 59.2] {
+            let q = p.track.turn(d);
+            let up = unrotate([-q[0], -q[1], -q[2], q[3]], [0.0, 1.0, 0.0]);
+            assert!(up[1] > 0.9999, "level at {d}: {up:?}");
+        }
     }
 
     /// Native Fission 2026-12-08, the payload home: state 8 with the level's
@@ -3373,31 +3344,53 @@ mod tests {
         }
     }
 
-    /// The payload never pitches: level all along Fission's track, the lift's
-    /// edge included (it dived nose-down there).
+    /// Native's own payload, every 1.2 m of both maps' recordings (up ramps
+    /// of 48 degrees, down, and Fission's lift): ours stands where it stood,
+    /// leaning as it leaned.
     #[test]
-    fn payload_stays_level_on_fission() {
-        let c = playing(fission());
-        let p = c.payload.as_ref().expect("p");
-        let mut d = 0.0;
-        while d <= p.track.end() {
-            let f = p.track.facing(d);
-            assert!(f[1].abs() < 1e-6 && (f[0] * f[0] + f[2] * f[2]) > 1e-4, "at {d}: {f:?}");
-            d += 0.1;
+    fn the_payload_leans_with_its_track_as_native_s() {
+        for (name, c) in [("gauss", gauss()), ("fission", fission())] {
+            let track = &c.payload.as_ref().expect("p").track;
+            let ours: Vec<([f32; 3], [f32; 4])> = (0..=(track.end() * 200.0) as usize)
+                .map(|i| {
+                    let d = i as f32 / 200.0;
+                    (track.centre(d, 0.0), track.turn(d))
+                })
+                .collect();
+            let (mut seen, mut steepest) = (0, 0.0f32);
+            for l in include_str!("data/combat_payload_native.txt").lines().filter_map(|l| l.strip_prefix(name)) {
+                let v: Vec<f32> = l.split_whitespace().map(|x| x.parse().expect("number")).collect();
+                let (off, q) = ours.iter().map(|(p, q)| (dist(*p, [v[0], v[1], v[2]]), q)).min_by(|a, b| a.0.total_cmp(&b.0)).expect("some");
+                assert!(off < 0.012, "{name} {v:?}: {off} m off");
+                let dot: f32 = (0..4).map(|k| q[k] * v[3 + k]).sum();
+                let turned = 2.0 * dot.abs().min(1.0).acos().to_degrees();
+                assert!(turned < 0.6, "{name} {v:?}: {turned} degrees off");
+                let up = unrotate([-q[0], -q[1], -q[2], q[3]], [0.0, 1.0, 0.0]);
+                steepest = steepest.max(up[1].min(1.0).acos().to_degrees());
+                seen += 1;
+            }
+            assert!(seen > 100 && steepest > 20.0, "{name}: {seen}, {steepest}");
         }
     }
 
-    /// Let go of just short of a checkpoint (where the clients already draw
-    /// it on the checkpoint), it counts without another push.
+    /// Native: a checkpoint counts when the payload gets there, not before,
+    /// and it stops on it exactly.
     #[test]
-    fn checkpoint_counts_when_let_go_just_short() {
+    fn a_checkpoint_counts_when_the_payload_is_there() {
         let mut c = playing(fission());
         let cp = c.payload.as_ref().expect("p").track.checkpoints[0];
         c.payload.as_mut().expect("p").dist = cp - 0.2;
         c.step(0.05, &[]);
+        assert_eq!(c.payload.as_ref().expect("p").next, 0, "let go just short: not yet");
+        for _ in 0..40 {
+            let me = on_payload(&mut c, 1);
+            c.step(0.05, &[me]);
+            if c.payload.as_ref().expect("p").next == 1 {
+                break;
+            }
+        }
         let p = c.payload.as_ref().expect("p");
-        assert_eq!(p.next, 1, "checkpoint 1 reached");
-        assert!(p.dist >= cp);
+        assert_eq!((p.next, p.dist), (1, cp));
     }
 
     /// Native Gauss: the clock hits 0 with attackers on it: overtime events
@@ -3938,11 +3931,11 @@ mod tests {
             let r = PHYS_HEAD_BITS + index * PHYS_RECORD_BITS;
             for k in 0..3 {
                 let (a, b) = (get(&native, r + PHYS_POS + 19 * k, 19) as i64, get(&ours, r + PHYS_POS + 19 * k, 19) as i64);
-                assert!((a - b).abs() < 120, "axis {k}: native {a}, ours {b}");
+                assert!((a - b).abs() < 5, "axis {k}: native {a}, ours {b}");
             }
             let (qa, qb) = (quat(get(&native, r + PHYS_ROT, 32)), quat(get(&ours, r + PHYS_ROT, 32)));
             let dot: f32 = (0..4).map(|i| qa[i] * qb[i]).sum();
-            assert!(dot.abs() > 0.995, "rotation: native {qa:?}, ours {qb:?}");
+            assert!(dot.abs() > 0.99999, "rotation: native {qa:?}, ours {qb:?}");
             // Nothing outside the payload's record changes (bar the time).
             for i in (128..PHYS_HEAD_BITS).chain(PHYS_HEAD_BITS..168 * 8).filter(|i| !(r..r + PHYS_RECORD_BITS).contains(i)) {
                 assert_eq!(get(&native, i, 1), get(&ours, i, 1), "bit {i}");

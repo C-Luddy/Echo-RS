@@ -197,7 +197,7 @@ impl Session {
             return own;
         }
         let (key, start) = self.scripts.vars.of_rules(key).unwrap_or((key, 0));
-        self.arena_changed.get(&key).map(|e| e.0).or_else(|| self.combat_sent.get(&key).copied()).unwrap_or(start)
+        self.rules_vars.get(&key).or_else(|| self.combat_vars.get(&key)).copied().unwrap_or(start)
     }
 
     /// What the variable steps read: a shared variable, or with `localvars` one that the object `actorname` has for itself.
@@ -304,7 +304,7 @@ mod tests {
             let a: SocketAddr = format!("10.0.6.{}:1", slot + 1).parse().unwrap();
             let mut p = joined_peer(Uuid::from_u128(slot as u128 + 1));
             (p.slot, p.generation) = (Some(slot), Some(0));
-            (p.rep_ready, p.rep_sent) = (true, true);
+            p.rep_ready = true;
             s.slot_addr[slot] = Some(a);
             s.peers.insert(a, p);
             a
@@ -352,8 +352,10 @@ mod tests {
             d[..4].copy_from_slice(&msg::DISC_OBJECT_ID.to_le_bytes());
             d[4] = seq;
             d[0x10..0x14].copy_from_slice(&believed.to_le_bytes());
+            d[0x20] = 1;
             d[0x28] = contact.into();
             s.on_touch(player, &d);
+            s.possessions();
             assert_eq!(s.arena.granted, 0);
         };
         let mut stamp = 0;

@@ -437,8 +437,8 @@ mod tests {
 
         // Another object somebody holds stays theirs when the disc changes hands.
         let other = (0x77, 0);
-        s.touch.insert(DISC, TouchEntry::default());
-        s.touch.insert(other, TouchEntry { owner: 1, held: true, ..TouchEntry::default() });
+        s.touch.insert(other, TouchEntry { owner: 1, held: true, ..TouchEntry::untouched() });
+        crate::engine::session::server_mute_tests::grab(&mut s, blue, 0, 1, 0, u32::MAX, true);
         s.on_mailbox(blue, PHYSICS, 7, &disc_state(0, 58_000, 1_000_000));
         assert!(!s.arena.server_disc, "blue has it");
         assert_eq!((s.touch[&DISC].owner, s.touch[&other].owner), (0, 1));

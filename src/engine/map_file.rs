@@ -109,8 +109,6 @@ struct Mode {
     /// Players in a team, as the maker set it.
     team_size: Option<u8>,
     baseline: Vec<Vec<u8>>,
-    /// From the map's name of a variable to the session's, where they differ.
-    keys: HashMap<u64, u64>,
     vars: Arc<VarTable>,
     script_match: Arc<MatchFacts>,
     /// One for each kind of client.
@@ -542,7 +540,6 @@ impl MapFile {
                     fixtures: fixtures.clone(),
                     team_size,
                     baseline: baseline.clone(),
-                    keys: keys.clone(),
                     vars: vars.clone(),
                     script_match: Arc::new(script_match),
                     aliases: aliases.clone(),
@@ -589,11 +586,6 @@ impl MapFile {
     /// The gear settings of its matches, if its maker changed any.
     pub fn weapons(&self) -> Option<Arc<super::gear_table::GearTable>> {
         self.balance.as_ref()?.weapons()
-    }
-
-    /// The longest wait of a dead player its settings know, if they changed it to more than the game's own.
-    pub fn longest_respawn(&self) -> Option<std::time::Duration> {
-        self.balance.as_ref()?.longest_respawn()
     }
 
     /// It stands in for a level of the game itself, by the host's word (`--stock-map`) or the CDN's list.
@@ -645,11 +637,6 @@ impl MapFile {
         let handles = runs().map(|run| run.object.handle.unwrap_or(0x0fff)).collect();
         let levels = runs().map(|run| self.map().levels.get(run.object.level).map_or(u64::MAX, |l| l.level)).collect();
         Some(ScriptStart { rows, handles, levels, vars: mode.vars.clone() })
-    }
-
-    /// The session's own name for one of the map's variables.
-    pub fn session_key(&self, mode: u64, key: u64) -> u64 {
-        self.modes.get(&mode).and_then(|m| m.keys.get(&key)).copied().unwrap_or(key)
     }
 
     /// The objects the arena's rules send their events to.
