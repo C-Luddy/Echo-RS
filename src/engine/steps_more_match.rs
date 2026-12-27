@@ -65,9 +65,13 @@ pub fn steps() -> Vec<HostStep<Session>> {
             let state = &s.scripts.state.objects;
             Value::Real(state.speed(state.row(own_if_unset(c, 0))))
         }),
-        HostStep::ask_text("R15NetGoalTypeStringExpression", "goaltypestring", &["goaltype"], |_, c| {
-            let known = u16::try_from(c.int(0)).ok().filter(|t| (1..=GOAL_SELF).contains(t));
-            Text::new(known.map_or("[INVALID GOAL TYPE]", |t| goal_type_name(t, 0)))
+        HostStep::ask_text("R15NetGoalTypeStringExpression", "goaltypestring", &["goaltype"], |s, _| {
+            // As in the game it names the last goal's type, whatever `goaltype` says.
+            Text::new(match s.arena.last_goal.map_or(0, |g| g.kind) {
+                0 => "[NO GOAL]",
+                t @ 1..=GOAL_SELF => goal_type_name(t, 0),
+                _ => "[INVALID GOAL TYPE]",
+            })
         }),
         HostStep::ask(GAME, "numberofusers", &[], |s, _| Value::Int(steps_players::user_count(s))),
         HostStep::ask(GAME, "maxusers", &[], |_, _| Value::Int(MAX_SLOTS as i32)),
@@ -87,6 +91,15 @@ pub fn steps() -> Vec<HostStep<Session>> {
         HostStep::ask("R15NetAlignmentsExpression", "alignment2", &[], |_, _| Value::Int(NONE)),
         HostStep::ask("R15NetBodyTypesExpression", "arena", &[], |_, _| Value::Symbol(symbol("arena"))),
         HostStep::ask("R15NetBodyTypesExpression", "combat", &[], |_, _| Value::Symbol(symbol("combat"))),
+        HostStep::ask_text("R15NetBodyTypeToStatGroupExpression", "statgroup", &["bodytype"], |_, c| {
+            const ARENA: u64 = symbol("arena");
+            const COMBAT: u64 = symbol("combat");
+            Text::new(match c.symbol(0) {
+                ARENA => "arena",
+                COMBAT => "combat",
+                _ => "",
+            })
+        }),
         HostStep::ask("R15NetPlayerMatchStatExpression", "realval", &["statname", "userid"], |s, c| {
             let user = player_input(s, c, 1);
             let peer = user.and_then(|u| s.peers.get(s.slot_addr.get(u.slot)?.as_ref()?));

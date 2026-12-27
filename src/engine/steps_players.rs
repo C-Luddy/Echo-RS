@@ -284,7 +284,6 @@ pub fn steps() -> Vec<HostStep<Session>> {
         HostStep::ask("R15NetLobbyExpression", "channelid", &[], |_, _| Value::Symbol(u64::MAX)),
         HostStep::ask("R15NetLobbyStatusesExpression", "ingame", &[], |_, _| Value::Int(IN_GAME)),
         HostStep::ask("R15NetLobbyStatusExpression", "ingame", &[], yes),
-        HostStep::ask("R15NetLobbyStatusExpression", "joined", &[], yes),
         HostStep::ask("R15GameSettingsExpression", "enablestreamermode", &[], no),
         HostStep::ask("R15GameSettingsExpression", "voipmodeffect", &[], no),
         HostStep::ask("R15NetBalanceQueryExpression", "ioutput", BALANCE, |s, c| balance_value(s, c, 0, |v| Value::Int(v.int()))),
@@ -329,6 +328,10 @@ pub fn steps() -> Vec<HostStep<Session>> {
         HostStep::ask("R15NetIsLobbyMemberExpression", "userid", &["xplatformid"], |s, c| user(s, c).map_or(NOBODY, |u| u.id_value())),
         HostStep::ask("R15NetLoggedInUserExpression", "userid", &[], nobody),
         HostStep::ask("R15NetLoggedInUserExpression", "xplatformid", &[], nobody),
+        // Without a player of its own the game goes by what is played.
+        HostStep::ask("R15NetLoggedInUserExpression", "bodytype", &[], |s, _| {
+            Value::Symbol(symbol(if s.scripts.state.players.kind.1.is(Kind::COMBAT) { "combat" } else { "arena" }))
+        }),
         // Exit 1 is "notlocal", whoever is asked about.
         HostStep::act("R15NetLocalPlayerNode", &["specifyactor", "actor"], |_, _| Act::Exit(1)),
         HostStep::ask("R15NetUserIdExpression", "userid", &[], |_, c| user_of(c.sender)),
@@ -406,7 +409,8 @@ pub fn steps() -> Vec<HostStep<Session>> {
     ];
     steps.extend(ASKS_KIND.map(|(what, answer)| HostStep::ask("R15NetGameTypeExpression", what, &["gametype"], answer)));
     // On its way into a match, or kept out of one: never the case for the server that runs it.
-    const NOT_THE_LOBBYS_STATE: [&str; 16] = [
+    const NOT_THE_LOBBYS_STATE: [&str; 17] = [
+        "joined",
         "idle",
         "creating",
         "creationfailed",

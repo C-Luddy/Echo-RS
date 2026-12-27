@@ -117,6 +117,8 @@ pub fn before(s: &mut Session) {
         }
         for mover in &mut state.movers {
             mover.left = apart(&state.points, mover.from, mover.to);
+            // At once, not only when the match is on, and a switched off one too.
+            stand(s, &state.points, mover, 0.0);
         }
     }
     let passed = state.last.replace(now).map_or(0.0, |last| now.saturating_duration_since(last).as_secs_f32()).min(LONGEST_FRAME);
@@ -134,20 +136,30 @@ fn apart(points: &[Point], a: usize, b: usize) -> f32 {
 }
 
 /// One that a player has in his hand stays with him.
+fn is_ours(s: &Session, object: u64) -> bool {
+    !s.is_disc(object) && matches!(s.flying_owner(object), Some((u32::MAX, _)))
+}
+
 fn run(s: &mut Session, points: &[Point], mover: &mut Mover, passed: f32) {
-    let object = mover.object;
-    let ours = !s.is_disc(object) && matches!(s.flying_owner(object), Some((u32::MAX, _)));
-    if !ours || s.scripts.state.objects.is_switched_off(object) {
+    if !is_ours(s, mover.object) || s.scripts.state.objects.is_switched_off(mover.object) {
         return;
     }
     let had = (mover.from, mover.gone);
     mover.advance(points, mover.speed * passed);
+    stand(s, points, mover, if had == (mover.from, mover.gone) { 0.0 } else { mover.speed });
+}
+
+/// Puts it where it is on its way.
+fn stand(s: &mut Session, points: &[Point], mover: &Mover, speed: f32) {
+    let object = mover.object;
+    if !is_ours(s, object) {
+        return;
+    }
     let state = &mut s.scripts.state.objects;
     let [from, to] = [mover.from, mover.to].map(|k| state.place(points[k].object));
     let share = if mover.gone + mover.left > NOTHING { mover.gone / (mover.gone + mover.left) } else { 0.0 };
     let place = between(&from, &to, share);
-    let moved = had != (mover.from, mover.gone);
-    let speed = objects::unit(objects::sub(to.at, from.at)).filter(|_| moved).map_or([0.0; 3], |way| way.map(|x| x * mover.speed));
+    let speed = objects::unit(objects::sub(to.at, from.at)).map_or([0.0; 3], |way| way.map(|x| x * speed));
     if s.put_object(object, false, |p| (p.at, p.turn) = (place.at, place.turn)).is_some() {
         s.flying_carry(object, place.at, place.turn, speed);
     }
@@ -266,11 +278,13 @@ mod tests {
         is_at(after(&mut s, 30), PLACES[0]);
     }
 
-    /// A switched off one stands still, and so does every one while the match isn't on.
+    /// A switched off one stands still, and so does every one while the match isn't on: at its start point from the
+    /// first frame.
     #[test]
     fn it_stands_while_it_is_off() {
         let mut s = track("mpl_track_mover_off");
         let home = s.flying_body(CART).unwrap().p;
+        is_at(home, PLACES[0]);
         set_to(&mut s, 4.0);
         is_at(after(&mut s, 10), home);
         play(&mut s);

@@ -81,6 +81,8 @@ mod steps_players;
 mod steps_pushes;
 mod steps_select;
 mod steps_sources;
+#[cfg(test)]
+mod steps_table;
 mod steps_turns;
 mod steps_tethers;
 mod steps_track_movers;

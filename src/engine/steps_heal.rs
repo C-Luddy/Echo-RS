@@ -420,4 +420,28 @@ mod tests {
         assert!(settled(&s) && !slot(&mut s));
         assert!(s.scripts.heard.iter().any(|e| e.name == OFF && e.object == OBJECT && e.module == symbol("bubble")));
     }
+
+    #[test]
+    fn a_script_sets_a_bubbles_numbers() {
+        type Read = fn(&Numbers) -> f32;
+        let steps: [(&str, Read); 6] = [
+            ("R15NetHealBubbleSetHealAmountNode", |n| n.heal),
+            ("R15NetHealBubbleSetHealDurationNode", |n| n.duration),
+            ("R15NetHealBubbleSetHealRadiusNode", |n| n.radius),
+            ("R15NetHealBubbleSetMinHealAmountNode", |n| n.least),
+            ("R15NetHealBubbleSetSelfHealMultiplierNode", |n| n.own),
+            ("R15NetHealBubbleSetTimeToMaxHealNode", |n| n.whole_after),
+        ];
+        let fields = json!({"healamount": {"r": 40.0}, "duration": {"r": 4.0}, "radius": {"r": 5.0}});
+        let mut s = match_with_values("mpl_values_bubble_set", json!([row(OBJECT, "R14NetHealBubble", "bubble", fields)]));
+        for (k, (name, _)) in steps.iter().enumerate() {
+            step(&mut s, name, &on(&format!(r#", "arg1": {{"r": {k}.5}}"#)));
+        }
+        let numbers = s.scripts.state.heal.bubbles[0].numbers;
+        for (k, (name, read)) in steps.iter().enumerate() {
+            assert_eq!(read(&numbers), k as f32 + 0.5, "{name}");
+        }
+        let place = format!("actor:x{OBJECT:x} component:s=bubble");
+        super::super::steps_table::check_in(&mut s, &[("R15NetHealRadiusExpression", "output", &place, super::super::steps_table::Is::R(2.5))]);
+    }
 }
