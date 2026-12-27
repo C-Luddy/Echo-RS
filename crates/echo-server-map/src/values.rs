@@ -61,6 +61,14 @@ pub enum Field {
     NetSocket,
     NetPlug,
     Output,
+    TurretRange,
+    /// Seconds between two shots.
+    TurretRate,
+    TurretDamage,
+    /// The object it shoots.
+    TurretBullet,
+    BulletFlies,
+    BulletLasts,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -135,6 +143,12 @@ const FIELDS: &[(Field, &str, &str, Holds)] = &[
     (Field::NetSocket, "R14NetSocket", "linkevent", Holds::Symbol),
     (Field::NetPlug, "R14NetSocketPlug", "linkevent", Holds::Symbol),
     (Field::Output, "output", "value", Holds::Real),
+    (Field::TurretRange, "R15NetAutoTarget", "maxtargetdistance", Holds::Real),
+    (Field::TurretRate, "R15NetAutoTarget", "firerate", Holds::Real),
+    (Field::TurretDamage, "R15NetAutoTarget", "damage", Holds::Real),
+    (Field::TurretBullet, "R15NetAutoTarget", "bulletinstance", Holds::Symbol),
+    (Field::BulletFlies, "R14NetBullet", "distance", Holds::Real),
+    (Field::BulletLasts, "R14NetBullet", "lifetime", Holds::Real),
 ];
 
 #[derive(Debug, Default)]
@@ -349,6 +363,8 @@ mod tests {
             (Field::Mass, 0x5b8c_c538_e22a_d937),
             (Field::ConstraintOffset, 0xd570_3987_9ced_efc4),
             (Field::TransformShapes, 0x38ee_951a_26fb_816a),
+            (Field::TurretRange, 0x48cf_074c_4789_1a54),
+            (Field::BulletFlies, 0x4803_7cde_0e07_c1b2),
         ];
         for (field, key) in keys {
             let component = FIELDS.iter().find(|f| f.0 == field).unwrap().1;

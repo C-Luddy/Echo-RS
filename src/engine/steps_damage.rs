@@ -222,7 +222,7 @@ pub mod tests {
         own_map_with(name, |_| ())
     }
 
-    fn own_map_with(name: &str, change: impl FnOnce(&mut serde_json::Value)) -> (Session, [SocketAddr; 2], u32) {
+    pub fn own_map_with(name: &str, change: impl FnOnce(&mut serde_json::Value)) -> (Session, [SocketAddr; 2], u32) {
         let program = json!({"program": 1, "name": "own", "threads": 4, "vars": [], "functions": [], "starts": [{"on": "start", "step": 0}],
             "steps": [{"id": "1", "do": "While", "next": []}], "values": []});
         let level = custom_map(name, Some(program), |json| {

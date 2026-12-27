@@ -240,6 +240,10 @@ const BARRIER_EVENT: u64 = 0x2bcc_9f98_0382_27ff;
 pub const BARRIER_MODULE: u64 = 0x6aea_99ee_b2ba_b6c4;
 use super::msg::{ACTOR_DESTROY, COMPONENT_EVENT};
 
+mod turret;
+
+pub use turret::{Shot, TurretBody};
+
 /// A level's damageable net components (`tools/gen_combat_maps.py`): pool
 /// slot, net handle, max health, respawn seconds (0: stays down).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1198,6 +1202,8 @@ pub struct Gear {
     pub map_table: Option<Arc<GearTable>>,
     /// The match's walls, if its map file has some.
     pub map_walls: Option<Box<super::walls::doors::MapWalls>>,
+    /// Where the map's own turrets are, which shoot on this server too.
+    pub map_turrets: Vec<[f32; 3]>,
     /// Players a map's script keeps dead until it brings them back.
     held: HashSet<SocketAddr>,
 }
@@ -1303,6 +1309,7 @@ impl Gear {
             respawn_wait: MATCH_RESPAWN,
             map_table: None,
             map_walls: None,
+            map_turrets: Vec::new(),
             held: HashSet::new(),
         }
     }
@@ -1572,9 +1579,11 @@ impl Gear {
     /// Whether level geometry or a standing barrier stands between `a` and `b`
     /// (the first `skip` metres left out: the surface a blast sits on).
     fn line_blocked(&self, a: [f32; 3], b: [f32; 3], skip: f32) -> bool {
-        if self.level_blocked(a, b, skip) {
-            return true;
-        }
+        self.level_blocked(a, b, skip) || self.barrier_blocked(a, b, skip, None)
+    }
+
+    /// `without`: the handle of one that doesn't count.
+    fn barrier_blocked(&self, a: [f32; 3], b: [f32; 3], skip: f32, without: Option<u16>) -> bool {
         if let Some(walls) = &self.map_walls {
             walls.look(LOOKS_A_BARRIER * self.barriers.len());
         }
@@ -1582,7 +1591,7 @@ impl Gear {
             let mut target = [0u8; 8];
             target[..2].copy_from_slice(&bar.pool.to_le_bytes());
             target[4] = 1;
-            !self.area_health.get(&target).is_some_and(|h| *h <= 0.0) && bar.crosses(a, b, skip)
+            without != Some(bar.handle) && !self.area_health.get(&target).is_some_and(|h| *h <= 0.0) && bar.crosses(a, b, skip)
         }) || self.tac_wall_blocked(a, b, skip)
     }
 
@@ -3008,6 +3017,7 @@ impl Gear {
             // the shooter's client hit (native `NetBulletCollisionCB` damages
             // exactly it), a player's id in the body space or a pool handle in
             // the area's.
+            BULLET_COLLISION if self.is_turret_report(d) => Vec::new(),
             BULLET_COLLISION if d.len() == 64 => {
                 self.using_gear(from, now);
                 let checked = self.check_hit_damage(from, d);

@@ -82,6 +82,8 @@ mod steps_pushes;
 mod steps_select;
 mod steps_sources;
 mod steps_turns;
+mod steps_tethers;
+mod steps_turrets;
 mod steps_values;
 mod steps_weapons;
 #[cfg(test)]
@@ -123,6 +125,7 @@ pub struct State {
     sensors: steps_sensors::State,
     payload: steps_payload::State,
     lobby_member: steps_lobby_member::State,
+    turrets: steps_turrets::State,
     pub(super) lobby_owner: steps_lobby_owner::State,
     more_players: steps_more_players::State,
     values: steps_values::State,
@@ -330,6 +333,8 @@ impl Host for Session {
                 steps_sensors::steps(),
                 steps_payload::steps(),
                 steps_lobby_member::steps(),
+                steps_tethers::steps(),
+                steps_turrets::steps(),
                 steps_lobby_owner::steps(),
                 steps_hits::steps(),
                 steps_pushes::steps(),
@@ -412,6 +417,7 @@ impl Session {
     /// before.
     pub(super) fn start_scripts(&mut self) {
         self.scripts = Scripts::default();
+        self.gear.map_turrets.clear();
         self.fixtures = self.map.as_ref().and_then(|m| m.fixtures(self.info.mode)).map(fixtures::Live::new);
         let Some(file) = self.map.clone() else { return };
         let Some(ScriptStart { rows, handles, levels, vars }) = file.scripts(self.info.mode) else { return };
@@ -421,6 +427,7 @@ impl Session {
             lists: steps_lists::State::of_file(file.map()),
             expr: steps_expr::State::of_file(file.map()),
             sensors: steps_sensors::State::of_file(&file.map().scripts.values),
+            turrets: steps_turrets::State::of_file(&file.map().scripts.values, |object| self.breakable(object)),
             ..State::default()
         };
         let map = Map::new(rows, seed, Limits::default()).map_err(|p| p.text);
@@ -614,6 +621,7 @@ impl Session {
         steps_heal::before(self);
         steps_sensors::before(self);
         steps_payload::before(self);
+        steps_turrets::before(self);
         let work = self.extra_work();
         map.charge(work, || self.scripts.state.objects.objects.who_hung_most());
         let at_once = script_gate::said_in_a_frame(MAX_SLOTS, hz);
@@ -700,6 +708,7 @@ impl Session {
             && steps_modifiers::settled(self)
             && steps_heal::settled(self)
             && steps_sensors::settled(self)
+            && steps_turrets::settled(self)
             && steps_lobby_owner::settled(self)
             && steps_objects::walls_stand(self)
     }
