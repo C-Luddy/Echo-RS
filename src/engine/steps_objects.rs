@@ -568,7 +568,7 @@ impl State {
         std::mem::take(&mut self.objects.work).saturating_add(std::mem::take(&mut self.zones.work))
     }
 
-    fn put(&mut self, row: usize, place: Place, under_parent: bool) {
+    pub fn put(&mut self, row: usize, place: Place, under_parent: bool) {
         let State { objects, zones, walls_changed, .. } = self;
         objects.put(row, place, under_parent, |row, o| carry(zones, walls_changed, row, o));
     }
@@ -671,7 +671,7 @@ pub fn start(state: &mut State, map: &ServerMap) -> Result<(), String> {
     }
     for (actor, _) in &starts {
         if let Some(o) = objects.row(*actor, None).and_then(|row| objects.get_mut(row)) {
-            o.rest = o.local.at;
+            (o.rest, o.start) = (o.local.at, Some(o.local));
         }
     }
     let mut table = Zones::new(zones.iter().copied(), MAX_SLOTS)?;

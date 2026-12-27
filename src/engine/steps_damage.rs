@@ -134,7 +134,7 @@ pub fn most_shield(s: &mut Session, c: &Call) -> f32 {
 pub fn life(s: &mut Session, c: &Call) -> Option<ScriptLife> {
     if let Some(wall) = breakable(s, c) {
         let (health, _) = s.gear.barrier_life(wall)?;
-        return Some(ScriptLife { health, shield: 0.0, dead: health <= 0.0, shooter: s.breakable_hit_by(wall) });
+        return Some(ScriptLife { health, shield: 0.0, dead: health <= 0.0, shooter: s.breakable_hit_by(wall), hit: Default::default() });
     }
     let slot = player_input(s, c, 0)?.slot;
     if s.scripts.state.damage.read_in != s.scripts.frames {

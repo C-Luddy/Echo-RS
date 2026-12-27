@@ -63,7 +63,7 @@ fn sources(name: &str, output: &str) -> Option<&'static [u8]> {
         ("ComponentEnabledExpression", _) => &[SWITCHES],
         ("EnableComponentNode" | "EnableScriptActorComponentNode" | "R15ENABLEBUTTONINTERACTNODE", _) => &[SWITCHES],
         ("R15NetTouchInteractExpression", "held") => &[TOUCH],
-        ("ListExpression" | "ListItemAtIndexExpression", _) => &[LISTS],
+        ("ListExpression" | "ListItemAtIndexExpression" | "ListContainsActorExpression", _) => &[LISTS],
 
         // The same for the whole match, or worked out from the inputs alone.
         ("R15NetGameExpression", "matchissocial" | "matchisarena" | "matchiscombat" | "matchisprivate") => &[],
@@ -72,6 +72,9 @@ fn sources(name: &str, output: &str) -> Option<&'static [u8]> {
         ("ActorExpression", "nodeid") => &[],
         ("EqualExpression" | "secondstotime" | "IntToStringWithOrdinalSuffix", _) => &[],
         ("CDSpringRealExpression" | "CDSpringReal2Expression" | "CDSpringReal3Expression", _) => &[],
+        ("RotationFromForwardExpression" | "RotationFromForwardEulerExpression" | "EulerRotationFromVectorsExpression", _) => &[],
+        ("RotationToAngleAxisExpression" | "RotationAngularDistanceExpression" | "CDSpringRotationExpression", _) => &[],
+        ("SelectRealExpression" | "SelectReal2Expression" | "SelectReal3Expression" | "SelectReal4Expression", _) => &[],
         ("Real2BezierExpression" | "Real3ProjectOnPlaneExpression", _) => &[],
         ("ActorNodeIDExpression" | "NodeIDToActorExpression" | "ScriptComponentNameExpression" | "SymbolConcatExpression", _) => &[],
         _ => return None,

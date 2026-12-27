@@ -634,9 +634,23 @@ pub struct ScriptLife {
     pub dead: bool,
     /// Who landed the last hit (`gen << 16 | slot`), or all bits set.
     pub shooter: u32,
+    pub hit: LastHit,
+}
+
+/// The last hit on a player; all 0 without one.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LastHit {
+    /// The game's number for where it hit his body, or for a blast.
+    pub part: u32,
+    pub at: [f32; 3],
+    /// The way the shot flew.
+    pub along: [f32; 3],
 }
 
 impl ScriptLife {
+    /// Seconds after a hit until the shield comes back, and how long all of it takes.
+    pub const REGEN_DELAY: f32 = REGEN_DELAY.as_secs_f32();
+    pub const REGEN_SECS: f32 = FULL_HEALTH / REGEN_PER_SEC;
     pub const MAX_HEALTH: f32 = FULL_CORE;
     pub const MAX_SHIELD: f32 = FULL_HEALTH;
 }
@@ -1168,6 +1182,12 @@ impl Default for Gear {
 }
 
 impl Gear {
+    /// A hit on a player's record, without any of its rules.
+    #[cfg(test)]
+    pub fn hurt_for_test(&mut self, who: SocketAddr, part: u32, at: [f32; 3], along: [f32; 3]) {
+        self.lives.entry(who).or_default().hurt = Some((part, at, [0; 8], along));
+    }
+
     pub fn new() -> Self {
         let base = bitfield_base();
         let mut bits = [[0xff; 4]; BITS];
@@ -3381,6 +3401,7 @@ impl Gear {
             shield: if life.dead { 0.0 } else { life.health },
             dead: life.dead,
             shooter: if life.hurt.is_some() { life.by } else { u32::MAX },
+            hit: life.hurt.map_or(LastHit::default(), |(part, at, _, along)| LastHit { part, at, along }),
         }
     }
 

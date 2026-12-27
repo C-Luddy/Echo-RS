@@ -39,7 +39,7 @@ pub fn steps() -> Vec<HostStep<Session>> {
 }
 
 /// The numbers of input `k`, given as one or, in the inputs after it, one by one.
-fn lanes<const N: usize>(c: &Call, k: usize) -> [f32; N] {
+pub fn lanes<const N: usize>(c: &Call, k: usize) -> [f32; N] {
     match c.input(k) {
         Value::Vector(v) => std::array::from_fn(|i| v[i]),
         _ => std::array::from_fn(|i| c.real(k + 1 + i)),
@@ -47,7 +47,7 @@ fn lanes<const N: usize>(c: &Call, k: usize) -> [f32; N] {
 }
 
 /// As in the game, "no number" equals everything.
-fn equal(a: f32, b: f32) -> f32 {
+pub fn equal(a: f32, b: f32) -> f32 {
     let differ = (a - b).abs() > f32::EPSILON;
     if differ { 0.0 } else { 1.0 }
 }

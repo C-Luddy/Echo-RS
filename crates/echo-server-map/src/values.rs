@@ -24,6 +24,8 @@ pub enum Field {
     PlainTags,
     MaxHealth,
     MaxShield,
+    RegenDelay,
+    RegenDuration,
     GunType,
     SoundDistance,
     Mass,
@@ -54,7 +56,7 @@ impl Holds {
 }
 
 /// The component's type as scripts name it, its field's name in the game, and what that holds.
-const FIELDS: [(Field, &str, &str, Holds); 19] = [
+const FIELDS: [(Field, &str, &str, Holds); 21] = [
     (Field::BlastNear, "R14NetExplosion", "neardamageradius", Holds::Real),
     (Field::BlastFar, "R14NetExplosion", "fardamageradius", Holds::Real),
     (Field::BlastNearDamage, "R14NetExplosion", "neardamage", Holds::Real),
@@ -68,6 +70,8 @@ const FIELDS: [(Field, &str, &str, Holds); 19] = [
     (Field::PlainTags, "tag", "tags", Holds::Symbols),
     (Field::MaxHealth, "R14NetDamageable", "maxhealth", Holds::Real),
     (Field::MaxShield, "R14NetDamageable", "maxshield", Holds::Real),
+    (Field::RegenDelay, "R14NetDamageable", "regenstartdelaytime", Holds::Real),
+    (Field::RegenDuration, "R14NetDamageable", "fullregenduration", Holds::Real),
     (Field::GunType, "R14NetGun", "type", Holds::Symbol),
     (Field::SoundDistance, "AmbientSound", "loddistance", Holds::Real),
     (Field::Mass, "ncaPhysics", "initmass", Holds::Real),

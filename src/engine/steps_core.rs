@@ -3,12 +3,13 @@
 
 use echo_script::{Call, HostStep, Text, Value};
 
+use super::steps_maths::lanes;
+use super::steps_objects::{four, numbers};
 use super::*;
 
 pub fn steps() -> Vec<HostStep<Session>> {
     const CONFIG: &[&str] = &["type", "key", "defval"];
-    const MEMBER: &[&str] = &["userid", "key", "defval"];
-    vec![
+    let mut rows = vec![
         // The game writes the value in its log and hands it on. Here it is only handed on: any map could fill the log.
         HostStep::ask("PrintActorExpression", "value_out", &["scriptactor", "message"], |_, c| Value::Symbol(c.symbol(0))),
         HostStep::ask_text("PrintStringExpression", "output", &["input", "message"], |_, c| Text::new(c.text(0))),
@@ -31,14 +32,21 @@ pub fn steps() -> Vec<HostStep<Session>> {
         HostStep::ask("R15NetConfigExpression", "received", &["type"], |_, _| Value::Flag(false)),
         HostStep::ask("R15NetConfigExpression", "refreshing", &["type"], |_, _| Value::Flag(false)),
         HostStep::ask_text("R15NetConfigExpression", "id", &["type"], |_, _| Text::EMPTY),
-        HostStep::ask("R15NetLobbyMemberFlagExpression", "exists", MEMBER, |_, _| Value::Flag(false)),
-        HostStep::ask("R15NetLobbyMemberFlagExpression", "output", MEMBER, |_, c| Value::Flag(c.flag(2))),
-        HostStep::ask("R15NetLobbyMemberRealExpression", "exists", MEMBER, |_, _| Value::Flag(false)),
-        HostStep::ask("R15NetLobbyMemberRealExpression", "output", MEMBER, |_, c| Value::Real(c.real(2))),
-    ]
+        HostStep::ask("R15NetConfigFlagExpression", "exists", CONFIG, |_, _| Value::Flag(false)),
+        HostStep::ask("R15NetConfigFlagExpression", "output", CONFIG, |_, c| Value::Flag(c.flag(2))),
+        HostStep::ask("R15NetConfigRealExpression", "exists", CONFIG, |_, _| Value::Flag(false)),
+        HostStep::ask("R15NetConfigRealExpression", "output", CONFIG, |_, c| Value::Real(c.real(2))),
+        HostStep::ask("R15NetConfigSymbolExpression", "exists", CONFIG, |_, _| Value::Flag(false)),
+        HostStep::ask("R15NetConfigSymbolExpression", "output", CONFIG, |_, c| Value::Symbol(c.symbol(2))),
+    ];
+    rows.extend(numbers!("PrintReal3Expression", "output", PRINT_THREE, |_: &mut Session, c: &Call| lanes::<3>(c, 0)));
+    rows.extend(numbers!("PrintReal4Expression", "output", PRINT_FOUR, |_: &mut Session, c: &Call| lanes::<4>(c, 0), 0 "x", 1 "y", 2 "z", 3 "w"));
+    rows
 }
 
 const PRINT_PAIR: &[&str] = &["input", "input.x", "input.y", "message"];
+const PRINT_THREE: &[&str] = &["input", "input.x", "input.y", "input.z", "message"];
+const PRINT_FOUR: &[&str] = &["input", "input.x", "input.y", "input.z", "input.w", "message"];
 const ANGLE: &[&str] = &["input", "indegrees"];
 
 /// Two numbers, given as one input or as the two after it.
@@ -77,5 +85,18 @@ mod tests {
         assert_eq!(got[0], Value::Real(4.0));
         assert!((got[1].real() - 0.5).abs() < 1e-5);
         assert_eq!(got[2..], [Value::Real(1.0), Value::Int(7), Value::Flag(false), Value::Flag(true)]);
+        let own = r#"{"defval": {"r": 2.5}}"#;
+        let got = answers(
+            &mut s,
+            &[
+                ("PrintReal3Expression", "real output.z", r#"{"input": {"v": [1.0, 2.0, 3.0]}}"#),
+                ("PrintReal4Expression", "real output.w", r#"{"input.w": {"r": 4.0}}"#),
+                ("R15NetConfigRealExpression", "real output", own),
+                ("R15NetConfigRealExpression", "exists", own),
+                ("R15NetConfigFlagExpression", "output", r#"{"defval": {"b": true}}"#),
+                ("R15NetConfigSymbolExpression", "symbol output", r#"{"defval": {"s": "00000000000000aa"}}"#),
+            ],
+        );
+        assert_eq!(got, [Value::Real(3.0), Value::Real(4.0), Value::Real(2.5), Value::Flag(false), Value::Flag(true), Value::Symbol(0xaa)]);
     }
 }

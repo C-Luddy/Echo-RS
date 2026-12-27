@@ -1020,6 +1020,11 @@ impl Capture {
         self.locked
     }
 
+    /// The team that is taking it.
+    pub fn taker(&self) -> Option<usize> {
+        (self.converting != NOBODY).then_some(usize::from(self.converting))
+    }
+
     /// Whether that changed anything. As in the game's engine (`CR15NetCaptureVolumeCS::LockVolume`), nobody is on it
     /// from then on and no team has part of it.
     pub fn set_locked(&mut self, on: bool) -> bool {

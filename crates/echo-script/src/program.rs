@@ -18,7 +18,8 @@ pub(crate) const CALLS_OUT: usize = 16;
 /// "The thread ends", as a step to go to.
 pub(crate) const NOWHERE: u32 = u32::MAX;
 
-const MOST_INPUTS: usize = 64;
+/// A choice between vectors has the most: 16 entries to look through, each with an output.
+const MOST_INPUTS: usize = 160;
 const MOST_EXITS: usize = 256;
 const MOST_PROBLEMS: usize = 20;
 const MOST_MISSING: usize = 1000;

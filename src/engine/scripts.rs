@@ -54,6 +54,8 @@ mod steps_bits;
 mod steps_blackboard;
 mod steps_left_out;
 mod steps_lists;
+mod steps_hits;
+mod steps_lobby_member;
 mod steps_lobby_owner;
 mod steps_maths;
 mod steps_more_match;
@@ -69,7 +71,10 @@ mod steps_own;
 mod steps_payload;
 mod steps_physics;
 mod steps_players;
+mod steps_pushes;
+mod steps_select;
 mod steps_sources;
+mod steps_turns;
 mod steps_values;
 mod steps_weapons;
 #[cfg(test)]
@@ -107,6 +112,7 @@ pub struct State {
     combat: combat_script::State,
     capture: steps_capture::State,
     payload: steps_payload::State,
+    lobby_member: steps_lobby_member::State,
     pub(super) lobby_owner: steps_lobby_owner::State,
     more_players: steps_more_players::State,
     values: steps_values::State,
@@ -265,7 +271,12 @@ impl Host for Session {
                 steps_objective::steps(),
                 steps_capture::steps(),
                 steps_payload::steps(),
+                steps_lobby_member::steps(),
                 steps_lobby_owner::steps(),
+                steps_hits::steps(),
+                steps_pushes::steps(),
+                steps_select::steps(),
+                steps_turns::steps(),
                 steps_more_players::steps(),
                 steps_values::steps(),
                 steps_more_match::steps(),

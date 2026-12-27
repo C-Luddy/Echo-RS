@@ -204,6 +204,10 @@ const SERVERS: &[&str] = &[
     "delegate_OnBlackboardSymbolChanged",
     "delegate_OnBlackboardActorChanged",
     "delegate_OnBlackboardStringChanged",
+    "delegate_OnBlackboardReal2Changed",
+    "delegate_OnBlackboardReal3Changed",
+    "delegate_OnBlackboardReal4Changed",
+    "delegate_OnBlackboardRotationChanged",
 ];
 
 fn hashes(names: &[&str]) -> HashSet<u64> {

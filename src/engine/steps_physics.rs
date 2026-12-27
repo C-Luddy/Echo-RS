@@ -230,7 +230,7 @@ impl Session {
     }
 
     /// Gives an object a speed (m/s) and spin (rad/s), in the world; none: as it is. The disc flies on by it.
-    fn set_speed(&mut self, actor: u64, speed: Option<V3>, spin: Option<V3>) {
+    pub(super) fn set_speed(&mut self, actor: u64, speed: Option<V3>, spin: Option<V3>) {
         // A player's body is moved by his own game alone.
         if slot_in(actor).is_some() || speed.iter().chain(&spin).flatten().any(|x| !x.is_finite()) {
             return;

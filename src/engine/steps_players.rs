@@ -832,11 +832,13 @@ pub(super) mod tests {
         map
     }
 
-    /// Asks `(step, output, inputs)` in one frame of a script.
+    /// Asks `(step, output, inputs)` in one frame of a script. An output may begin with its type: `real axis.y`.
     pub fn answers(s: &mut Session, questions: &[(&str, &str, &str)]) -> Vec<Value> {
+        let output = |k: usize| questions[k].1.rsplit(' ').next().unwrap_or_default();
         let types: Vec<&str> = questions
             .iter()
             .map(|(step, output, _)| match (*step, *output) {
+                (_, output) if output.contains(' ') => output.split(' ').next().unwrap_or_default(),
                 (_, "userid" | "actor" | "arena" | "combat" | "gametype" | "peer") => "symbol",
                 ("R15NetDamageableLastHitShooterExpression" | "R15NetCaptureVolumePossessionExpression", _) => "symbol",
                 ("R15NetCaptureVolumeAlignmentConversionTimeExpression" | "R15NetPayloadDistAlongTrackExpression", _) => "real",
@@ -858,7 +860,7 @@ pub(super) mod tests {
             let next = if k + 1 < questions.len() { (k + 1).to_string() } else { String::new() };
             format!(r#"{{"id": "{k:x}", "do": "SetVariable", "var": {k}, "in": {{"value": {{"x": {k}}}}}, "next": [{next}]}}"#)
         });
-        let values = list(&|k| format!(r#"["ask", "{}", "{}", {}]"#, questions[k].0, questions[k].1, questions[k].2));
+        let values = list(&|k| format!(r#"["ask", "{}", "{}", {}]"#, questions[k].0, output(k), questions[k].2));
         let map = play(s, &program(&vars, &steps, &values, questions.iter().map(|q| q.0).collect()));
         (0..questions.len()).map(|k| map.variable(0, &format!("v{k}"))).collect()
     }
