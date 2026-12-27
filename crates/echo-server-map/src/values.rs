@@ -30,6 +30,18 @@ pub enum Field {
     Priority,
     ConstraintOffset,
     TransformShapes,
+    BubbleHeal,
+    BubbleDuration,
+    BubbleRadius,
+    BubbleOwnFactor,
+    SensorStays,
+    SensorNear,
+    SensorFar,
+    SensorGrows,
+    SocketLinked,
+    SocketFreed,
+    PlugLinked,
+    PlugFreed,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -54,7 +66,7 @@ impl Holds {
 }
 
 /// The component's type as scripts name it, its field's name in the game, and what that holds.
-const FIELDS: [(Field, &str, &str, Holds); 19] = [
+const FIELDS: [(Field, &str, &str, Holds); 31] = [
     (Field::BlastNear, "R14NetExplosion", "neardamageradius", Holds::Real),
     (Field::BlastFar, "R14NetExplosion", "fardamageradius", Holds::Real),
     (Field::BlastNearDamage, "R14NetExplosion", "neardamage", Holds::Real),
@@ -74,6 +86,18 @@ const FIELDS: [(Field, &str, &str, Holds); 19] = [
     (Field::Priority, "ncaPhysics", "initpriority", Holds::Real),
     (Field::ConstraintOffset, "R14PositionConstraint", "parenttochildoffset", Holds::Vector),
     (Field::TransformShapes, "ncaModel", "transformshapes", Holds::Int),
+    (Field::BubbleHeal, "R14NetHealBubble", "healamount", Holds::Real),
+    (Field::BubbleDuration, "R14NetHealBubble", "duration", Holds::Real),
+    (Field::BubbleRadius, "R14NetHealBubble", "radius", Holds::Real),
+    (Field::BubbleOwnFactor, "R14NetHealBubble", "selfhealmultiplier", Holds::Real),
+    (Field::SensorStays, "R14NetSensor", "persistent", Holds::Int),
+    (Field::SensorNear, "R14NetSensor", "minradius", Holds::Real),
+    (Field::SensorFar, "R14NetSensor", "maxradius", Holds::Real),
+    (Field::SensorGrows, "R14NetSensor", "growthduration", Holds::Real),
+    (Field::SocketLinked, "R14Socket", "linkevent", Holds::Symbol),
+    (Field::SocketFreed, "R14Socket", "unlinkevent", Holds::Symbol),
+    (Field::PlugLinked, "R14SocketPlug", "linkevent", Holds::Symbol),
+    (Field::PlugFreed, "R14SocketPlug", "unlinkevent", Holds::Symbol),
 ];
 
 #[derive(Debug, Default)]
@@ -99,6 +123,11 @@ impl Values {
     /// Every object's value of this field, and the object.
     pub fn all(&self, field: Field) -> impl Iterator<Item = (u64, &[SetValue])> {
         self.held.iter().filter(move |(key, _)| key.2 == field).map(|(key, values)| (key.0, &**values))
+    }
+
+    /// The same with the component's own name in between.
+    pub fn parts(&self, field: Field) -> impl Iterator<Item = (u64, u64, &[SetValue])> {
+        self.held.iter().filter(move |(key, _)| key.2 == field).map(|(key, values)| (key.0, key.1, &**values))
     }
 
     fn put(&mut self, object: u64, component: u64, field: Field, values: Vec<SetValue>) {

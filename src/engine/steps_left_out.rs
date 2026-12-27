@@ -209,6 +209,13 @@ pub const ACTS: &[&str] = &[
     "R15NetExplosionSetFarForceImpulseNode",
     "R15NetExplosionSetFarForceRadiusNode",
     "R15NetExplosionSetForceFalloffExponentNode",
+    // Read in the original: the call on any object but the player's own is an empty function, his own game sends the ask.
+    "R15NetRequestConnectedObjectTeleportNode",
+    // Only the player's own game looks at it, before it asks for an object; the server's answer doesn't.
+    "R15NetTouchInteractSetStealNode",
+    // Both only go into how the player who holds the platform moves.
+    "R15PlatformSetAddedBoostNode",
+    "R15PlatformSetBoostModifierNode",
     "R15NetExplosionSetNearForceImpulseNode",
     "R15NetExplosionSetNearForceRadiusNode",
     "R15NetGrenadePullPinNode",
