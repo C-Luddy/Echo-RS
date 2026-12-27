@@ -170,11 +170,13 @@ impl Session {
             }
             a.clock = clock;
         }
+        // The original counts a goal's time from here (`CR15NetGameplay::MainLoopEnterCB`), a frame before `plays`.
+        let play_begins = plays || shown.state.is_some_and(|place| raw(place) == msg::ST_MAIN_LOOP_ENTER);
         // Play that stops is followed by a launch after a goal and before a round, not after a pause.
-        if !plays && (self.scripts.state.discs.goal_told_in.take().is_some() || launch_due) {
+        if !play_begins && (self.scripts.state.discs.goal_told_in.take().is_some() || launch_due) {
             a.play_began = None;
         }
-        let launched = plays && a.play_began.is_none();
+        let launched = play_begins && a.play_began.is_none();
         if launched {
             a.play_began = Some(Instant::now());
         }
@@ -299,6 +301,45 @@ mod tests {
         assert_eq!(s.arena.blue, 0, "the points are the script's to give");
     }
 
+    /// Guards what the announcer's script says about play: the scripts never heard of a save, a steal, an interception, a
+    /// clear, a disc picked up or a punch, and stuns weren't counted.
+    #[test]
+    fn what_the_engine_notices_is_told_to_scripts() {
+        let mut s = private_match("arena_script_notices");
+        let puncher: SocketAddr = "10.0.5.1:1".parse().unwrap();
+        let play = |s: &mut Session| {
+            let tracker = &mut s.arena.tracker;
+            tracker.credits = vec![(0, Stat::Saves), (1, Stat::Steals), (0, Stat::Interceptions), (1, Stat::Catches)];
+            tracker.clears = vec![1];
+            s.apply_credits();
+            s.arena.tracker.credits = vec![(1, Stat::Interceptions)];
+            s.arena.tracker.pickups = vec![(1, TEAM_ORANGE)];
+            s.apply_credits();
+            for victim in [0, 1, 1] {
+                let mut stun = [0u8; 16];
+                stun[0] = victim;
+                s.on_stun(puncher, &stun);
+            }
+            s.told_to_scripts().iter().map(|e| (e.name, e.object)).collect::<Vec<_>>()
+        };
+        set(&mut s, VAR_GAME_STATE, ST_ROUND_START);
+        s.told_to_scripts();
+        assert_eq!(play(&mut s), [], "not in play");
+        assert_eq!(s.peers[&puncher].stats.get(Stat::Stuns), 0);
+
+        set(&mut s, VAR_GAME_STATE, ST_PLAYING);
+        let names = [
+            "nevt_orange_cleared_disc",
+            "nevt_player_save",
+            "nevt_disc_stolen",
+            "nevt_blue_intercepted",
+            "nevt_orange_gains_possession",
+            "nevt_player_punched",
+        ];
+        assert_eq!(play(&mut s), names.map(|name| (symbol(name), Event::NOBODY)));
+        assert_eq!(s.peers[&puncher].stats.get(Stat::Stuns), 1, "neither himself nor the same punch twice");
+    }
+
     /// Slot `shooter` has the disc in his hand at `from` (mm along z) and throws it 15 m/s toward `to`, as his game sends it.
     fn throws(s: &mut Session, shooter: u16, from: i32, to: i32, stamp: &mut u32) {
         let addr = s.slot_addr[usize::from(shooter)].unwrap();
@@ -418,7 +459,8 @@ mod tests {
         assert!(!enter(&mut s, ST_ROUND_START));
         clock(&mut s, 600.0);
         assert!(!enter(&mut s, ST_ROUND_START));
-        assert!(enter(&mut s, ST_PLAYING), "the round began again");
+        assert!(enter(&mut s, msg::ST_MAIN_LOOP_ENTER), "the round began again");
+        assert!(!enter(&mut s, ST_PLAYING), "the same launch, a frame later");
         assert!(!enter(&mut s, msg::ST_GOAL[1]));
         s.tell_scripts_of_goal(true);
         assert!(!enter(&mut s, msg::ST_GOAL[1]));

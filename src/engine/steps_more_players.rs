@@ -277,6 +277,40 @@ mod tests {
         assert_eq!([ended(&mut s, 0), ended(&mut s, 1)], [0, 1], "only who is stunned");
     }
 
+    /// Guards what a script asks about a player's hands and boosters. Bug: on a map without a disc nobody was ever stunned
+    /// or blocking, because his state wasn't kept there.
+    #[test]
+    fn what_a_player_does_is_known_without_a_disc() {
+        let (mut s, players, _) = own_map("mpl_deeds_test");
+        s.scripts.on = true;
+        assert!(!s.follows_disc);
+        let mut stamp = 0u64;
+        let mut asks = |s: &mut Session, flags: u32, held: [u32; 2], output: &str| {
+            stamp += 1;
+            let mut pose = vec![0; 64];
+            pose[..4].copy_from_slice(&1u32.to_le_bytes());
+            pose[8..16].copy_from_slice(&stamp.to_le_bytes());
+            pose[32..36].copy_from_slice(&(flags << 4).to_le_bytes());
+            pose[36..40].copy_from_slice(&held[0].to_le_bytes());
+            pose[40..44].copy_from_slice(&held[1].to_le_bytes());
+            s.on_mailbox(players[1], PLAYER_STATE, 1, &pose);
+            let (who, id) = (on(1, ""), r#"{"userid": {"s": "0000000000000001"}}"#);
+            s.scripts.frames += 1;
+            let got = answers(s, &[("R15NetPlayerExpression", output, &who), ("R15NetPlayerByUserIdExpression", output, id)]);
+            assert_eq!(got[0], got[1], "{output}");
+            got[0] == Value::Flag(true)
+        };
+        const NOBODY: [u32; 2] = [u32::MAX; 2];
+        let bits = [("stunned", 0), ("lefthandpunching", 1), ("righthandpunching", 2), ("handattachedstaticleft", 5), ("handattachedstaticright", 6)];
+        for (output, bit) in bits.into_iter().chain([("boosting", 8), ("braking", 9), ("leftthrusting", 10), ("rightthrusting", 11), ("blocking", 12)]) {
+            assert!(asks(&mut s, 1 << bit, NOBODY, output), "{output}");
+            assert!(!asks(&mut s, !(1 << bit) & 0x0fff_8fff, NOBODY, output), "{output} by another bit");
+        }
+        let hands = ["handattachedplayerleft", "handattachedplayerright"];
+        assert_eq!(hands.map(|h| asks(&mut s, 0, [0, u32::MAX], h)), [true, false], "player 0 by the left hand");
+        assert_eq!(hands.map(|h| asks(&mut s, 0, [7, 1], h)), [false; 2], "nobody in slot 7, and himself");
+    }
+
     /// Guards a map with "free for all": shots hurt teammates while its script says so, explosions don't, and only then.
     #[test]
     fn shots_among_teammates() {

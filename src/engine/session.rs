@@ -4008,8 +4008,8 @@ impl Session {
             self.gear.arena_body(from, d);
             self.speedster_sample(from, d);
         }
-        // Kept for replays and for holding a filled disc at the hand.
-        if self.follows_disc && d.len() == 64 && (ty == PLAYER_STATE || (ty == PHYSICS && d[4..8] == super::gear::BODY_OBJECT))
+        // Kept for replays, for holding a filled disc at the hand and for scripts that ask what a player does.
+        if (self.follows_disc || self.scripts.on) && d.len() == 64 && (ty == PLAYER_STATE || (ty == PHYSICS && d[4..8] == super::gear::BODY_OBJECT))
             && let Some(p) = self.peers.get_mut(&from)
             && p.slot == Some(usize::from(u16_at(d, 0)))
         {
@@ -5490,10 +5490,12 @@ impl Session {
         for slot in std::mem::take(&mut self.arena.tracker.clears) {
             if let Some(p) = self.peers.values_mut().find(|p| p.slot == Some(usize::from(slot))) {
                 p.extra.clears += 1;
+                let team = p.team;
                 if !self.arena_level {
+                    self.tell_noticed(scripts::Noticed::Clear, team);
                     continue;
                 }
-                let blue = p.team == TEAM_BLUE;
+                let blue = team == TEAM_BLUE;
                 let a = &mut self.arena;
                 if a.tick >= a.clear_quiet_until && a.minor_call(0.0, || an::clear(blue)) {
                     a.clear_quiet_until = a.tick + (an::CLEAR_COOLDOWN_S * frame_hz() as f32) as u64;
@@ -5508,11 +5510,20 @@ impl Session {
             if let Some(p) = self.peers.values_mut().find(|p| p.slot == Some(usize::from(slot))) {
                 p.stats.add(stat, 1);
                 debug!(slot, ?stat, total = p.stats.get(stat), "stat");
+                let team = p.team;
+                let picked_up = matches!(stat, Stat::Steals | Stat::Interceptions) && pickups.iter().any(|&(s, _)| s == slot);
                 if !self.arena_level {
+                    let noticed = match stat {
+                        _ if picked_up => scripts::Noticed::Possession,
+                        Stat::Saves => scripts::Noticed::Save,
+                        Stat::Steals => scripts::Noticed::Steal,
+                        Stat::Interceptions => scripts::Noticed::Interception,
+                        _ => continue,
+                    };
+                    self.tell_noticed(noticed, team);
                     continue;
                 }
-                let team = p.team;
-                if matches!(stat, Stat::Steals | Stat::Interceptions) && pickups.iter().any(|&(s, _)| s == slot) {
+                if picked_up {
                     // A loose disc picked up, not one taken from a hand.
                     self.arena.shot_due = None;
                     self.arena.minor_call(0.0, || an::possession(team == TEAM_BLUE));
@@ -5614,17 +5625,22 @@ impl Session {
     }
 
     fn on_stun(&mut self, from: SocketAddr, d: &[u8]) {
-        if !self.arena_level || self.arena.phase != Phase::Playing {
+        let in_play = if self.arena_level { self.arena.phase == Phase::Playing } else { self.script_points && self.script_plays() };
+        if !in_play {
             return;
         }
         let Some(p) = self.peers.get_mut(&from) else { return };
+        if !self.arena_level && d.len() >= 2 && p.slot == Some(usize::from(u16_at(d, 0))) {
+            return;
+        }
         if p.last_stun.is_some_and(|t| t.elapsed() < Duration::from_millis(500)) {
             return;
         }
         p.last_stun = Some(Instant::now());
         let hands = hand_positions(p.tape_body.as_ref(), p.tape_pose.as_ref());
         // `[victim slot u16][gen u16][attacker slot u16]..`
-        if super::checks::mode() != super::checks::Mode::Off
+        if self.arena_level
+            && super::checks::mode() != super::checks::Mode::Off
             && d.len() >= 8
             && let Some((l, r)) = hands
             && let Some(victim) = self.slot_addr.get(usize::from(u16_at(d, 0))).copied().flatten()
@@ -5635,7 +5651,12 @@ impl Session {
         let Some(p) = self.peers.get_mut(&from) else { return };
         p.stats.add(Stat::Stuns, 1);
         debug!(%from, slot = ?p.slot, stuns = p.stats.get(Stat::Stuns), len = d.len(), body = %hex_str(d), "stun");
-        self.arena.announce_stun();
+        let team = p.team;
+        if self.arena_level {
+            self.arena.announce_stun();
+        } else {
+            self.tell_noticed(scripts::Noticed::Punch, team);
+        }
     }
 
     // ── Departures ─────────────────────────────────────────────────────────

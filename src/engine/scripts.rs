@@ -75,7 +75,7 @@ mod steps_weapons;
 #[cfg(test)]
 mod whole_match;
 
-pub use script_events::{InLevel, Told};
+pub use script_events::{InLevel, Noticed, Told};
 
 /// The most a frame's scripts may take. The rest of their work waits for the next.
 const FRAME_TIME: Duration = Duration::from_millis(4);

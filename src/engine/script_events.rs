@@ -15,11 +15,45 @@ const RELEASE: u64 = symbol("delegate_OnNetTouchRelease");
 const OWNER_CHANGED: u64 = symbol("delegate_OnNetTouchOwnershipTransfer");
 const VAR_CHANGED: u64 = symbol("delegate_onnetvarchanged");
 
+// What the disc's new holder did, for his team where there are two names (blue, orange). About no object.
+const SAVE: u64 = symbol("nevt_player_save");
+const STOLEN: u64 = symbol("nevt_disc_stolen");
+const INTERCEPTED: [u64; 2] = [symbol("nevt_blue_intercepted"), symbol("nevt_orange_intercepted")];
+const GAINED: [u64; 2] = [symbol("nevt_blue_gains_possession"), symbol("nevt_orange_gains_possession")];
+const CLEARED: [u64; 2] = [symbol("nevt_blue_cleared_disc"), symbol("nevt_orange_cleared_disc")];
+const PUNCHED: u64 = symbol("nevt_player_punched");
+
 // The parts of an object these events come from.
 const TOUCH: u64 = symbol("R14NetTouchInteract");
 const GLOBAL_VARS: u64 = symbol("global_vars");
 /// The object that has the shared variables.
 const VARS_OBJECT: u64 = symbol("mp_echovr_actor");
+
+/// What the engine notices about the disc or a punch.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Noticed {
+    Save,
+    Steal,
+    Interception,
+    /// A disc nobody had for a while is picked up.
+    Possession,
+    Clear,
+    Punch,
+}
+
+impl Noticed {
+    fn event(self, team: u8) -> Option<u64> {
+        let of_team = |names: [u64; 2]| names.get(usize::from(team)).copied();
+        match self {
+            Noticed::Save => Some(SAVE),
+            Noticed::Steal => Some(STOLEN),
+            Noticed::Interception => of_team(INTERCEPTED),
+            Noticed::Possession => of_team(GAINED),
+            Noticed::Clear => of_team(CLEARED),
+            Noticed::Punch => Some(PUNCHED),
+        }
+    }
+}
 
 /// Whether a player's game is through its loading screen.
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
@@ -124,6 +158,15 @@ impl Session {
     }
 
     /// The player is out of his slot when the scripts hear it.
+    /// Only while a match is played, as in the original (`CR15NetGameplay::UpdateTrackingStatsArena`, `Stun`).
+    pub(in crate::engine::session) fn tell_noticed(&mut self, what: Noticed, team: u8) {
+        if self.script_points && self.script_plays()
+            && let Some(event) = what.event(team)
+        {
+            self.tell_scripts(Event::new(event, Event::NOBODY));
+        }
+    }
+
     pub(in crate::engine::session) fn tell_left(&mut self, told: Option<Told>) {
         self.scripts.players_changed = true;
         if let Some(Told { actor, .. }) = told {
