@@ -236,6 +236,8 @@ pub mod off {
     pub const PHYSICS: u8 = 1 << 2;
     /// Its physics part is on, yet its speed doesn't move it.
     pub const INTEGRATION: u8 = 1 << 3;
+    /// Its body is fixed in place by a script.
+    pub const FIXED: u8 = 1 << 4;
 }
 
 #[derive(Clone, Debug)]

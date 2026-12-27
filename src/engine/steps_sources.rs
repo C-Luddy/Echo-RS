@@ -71,6 +71,8 @@ fn sources(name: &str, output: &str) -> Option<&'static [u8]> {
         ("R15NetIsServerNode" | "R15NetIsDedicatedNode" | "R15NetTeamsExpression" | "R15NetAlignmentsExpression", _) => &[],
         ("ActorExpression", "nodeid") => &[],
         ("EqualExpression" | "secondstotime" | "IntToStringWithOrdinalSuffix", _) => &[],
+        ("CosExpression" | "SinExpression" | "RotateVectorExpression" | "Real3BezierExpression" | "PointInConeExpression", _) => &[],
+        ("CartesianToSphericalCoordinatesExpression" | "SphericalToCartesianCoordinatesExpression" | "R15NetGameModeExpression", _) => &[],
         ("CDSpringRealExpression" | "CDSpringReal2Expression" | "CDSpringReal3Expression", _) => &[],
         ("Real2BezierExpression" | "Real3ProjectOnPlaneExpression", _) => &[],
         ("ActorNodeIDExpression" | "NodeIDToActorExpression" | "ScriptComponentNameExpression" | "SymbolConcatExpression", _) => &[],

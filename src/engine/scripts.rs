@@ -50,9 +50,12 @@ mod more_discs;
 mod requests;
 mod script_events;
 mod steps_actors;
+mod steps_angles;
 mod steps_bits;
 mod steps_blackboard;
+mod steps_hold;
 mod steps_left_out;
+mod steps_players_only;
 mod steps_lists;
 mod steps_lobby_owner;
 mod steps_maths;
@@ -118,6 +121,7 @@ pub struct State {
     more_players: steps_more_players::State,
     values: steps_values::State,
     places: steps_places::State,
+    hold: steps_hold::State,
 }
 
 #[derive(Default)]
@@ -280,6 +284,9 @@ impl Host for Session {
                 steps_more_players::steps(),
                 steps_values::steps(),
                 steps_places::steps(),
+                steps_angles::steps(),
+                steps_hold::steps(),
+                steps_players_only::steps(),
                 steps_more_match::steps(),
                 steps_core::steps(),
                 steps_actors::steps(),

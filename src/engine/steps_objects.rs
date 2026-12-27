@@ -63,6 +63,8 @@ pub struct State {
     pub disc_touch: Touched,
     /// Counts what the disc's holder, owner and his team were.
     pub touch_version: u64,
+    /// Objects that come loose when what they hang on is switched off.
+    pub loose: Vec<u64>,
     /// Which levels are switched on, by name.
     levels: Vec<(u64, bool)>,
     /// For each wall of an object where the object stood when the map was loaded: from there and to there.
@@ -447,7 +449,7 @@ pub fn vector(c: &Call, k: usize) -> V3 {
     }
 }
 
-fn rotation(c: &Call, k: usize) -> Turn {
+pub fn rotation(c: &Call, k: usize) -> Turn {
     objects::whole_turn(match c.input(k) {
         Value::Vector(q) => q,
         _ => std::array::from_fn(|i| c.real(k + 1 + i)),
@@ -621,7 +623,47 @@ impl State {
                 self.zones.switch_object(z, o.off & off::OBJECT == 0);
             }
             note_walls(&mut self.walls_changed, row, o);
+            if reason == off::OBJECT && !on {
+                self.shake_off(row);
+            }
         }
+    }
+
+    fn shake_off(&mut self, parent: usize) {
+        for k in 0..self.loose.len() {
+            if let Some(row) = self.row(self.loose[k]).filter(|row| self.objects.parent(*row) == Some(parent)) {
+                self.objects.let_go(row);
+            }
+        }
+    }
+
+    pub(super) fn let_go_of(&mut self, actor: u64) {
+        if let Some(row) = self.row(actor) {
+            self.objects.let_go(row);
+        }
+    }
+
+    /// Moves an object that hangs on another to `at` there.
+    pub(super) fn put_under_parent(&mut self, actor: u64, at: V3) {
+        let Some(row) = self.row(actor).filter(|row| self.objects.parent(*row).is_some()) else { return };
+        if let Some(local) = self.objects.get(row).map(|o| o.local) {
+            self.put(row, Place { at, ..local }, true);
+        }
+    }
+
+    pub(super) fn shift_zones(&mut self, actor: u64, which: impl Fn(u64) -> bool, change: impl Fn(&mut Place)) {
+        if let Some(o) = self.row(actor).and_then(|row| self.objects.get(row)) {
+            self.zones.shift(o.zones(), which, change, &o.world);
+        }
+    }
+
+    /// Whether the line from `from` to `from + way` meets one of an object's zones.
+    pub(super) fn sees(&mut self, volume: u64, from: V3, way: V3) -> bool {
+        self.zones_of(volume).any(|z| self.zones.meets(z, from, way))
+    }
+
+    pub(super) fn share_of(&mut self, volume: u64, low: V3, high: V3) -> Option<f32> {
+        self.zones_of(volume).find_map(|z| self.zones.share(z, low, high))
     }
 
     /// Switches those zones of an object whose component `which` picks by its name.
@@ -1116,15 +1158,23 @@ fn hang(s: &mut Session, c: &Call) -> Act {
     if !moves_all(c.symbol(12)) || slot_in(actor).is_some() {
         return Act::Done;
     }
-    let state = &mut s.scripts.state.objects;
-    let (Some(row), Some(parent)) = (state.row_or_new(actor), state.row_or_new(parent)) else { return Act::Done };
     let offset = (c.int(2) == 0).then(|| Place { at: vector(c, 3), turn: rotation(c, 7), ..Place::default() });
-    let State { objects, zones, walls_changed, told_of_hanging, .. } = state;
-    let hangs = objects.hang(row, parent, offset, Some(c.script), |row, o| carry(zones, walls_changed, row, o));
-    if !hangs && !std::mem::replace(told_of_hanging, true) {
-        warn!(script = c.script, object = format_args!("{actor:016x}"), "an object isn't hung on another: it would hang on itself, or too many would hang on one another or on the players and the disc (said once)");
-    }
+    hang_on(s, c.script, actor, parent, offset);
     Act::Done
+}
+
+/// `offset`: its place under the parent. None: it keeps the place it has.
+pub(super) fn hang_on(s: &mut Session, script: u16, actor: u64, parent: u64, offset: Option<Place>) {
+    if slot_in(actor).is_some() {
+        return;
+    }
+    let state = &mut s.scripts.state.objects;
+    let (Some(row), Some(parent)) = (state.row_or_new(actor), state.row_or_new(parent)) else { return };
+    let State { objects, zones, walls_changed, told_of_hanging, .. } = state;
+    let hangs = objects.hang(row, parent, offset, Some(script), |row, o| carry(zones, walls_changed, row, o));
+    if !hangs && !std::mem::replace(told_of_hanging, true) {
+        warn!(script, object = format_args!("{actor:016x}"), "an object isn't hung on another: it would hang on itself, or too many would hang on one another or on the players and the disc (said once)");
+    }
 }
 
 fn let_go(s: &mut Session, c: &Call) -> Act {
@@ -1197,7 +1247,7 @@ pub(super) fn switch_object(s: &mut Session, actor: u64, reason: u8, on: bool) {
     if (before ^ after) & off::OBJECT != 0 {
         s.flying_switch(actor, on);
     }
-    let holds = off::PHYSICS | off::INTEGRATION | if s.is_disc(actor) { off::OBJECT } else { 0 };
+    let holds = off::PHYSICS | off::INTEGRATION | off::FIXED | if s.is_disc(actor) { off::OBJECT } else { 0 };
     if (before & holds == 0) != (after & holds == 0) {
         s.flying_freeze(actor, after & holds != 0);
     }

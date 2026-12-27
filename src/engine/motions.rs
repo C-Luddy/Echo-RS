@@ -141,6 +141,21 @@ impl Motions {
         }
     }
 
+    /// Which way it goes from now on.
+    pub fn set_back(&mut self, actor: u64, part: Option<u64>, back: bool) {
+        for m in self.named(actor, part) {
+            m.back = back;
+        }
+    }
+
+    /// The point of a motion's way that is nearest to `to`, and how much of the way is behind it there.
+    pub fn nearest(&self, actor: u64, part: Option<u64>, to: V3) -> Option<(f32, V3)> {
+        let m = self.all[self.range(actor)].iter().find(|m| part.is_none_or(|part| m.part == part))?;
+        let length = objects::dot(m.way, m.way);
+        let t = if length > 0.0 { (objects::dot(objects::sub(to, m.from), m.way) / length).clamp(0.0, 1.0) } else { 0.0 };
+        Some((t, objects::add(m.from, m.way.map(|x| t * x))))
+    }
+
     fn range(&self, actor: u64) -> Range<usize> {
         let from = self.all.partition_point(|m| m.actor < actor);
         from..from + self.all[from..].iter().take_while(|m| m.actor == actor).count()
@@ -197,6 +212,14 @@ impl Step {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_nearest_point_stays_on_the_way() {
+        let motions = Motions::new(&[motion(7, 1, 10.0, 1.0)], |_| Some(0));
+        let near = |x: f32| motions.nearest(7, None, [x, 3.0, 0.0]);
+        assert_eq!([near(5.0), near(99.0)], [Some((0.5, [5.0, 0.0, 0.0])), Some((1.0, [10.0, 0.0, 0.0]))]);
+        assert_eq!(motions.nearest(8, None, [0.0; 3]), None);
+    }
+
     use super::*;
     use echo_server_map::MapObject;
 

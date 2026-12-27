@@ -107,12 +107,23 @@ pub struct State {
     filters: HashMap<u64, Filter>,
     integrates: HashMap<u64, bool>,
     sizes: HashMap<u64, f32>,
+    /// Fixed (yes) or loose (no).
+    fixed: HashMap<u64, bool>,
     told: bool,
 }
 
 impl State {
     fn find(&self, actor: u64, component: Option<u64>, line: bool) -> Option<usize> {
         self.held.iter().position(|h| h.actor == actor && h.line.is_some() == line && component.is_none_or(|name| name == h.component))
+    }
+
+    /// No: scripts have changed too many.
+    pub fn set_static(&mut self, object: u64, fixed: bool) -> bool {
+        let fits = self.fixed.len() < MOST_CHANGED || self.fixed.contains_key(&object);
+        if fits {
+            self.fixed.insert(object, fixed);
+        }
+        fits
     }
 
     /// Where the object's position constraint holds it, seen from its parent.
@@ -149,6 +160,11 @@ pub fn steps() -> Vec<HostStep<Session>> {
             let along = c.real(2);
             lock(s, c, |[start, end]| Some(std::array::from_fn(|k| start[k] + along * (end[k] - start[k]))))
         }),
+        HostStep::act(
+            "R15MoveLinearConstraintTouchInteractNode",
+            &["actorname", "componentname", "type", "alongaxis", "x", "y", "z", "warp"],
+            move_along,
+        ),
         HostStep::act("R15LinearPositionConstraintUnlockNode", PART, |s, c| lock(s, c, |_| None)),
         HostStep::act("R15NetChangePhysBodyTypeNode", CHANGE_TYPE, |s, c| {
             let kinds = kinds(c, 2);
@@ -309,6 +325,39 @@ fn lock(s: &mut Session, c: &Call, to: impl FnOnce([V3; 2]) -> Option<V3>) -> Ac
     Act::Done
 }
 
+/// Moves an object along its line, to a share of it or to the point nearest to a place. One that is locked stays locked,
+/// at its new place.
+fn move_along(s: &mut Session, c: &Call) -> Act {
+    let actor = own_if_unset(c, 0);
+    let super::State { objects, places, .. } = &mut s.scripts.state;
+    let Some(held) = places.find(actor, part(c, 1), true).and_then(|k| places.held.get_mut(k)) else {
+        return not_there(s, c, actor, "linear position constraint");
+    };
+    let Some([start, end]) = held.line else { return Act::Done };
+    let way = objects::sub(end, start);
+    let share = match c.int(2) {
+        0 => c.real(3),
+        1 => {
+            let length = objects::dot(way, way);
+            let along = objects::dot(objects::sub([c.real(4), c.real(5), c.real(6)], start), way);
+            if length > 0.0 { along / length } else { 0.0 }
+        }
+        _ => return Act::Done,
+    };
+    if !share.is_finite() {
+        return Act::Done;
+    }
+    let at = objects::add(start, way.map(|x| x * share.clamp(0.0, 1.0)));
+    if held.at.is_some() {
+        held.at = Some(at);
+    }
+    let row = held.row;
+    if let Some(local) = objects.objects.get(row).map(|o| o.local) {
+        objects.put(row, Place { at, ..local }, true);
+    }
+    Act::Done
+}
+
 fn not_there(s: &mut Session, c: &Call, actor: u64, what: &str) -> Act {
     if !std::mem::replace(&mut s.scripts.state.places.told, true) {
         warn!(script = c.script, object = format_args!("{actor:016x}"), "the map file has no {what} on this object: the step does nothing (said once)");
@@ -362,6 +411,9 @@ fn vector_of(s: &Session, object: u64, component: Option<u64>, field: Field) -> 
 
 /// Of an object whose flags the file doesn't have: if it has walls.
 pub fn is_static(s: &Session, object: u64, component: Option<u64>) -> bool {
+    if let Some(fixed) = s.scripts.state.places.fixed.get(&object) {
+        return *fixed;
+    }
     let state = &s.scripts.state.objects;
     let has_walls = || state.row(object).and_then(|row| state.objects.get(row)).is_some_and(|o| o.walls.1 > 0);
     int_of(s, object, component, Field::BodyFlags).map_or_else(has_walls, |flags| flags & STATIC != 0)
@@ -381,7 +433,7 @@ fn centre_of_mass(s: &mut Session, c: &Call) -> V3 {
 }
 
 /// The middle and the size of the box around an object's body as it stands now.
-fn bounds(s: &mut Session, c: &Call) -> (V3, V3) {
+pub fn bounds(s: &mut Session, c: &Call) -> (V3, V3) {
     let object = own_if_unset(c, 0);
     let around = s.gear.map_walls.as_ref().and_then(|walls| walls.box_of(object)).or_else(|| {
         let low = vector_of(s, object, part(c, 1), Field::BoxLow)?;

@@ -170,6 +170,10 @@ pub(super) fn is_there(s: &Session, c: &Call) -> bool {
     actor == c.actor || if slot_in(actor).is_some() { s.player_slot(actor).is_some() } else { s.scripts.state.objects.knows(actor) }
 }
 
+pub(super) fn is_tagged(s: &Session, object: u64, tag: u64) -> bool {
+    s.scripts.state.expr.tags.contains(&(tag, object))
+}
+
 /// Whether the object has this tag from its level or from a script. A player has the one of his kind of body.
 fn has_tag(s: &mut Session, c: &Call) -> Value {
     let (object, tag) = (own_if_unset(c, 0), c.symbol(2));

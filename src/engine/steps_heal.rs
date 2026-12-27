@@ -76,8 +76,25 @@ pub fn steps() -> Vec<HostStep<Session>> {
             let key = key(c);
             Value::Real(find(s, key).map_or_else(|| of_level(s, key), |b| b.numbers).radius)
         }),
+        HostStep::ask("R15NetHealBubbleExpression", "bubbleactive", PART, |s, c| {
+            let key = key(c);
+            Value::Flag(find(s, key).is_some_and(|b| b.since.is_some()))
+        }),
+        HostStep::ask("R15NetHealBubbleExpression", "radius", PART, |s, c| {
+            let key = key(c);
+            Value::Real(find(s, key).map_or_else(|| of_level(s, key), |b| b.numbers).radius)
+        }),
+        HostStep::ask("R15NetHealBubbleLinkExpression", "linkactive", SLOT, |s, c| Value::Flag(in_slot(s, c).is_some())),
+        HostStep::ask("R15NetHealBubbleTargetExpression", "targetactivated", PART, |s, c| {
+            let slot = slot_in(own_if_unset(c, 0));
+            let inside = |b: &Bubble| slot.is_some_and(|slot| b.inside.iter().flatten().any(|who| (who & 0xffff) as usize == slot));
+            Value::Flag(s.scripts.state.heal.bubbles.iter().any(inside))
+        }),
         HostStep::ask("R15NetHealBubbleSlotActiveExpression", "isactive", SLOT, |s, c| Value::Flag(in_slot(s, c).is_some())),
     ];
+    rows.extend(numbers!("R15NetHealBubbleLinkExpression", "targetposition", SLOT, |s: &mut Session, c: &Call| {
+        in_slot(s, c).and_then(|who| s.gear.body_pos(who)).unwrap_or_default()
+    }));
     rows.extend(numbers!("R15NetHealBubbleSlotPositionExpression", "slotposition", SLOT, |s: &mut Session, c: &Call| {
         in_slot(s, c).and_then(|who| s.gear.body_pos(who)).unwrap_or_default()
     }));

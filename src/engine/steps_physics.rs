@@ -176,7 +176,7 @@ fn spin(c: &Call) -> V3 {
 }
 
 /// What a player holds. The touch messages don't say with which hand, so both answer the same.
-fn held_by(s: &mut Session, c: &Call) -> Value {
+pub(super) fn held_by(s: &mut Session, c: &Call) -> Value {
     let state = &s.scripts.state.objects;
     let touch = state.disc_touch;
     let holds = touch.held && slot_in(c.symbol(0)).is_some() && s.actor_of(touch.owner) == c.symbol(0);
@@ -231,7 +231,7 @@ impl Session {
     }
 
     /// Gives an object a speed (m/s) and spin (rad/s), in the world; none: as it is. The disc flies on by it.
-    fn set_speed(&mut self, actor: u64, speed: Option<V3>, spin: Option<V3>) {
+    pub(super) fn set_speed(&mut self, actor: u64, speed: Option<V3>, spin: Option<V3>) {
         // A player's body is moved by his own game alone.
         if slot_in(actor).is_some() || speed.iter().chain(&spin).flatten().any(|x| !x.is_finite()) {
             return;
