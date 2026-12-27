@@ -120,8 +120,8 @@ pub mod tests {
     use super::*;
     use crate::engine::map_file;
 
-    const OBJECT: u64 = 0x51;
-    const OTHER: u64 = 0x52;
+    const OBJECT: u64 = 0x4b1d_77aa_93c0_5e21;
+    const OTHER: u64 = 0x9c02_5be1_0f7d_3a46;
 
     /// A match on a map whose file has these rows in `scripts.values`.
     pub fn match_with_values(name: &str, rows: serde_json::Value) -> Session {
@@ -180,7 +180,7 @@ pub mod tests {
             row(OBJECT, "R14Tag", "tags", json!({"tags": [{"s": format!("{:016x}", symbol("hill"))}, {"s": format!("{:016x}", symbol("goal"))}]})),
         ]));
         let mut sides = |object: u64| answers(&mut s, &[("R15NetAlignmentExpression", "output", &on(object, ""))])[0].int();
-        assert_eq!([OBJECT, OTHER, 0x53, u64::MAX, actor(0), actor(1)].map(&mut sides), [1, 0, -1, -1, 0, 1]);
+        assert_eq!([OBJECT, OTHER, 0x53, u64::MAX, actor(0), actor(1)].map(&mut sides), [1, 0, steps_players::NONE, steps_players::NONE, 0, 1]);
         let same = |b: u64| on(OBJECT, &format!(r#", "actorb": {{"s": "{b:016x}"}}"#));
         let tag = |name: &str| on(OBJECT, &format!(r#", "tag": {{"s": "{:016x}"}}"#, symbol(name)));
         let orange = on(OBJECT, r#", "teamselect": {"i": 1}"#);
