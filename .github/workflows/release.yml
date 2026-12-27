@@ -1,6 +1,10 @@
 # Builds and releases echo-rust-server and its launcher when the version in
 # Cargo.toml changes on main (or by hand: Actions > Release > Run workflow).
 #
+# A push to beta that changes the code builds the same downloads and puts them
+# in one pre-release, `beta-build`, in place of the last one. Launchers with
+# "Beta" on take it; the others and "latest release" never see a pre-release.
+#
 # - The server's and the launcher's versions must match.
 # - Nothing is released for a version that already has its tag (`vX.Y.Z`).
 # - Release notes: CHANGELOG.md's `## X.Y.Z` section if you wrote one;
@@ -14,15 +18,22 @@ name: Release
 
 on:
   push:
-    branches: [main]
-    paths: [Cargo.toml]
+    branches: [main, beta]
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - build.rs
+      - .cargo/**
+      - src/**
+      - launcher/**
+      - .github/workflows/release.yml
   workflow_dispatch:
 
 permissions:
   contents: write
 
 concurrency:
-  group: release
+  group: release-${{ github.ref_name }}
   cancel-in-progress: false
 
 env:
@@ -36,6 +47,7 @@ jobs:
     outputs:
       version: ${{ steps.v.outputs.version }}
       release: ${{ steps.v.outputs.release }}
+      beta: ${{ steps.v.outputs.beta }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -52,7 +64,10 @@ jobs:
             exit 1
           fi
           release=true
-          if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
+          beta=false
+          if [ "$GITHUB_REF" = refs/heads/beta ]; then
+            beta=true
+          elif git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
             echo "v$version is already tagged: nothing to release"
             release=false
           elif [ "$EVENT" = push ]; then
@@ -64,7 +79,8 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "release=$release" >> "$GITHUB_OUTPUT"
-          echo "version $version, release $release"
+          echo "beta=$beta" >> "$GITHUB_OUTPUT"
+          echo "version $version, release $release, beta $beta"
 
   test:
     needs: plan
@@ -173,9 +189,18 @@ jobs:
         with:
           path: assets
           merge-multiple: true
+      - name: Publish the beta build
+        if: needs.plan.outputs.beta == 'true'
+        run: |
+          python3 tools/release_notes.py notes "$VERSION" --out notes.md
+          gh release delete beta-build --cleanup-tag --yes || true
+          gh release create beta-build assets/echo-rust-server-windows.zip assets/echo-rust-server-linux.zip assets/echo-rust-server-linux-arm64.zip \
+            --title "Beta $VERSION (${GITHUB_SHA::7})" --notes-file notes.md --target "$GITHUB_SHA" --prerelease --latest=false
       - name: Release notes
+        if: needs.plan.outputs.beta != 'true'
         run: python3 tools/release_notes.py notes "$VERSION" --out notes.md --update
       - name: Commit CHANGELOG.md (when the notes were made from commits)
+        if: needs.plan.outputs.beta != 'true'
         run: |
           if git diff --quiet -- CHANGELOG.md; then
             echo "CHANGELOG.md already had $VERSION"
@@ -187,6 +212,7 @@ jobs:
           git commit -m "CHANGELOG.md: $VERSION [skip ci]"
           git push origin "HEAD:${GITHUB_REF_NAME}" || echo "::warning::could not push CHANGELOG.md (branch protection?); the release still has the notes"
       - name: Publish
+        if: needs.plan.outputs.beta != 'true'
         run: |
           gh release create "v$VERSION" assets/echo-rust-server-windows.zip assets/echo-rust-server-linux.zip assets/echo-rust-server-linux-arm64.zip \
             --title "v$VERSION" --notes-file notes.md --target "$GITHUB_SHA"

@@ -12,6 +12,8 @@ const fn h(name: &str) -> u64 {
 pub const CONNECT: u64 = h("SBroadcasterConnectEvent");
 pub const ENCODING_SUPPORT: u64 = h("SBroadcasterMsgEncodingSupportEvent_1");
 pub const ENCODING_FAIL: u64 = h("SBroadcasterMsgEncodingFailEvent");
+pub const ENCODING_RESET_REQUEST: u64 = h("SBroadcasterRequestEncodingResetEvent");
+pub const ENCODING_RESET: u64 = h("SBroadcasterResetEncodingEvent");
 pub const ENABLE_COMPRESSION: u64 = h("SBroadcasterEnableCompressionEvent_1");
 pub const PING_UPDATE: u64 = h("SBroadcasterPingUpdate");
 pub const KEEPALIVE: u64 = 0;
@@ -128,6 +130,7 @@ pub const TOUCH_XFER_RELIABLE: u64 = h("SR15NetTouchOwnershipTransferReliable");
 pub const TOUCH_XFER_MAILBOX: u64 = h("SR15NetTouchOwnershipTransferMailbox");
 pub const TOUCH_GRANTED: u64 = h("SR15NetTouchOwnershipGranted");
 pub const TOUCH_DECLINED: u64 = h("SR15NetTouchOwnershipDeclined");
+pub const CANCEL_GOAL: u64 = h("SR15NetCancelGoal");
 pub const POST_SCORE: u64 = h("SR15NetReliablePostScoreUpdate");
 pub const STAT_UPDATE: u64 = h("SR15NetReliableStatUpdate");
 pub const TEAM_STAT_UPDATE: u64 = h("SR15NetReliableTeamStatUpdate");
@@ -325,6 +328,13 @@ pub const BTN_LOBBY: u64 = 0xc778_b098_5921_1cea;
 /// celebration's update, 0 when Lobby is pressed. The end podium (REMATCH /
 /// LOBBY) goes with it.
 pub const VAR_POST_MATCH: u64 = 0x5ef7_7e9e_acc1_27c0;
+/// On until a goal is scored in the round (name unknown; `mp_game_server_state`
+/// clears it on every goal, and sets it for a new round and a restart).
+pub const VAR_NO_GOAL_YET: u64 = 0x57d2_3680_9576_5c86;
+/// A match takes nobody new any more, or does again: sent to everyone in it,
+/// one byte (native 2026-12-09, 2026-12-08, 2026-11-20).
+pub const LOCK_ENTRANTS: u64 = h("SNSLobbyLockEntrants");
+pub const UNLOCK_ENTRANTS: u64 = h("SNSLobbyUnlockEntrants");
 /// Sent by the client by itself (twice) as post_match_celebration_update
 /// begins; not a button. Name unknown.
 pub const EV_CLIENT_AT_CELEBRATION: u64 = 0x184d_b492_6b1d_09de;
@@ -376,6 +386,8 @@ pub const SYM_NONE: u64 = 0xc8c3_3e48_347c_10b5;
 pub const SYM_PAUSED: u64 = 0x41d2_d73c_0f30_021a;
 pub const SYM_UNPAUSED: u64 = 0x23e3_8416_3cec_8162;
 pub const SYM_PAUSING: u64 = 0xb24c_4239_e89e_103e;
+/// The arena's wait between two rounds: `post_round_wait_enter`, `_update`.
+pub const ST_POST_ROUND_WAIT: [u64; 2] = [0x6077_aa3d_c058_f5dc, 0xcac7_7363_7fe7_6da5];
 pub const ST_RESTART_A: u64 = 0x6c19_a962_2753_9fac;
 pub const ST_RESTART_B: u64 = 0x3979_ba68_6488_ba64;
 
@@ -464,6 +476,8 @@ pub fn key_world_physics(frame: u64, index: u64) -> u64 {
 }
 pub const KEY_UPDATE_PINGS: u64 = 0xe32d_c7ca_d081_43a3;
 pub const VOICE_SLOT_STRIDE: u64 = 0x400;
+/// A voice packet's frame number (the low 10 bits of its word) runs 0..=1022.
+pub const VOICE_FRAMES: u16 = 1023;
 
 // ── Captured payloads ──────────────────────────────────────────────────────
 fn hex(s: &str) -> Vec<u8> {
@@ -740,6 +754,15 @@ pub fn with_f32(value: u64, v: f32) -> u64 {
     (value & 0xffff_ffff_0000_0000) | u64::from(v.to_bits())
 }
 
+/// The jersey number in an `SR15NetLoadoutNumberNotification` (12 bytes; the
+/// game's reader is echovr.exe 0x14017b000): the player's handle, the number
+/// (u16 at 4), and which one it is (u32 at 8). 1 is the number on the body,
+/// in all 423 recorded; 0 would be the profile's other one: `None`.
+pub fn jersey_number(d: &[u8]) -> Option<u16> {
+    let which = u32::from_le_bytes(d.get(8..12)?.try_into().ok()?);
+    (which != 0).then(|| u16::from_le_bytes([d[4], d[5]]))
+}
+
 // ── Disc transform inside SR15NetPhysicsSimStateEvent (64 bytes) ───────────
 pub const DISC_OBJECT_ID: u32 = 0x428e_bc4b;
 const DISC_BIT: usize = 267;
@@ -785,6 +808,26 @@ pub fn write_disc_transform(p: &mut [u8; 64], x: i32, y: i32, depth: i32) {
     write_field(p, DISC_BIT, x);
     write_field(p, DISC_BIT + DISC_WIDTH, y);
     write_field(p, DISC_BIT + 2 * DISC_WIDTH, depth);
+}
+
+/// Where the disc was last in a hand (record bits 227, 246, 265; the game's
+/// `last_held_center`), mm. The game scores a goal by it (echovr.exe
+/// 0x14098cff0): a headbutt or a wall doesn't change it, a hand does.
+const DISC_HELD_BIT: usize = 192 + 227;
+
+/// `None`: no such place (outside the arena: a state that was never filled in).
+pub fn disc_last_held(p: &[u8]) -> Option<[i32; 3]> {
+    if p.len() != 64 {
+        return None;
+    }
+    let at: [i32; 3] = std::array::from_fn(|k| read_field(p, DISC_HELD_BIT + k * DISC_WIDTH));
+    at.iter().all(|v| v.abs() < 200_000).then_some(at)
+}
+
+pub fn write_disc_last_held(p: &mut [u8; 64], at: [i32; 3]) {
+    for (k, v) in at.into_iter().enumerate() {
+        write_field(p, DISC_HELD_BIT + k * DISC_WIDTH, v);
+    }
 }
 
 /// The disc record's velocity (record bits 164, 176, 188; see `props`):
@@ -893,6 +936,22 @@ pub fn equip_in_loadout(d: &mut [u8], slot_type: u64, item: u64) -> bool {
 #[cfg(test)]
 mod loadout_tests {
     use super::*;
+
+    /// The lobby's guns by the names the game's own level has (native lobby
+    /// recordings and the PC level files). Fourteen of the fifteen PULSARs had
+    /// others: a client could not find its gun by its handle, and the gun
+    /// ignored its own vent.
+    #[test]
+    fn the_lobbys_pulsars_have_the_games_names() {
+        let b = ids_response(0xcb99_77f7_fc2b_4526, LEVEL_SOCIAL, 0).expect("lobby combat ids");
+        let n = (b.len() - 8) / 10;
+        let name = |handle: u16| {
+            (0..n).find(|i| b[8 + 8 * n + 2 * i..][..2] == handle.to_le_bytes()).map(|i| u64::from_le_bytes(b[8 + 8 * i..][..8].try_into().expect("8")))
+        };
+        assert_eq!(name(0x4e), Some(0x1aea_aac7_4a41_7fa0));
+        assert_eq!(name(0x56), Some(0x9478_2585_8e99_4c74), "slot 8's");
+        assert_eq!(name(0x5d), Some(0x1aab_fe85_da2e_f6c0), "NOVA");
+    }
 
     #[test]
     fn equip_symbols_match_the_capture() {

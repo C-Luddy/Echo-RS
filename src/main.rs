@@ -214,11 +214,9 @@ struct Args {
     #[arg(long, env = "ERS_DRIVE", value_enum, default_value_t = engine::Drive::Tick)]
     drive: engine::Drive,
 
-    /// With `--drive event`: microseconds relayed player state is held to
-    /// gather what else arrives before it goes out ahead of the next server
-    /// frame (at most one such packet per client frame). 0 keeps it for the
-    /// frame.
-    #[arg(long, env = "ERS_RELAY_HOLD_US", default_value_t = 500, value_parser = clap::value_parser!(u64).range(0..=20_000))]
+    /// No longer does anything (the game's own server sends nothing between
+    /// its frames); still taken so old command lines start.
+    #[arg(long, env = "ERS_RELAY_HOLD_US", hide = true, default_value_t = 0, value_parser = clap::value_parser!(u64).range(0..=20_000))]
     relay_hold_us: u64,
 
     /// Host only these game modes (comma-separated game-type names, e.g.
@@ -330,6 +328,12 @@ struct Args {
     /// (`prop-takeback on|off` changes it live).
     #[arg(long, env = "ERS_PROP_TAKEBACK")]
     prop_takeback: bool,
+
+    /// Send every update whole instead of only what changed since the last one.
+    /// More traffic; only to rule the smaller updates out when tracking down a
+    /// problem (`whole-updates on|off` changes it live).
+    #[arg(long, env = "ERS_WHOLE_UPDATES")]
+    whole_updates: bool,
 
     /// Match replays: every arena match is written to this folder as a
     /// `.butter` file (Spark ButterReplays v3) the Demo Viewer opens. Off when unset.
@@ -569,6 +573,11 @@ async fn main() -> Result<()> {
                 tracing::info!(on = v == "on", "held-disc gap filling");
                 continue;
             }
+            if let (Some("whole-updates"), Some(v @ ("on" | "off"))) = (line.split_whitespace().next(), line.split_whitespace().nth(1)) {
+                wire::codec::set_whole_updates(v == "on");
+                tracing::info!(on = v == "on", "every update sent whole");
+                continue;
+            }
             if let (Some("prop-takeback"), Some(v @ ("on" | "off"))) = (line.split_whitespace().next(), line.split_whitespace().nth(1)) {
                 engine::session::set_prop_takeback(v == "on");
                 tracing::info!(on = v == "on", "taking back quiet and jammed lobby props");
@@ -802,7 +811,7 @@ async fn main() -> Result<()> {
             min_idle: args.min_idle,
             max_instances: args.max_instances.max(args.min_idle),
             idle_retire: Duration::from_secs(args.idle_retire_secs),
-            engine: engine::EngineConfig { arena_min_per_team: args.arena_min_per_team, veilnet: !args.no_veilnet, medigun: engine::veilnet::medigun_from_file(), drive: args.drive, relay_hold: Duration::from_micros(args.relay_hold_us) },
+            engine: engine::EngineConfig { arena_min_per_team: args.arena_min_per_team, veilnet: !args.no_veilnet, medigun: engine::veilnet::medigun_from_file(), drive: args.drive },
             hub_port,
         },
         hub.clone(),
@@ -814,6 +823,7 @@ async fn main() -> Result<()> {
     let pool_task = tokio::spawn(pool.clone().run(wake_rx));
     engine::session::set_disc_fill(args.disc_fill && !args.no_disc_fill);
     engine::session::set_prop_takeback(args.prop_takeback);
+    wire::codec::set_whole_updates(args.whole_updates);
     if let Some(port) = args.god_voice_port {
         tokio::spawn(engine::god::listen(port));
     }
@@ -863,7 +873,7 @@ async fn main() -> Result<()> {
     }
     info!(
         bind = %args.bind, lan_ip = %lan_ip, public_ip = %public_ip, udp_ports = %format!("{}+", args.udp_port),
-        backend = ?args.backend, frame_hz = engine::session::frame_hz(), drive = ?args.drive, relay_hold_us = args.relay_hold_us,
+        backend = ?args.backend, frame_hz = engine::session::frame_hz(), drive = ?args.drive,
         only_modes = ?args.only_modes, exclude_modes = ?args.exclude_modes, exclude_maps = ?args.exclude_maps,
         "echo-rust-server running"
     );

@@ -7,6 +7,10 @@
 //! executables next to the launcher. Nothing else in the folder is touched
 //! (settings, logs, `server-data`, `echocombat.ini`).
 //!
+//! With "Beta" on it follows the newest build of the `beta` branch instead
+//! (the pre-release tagged `beta-build`), and with it off again it goes back
+//! to the newest release.
+//!
 //! A release is re-uploaded under the same tag, so "installed" is the asset's
 //! upload time, kept in `update-state.json`. The launcher checks again every
 //! 30 minutes while it runs. The files are swapped only while the server is
@@ -24,6 +28,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 const LATEST: &str = "https://api.github.com/repos/echo-vrce/Echo-RS/releases/latest";
+/// The one pre-release the workflow replaces on every push to `beta`.
+const BETA: &str = "https://api.github.com/repos/echo-vrce/Echo-RS/releases/tags/beta-build";
 const DOWNLOAD_PREFIX: &str = "https://github.com/echo-vrce/Echo-RS/releases/download/";
 const MAX_ZIP: u64 = 300 * 1024 * 1024;
 const AGENT: &str = "echo-server-launcher";
@@ -70,6 +76,9 @@ struct Inner {
     /// A downloaded release waiting to be installed: (tag, upload time, zip).
     pending: Option<(String, String, Vec<u8>)>,
     busy: bool,
+    /// Follow the beta builds, and what the last check followed.
+    beta: bool,
+    checked_beta: bool,
 }
 
 #[derive(Clone, Default)]
@@ -105,11 +114,20 @@ fn get(url: &str) -> Result<ureq::Response, String> {
         .map_err(|e| e.to_string())
 }
 
-/// (tag, asset upload time, download url) of the newest release's zip for this platform.
-fn latest() -> Result<(String, String, String), String> {
-    let text = get(LATEST)?.into_string().map_err(|e| e.to_string())?;
-    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-    let tag = v["tag_name"].as_str().unwrap_or("").to_string();
+/// (tag, asset upload time, download url) of the zip for this platform in
+/// the newest release, or in the newest beta build.
+fn latest(beta: bool) -> Result<(String, String, String), String> {
+    let text = get(if beta { BETA } else { LATEST })
+        .map_err(|e| if beta && e.contains("status code 404") { "there is no beta build right now".into() } else { e })?
+        .into_string()
+        .map_err(|e| e.to_string())?;
+    read_release(&text, beta)
+}
+
+fn read_release(text: &str, beta: bool) -> Result<(String, String, String), String> {
+    let v: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    // Every beta build has the same tag: its title says which it is.
+    let tag = v[if beta { "name" } else { "tag_name" }].as_str().unwrap_or("").to_string();
     let asset = v["assets"]
         .as_array()
         .and_then(|a| a.iter().find(|x| x["name"].as_str() == Some(asset_name())))
@@ -211,6 +229,23 @@ impl Updater {
         self.inner.lock().expect("updater").busy
     }
 
+    /// The saved channel, as the launcher starts: no change of it.
+    pub fn start_on(&self, beta: bool) {
+        let mut i = self.inner.lock().expect("updater");
+        (i.beta, i.checked_beta) = (beta, beta);
+    }
+
+    /// Follow the beta builds, or the releases.
+    pub fn follow_beta(&self, on: bool) {
+        self.inner.lock().expect("updater").beta = on;
+    }
+
+    /// The last check (or the download waiting) was for the other channel.
+    pub fn channel_changed(&self) -> bool {
+        let i = self.inner.lock().expect("updater");
+        !i.busy && i.beta != i.checked_beta
+    }
+
     fn set(&self, s: Status) {
         self.inner.lock().expect("updater").status = s;
     }
@@ -222,12 +257,18 @@ impl Updater {
     /// the release: it must never put an older server back. `force` (the
     /// button) installs the newest release regardless.
     pub fn check(&self, dir: PathBuf, force: bool, wake: impl Fn() + Send + 'static) {
+        let beta;
         {
             let mut i = self.inner.lock().expect("updater");
             if i.busy {
                 return;
             }
             i.busy = true;
+            beta = i.beta;
+            if i.checked_beta != beta {
+                i.pending = None;
+            }
+            i.checked_beta = beta;
             i.status = Status::Checking;
         }
         let this = self.clone();
@@ -240,7 +281,7 @@ impl Updater {
                     this.inner.lock().expect("updater").pending = Some(("local-test".into(), String::new(), zip));
                     return Ok(Status::Ready("local-test".into()));
                 }
-                let (tag, updated, url) = latest()?;
+                let (tag, updated, url) = latest(beta)?;
                 let have: Installed = std::fs::read_to_string(state_path(&dir)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
                 if have.tag == tag && have.asset_updated_at == updated {
                     return Ok(Status::UpToDate(tag));
@@ -280,6 +321,32 @@ impl Updater {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_beta_build_goes_by_its_title_and_a_release_by_its_tag() {
+        let r = serde_json::json!({
+            "tag_name": "beta-build", "name": "Beta 0.8.8 (5d29791)",
+            "assets": [{ "name": asset_name(), "updated_at": "2026-12-26T22:00:00Z", "browser_download_url": format!("{DOWNLOAD_PREFIX}beta-build/{}", asset_name()) }],
+        })
+        .to_string();
+        assert_eq!(read_release(&r, true).expect("beta").0, "Beta 0.8.8 (5d29791)");
+        assert_eq!(read_release(&r, false).expect("release").0, "beta-build");
+        assert!(read_release(&r.replace("https://github.com/echo-vrce/", "https://example.com/"), true).is_err());
+    }
+
+    /// Switching drops what was downloaded for the other channel's sake only
+    /// once a check for the new one begins, and says one is needed.
+    #[test]
+    fn switching_the_channel_asks_for_a_check() {
+        let u = Updater::default();
+        assert!(!u.channel_changed());
+        u.follow_beta(true);
+        assert!(u.channel_changed());
+        u.start_on(true);
+        assert!(!u.channel_changed());
+        u.follow_beta(false);
+        assert!(u.channel_changed());
+    }
 
     #[test]
     fn github_times_parse() {

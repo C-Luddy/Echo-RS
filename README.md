@@ -60,7 +60,6 @@ Firewall: open TCP 7777 and UDP 6792 to 6792+max-instances.
 | `--moderators` / `ERS_MODERATORS` | none | comma-separated player ids allowed the moderator team and `-moderateuser` into private or locked lobbies |
 | `--fleet-token` / `ERS_FLEET_TOKEN` | none | secret that game servers on other machines need to register at `/fleet`; without it only this machine can |
 | `--drive` / `ERS_DRIVE` | `tick` | what runs a game server's timed work: `tick` is a 10 ms service pass; `event` drops it, runs the state checks with each server frame and wakes resends, gear timers, map switches and the match end at their own deadlines |
-| `--relay-hold-us` / `ERS_RELAY_HOLD_US` | `500` | with `--drive event`: how long relayed player state is held to gather more before it goes out ahead of the next server frame; `0` keeps it for the frame |
 | `--log` / `ERS_LOG` | `info` | tracing filter (`info,echo_rust_server::engine=debug` for engine detail) |
 
 ### Accounts and resources
@@ -146,9 +145,11 @@ With `--probe-udp` the probe also reports what the players saw: how old the othe
 
 - `transport.rs`: packet crypto on top of `src/wire` (Keccak IV stream with reorder tolerance), reliable channel (in-order, windowed, retransmit at about 2× round-trip time, capped at 60 ms), mailbox channel (latest wins, never stalls on loss), fragmentation, and the compression switch-over.
 - `session.rs`: the join sequence (`SNSLobbyJoinSetup`, entrant states, owner/host state, `SNSLobbyJoinAcceptedv2`, then `SNSLobbyJoinComplete` and server info), message relay, replicated game state, disc ownership arbitration, and the arena rules.
-- **Relay.** Player and physics traffic is forwarded the moment it is decoded, not on the next frame.
+- **Relay.** Everything a player sends for others goes out with the next server frame, each update once, all of one frame's in one packet group, as the game's own server does. Nothing goes out between frames.
 - **Ping.** Ping is measured, never a constant. The transport times each outbound mailbox frame until the client's mailack for it comes back. A client only acks on its next outgoing frame, so one client send interval (the median gap between its frames, about 13.9 ms at 72 Hz) is taken off: that is the client's render cadence, not network distance. The reported value is the minimum over the last 32 round trips, so a local server shows about 0 ms.
-- **Server clock like native's.** The frame word counts 120 Hz ticks and `server_us` is exactly frame × 8333 µs, both measured from machine uptime (native's frame is about 4 million). They stay small, and they never go backwards when this process restarts. The client drops any frame not above the last one it saw, even one from a previous server, and its own match timers (the tube countdown and doors) run on this clock. Frames are published 20 times a second, as native does.
+- **Server clock like native's.** The frame word counts 120 Hz ticks and `server_us` is exactly frame × 8333 µs, both counted from the start of the session. Games compare these times as 32-bit floats, so counting from the machine's uptime put objects up to 65 ms off. Every state the server sends carries the exact time of its frame. Frames are published 20 times a second, as native does.
+- **Who decides what.** As on native: a player's game decides their own movement, grabs, throws, blocks, punch stuns, shots and what they hit, and simulates the disc or prop they hold or threw. The server decides who owns a loose object, goals, scores and the clock, damage and health, what an explosion reaches and stuns, cooldowns, barriers, the payload and the capture point.
+- **Replicated state** (`repvars.rs`). A variable goes to every player in the frame it changes, and again until they confirm it.
 - **Arena flow.** Timed to a recorded native game: a full public arena match with two goals, both directions decrypted (see *Recording a native game*). The 45 s `pre_match` countdown starts as soon as each team has `--arena-min-per-team` players (by default, on the first join).
   1. A 45 s countdown runs in `pre_match`. The disc is the server's: it stays parked at centre and touch-ownership requests are declined until play starts.
   2. **At 0:**
@@ -167,9 +168,9 @@ With `--probe-udp` the probe also reports what the players saw: how old the othe
 
   **The disc after a goal.** As in the native recording, the server takes the disc at the goal:
   - It pins the disc on the goal plane (depth ±36000) where it crossed.
-  - It adds 3 to the reset count in the low nibble of the disc state word. The client snaps to the server's disc whenever that count changes.
-  - It ignores clients' disc updates until play resumes.
-  - At the 4.5 s count it parks the disc on the conceding team's side (depth ±27500).
+  - It moves on the owner count in the low nibble of the disc state word, and the count of moves in the next nibble. The client snaps to the server's disc when they change.
+  - It ignores the disc updates of whoever had it before.
+  - The disc stays there until the launch count puts it on the conceding team's side (depth ±27500), every frame.
   - During the round restart it sets the disc-spawn var (`0x7d0a66581bb45536`) to the conceding side: 1 is orange, 0 is blue (assumed). It goes back to 2 (centre) at match end. Every `restart_disc` respawns the disc wherever that var says, so without it the disc snaps back to centre.
 
   **Touch grants** set `0x10` for an exclusive grab and `0x20` when the requester already held the disc. Without `0x20` the client plays the steal sound on every re-grab.
@@ -191,34 +192,12 @@ With `--probe-udp` the probe also reports what the players saw: how old the othe
   - **Gear stations.** There are 8 stations per slot. Each station's SetBits index is `set * 15 + slot`, and its net handle is `0x4e +` that index. Each handle has two replicated vars, at 1.0 while the gun is on the stand. From a native recording (2026-12-08: a native server and two clients, each swapping every base-game gun, tac mod and ordnance): taking a gun sets that station's bit, and the client sends `0x635d…64c0` and `0xfbc0…919e` on the station's handle. Native's server then sets both vars to 0. When the bit is cleared (another gun taken, or the player gone), it puts both back to 1.0 with no client event. The vars are name hashes holding the handle, like the combat barriers' (`tools/gen_station_vars.py`). All 240 are in the lobby baseline. Before 0.4.7 the server set none of them except two of slot 0's, so only PULSAR showed on other players. EchoCombat's extra weapons were not in this recording.
   - **Combat room.** All 11 barriers hide when broken and respawn after 30 s. The ability station and the room's other switches are replicated vars set from the clients' events.
   - **Joining.** Others' body state reaches a newcomer only after the newcomer's first equipment update, which is when native starts sending it too. After it, the newcomer gets everyone's latest equipment. The server publishes each entrant's lobby data (`afk`, `spawned`, `mm|status`) and relays the clients' level-script events. Replicated vars carry the lobby frame as their sequence and go out every frame.
-- **Combat explosions** follow native's query and falloff. A victim not on blue or orange is never hit, and the owner's teammates are skipped, but the owner is hit by their own blast. A STUN FIELD is the exception: it never stuns its own thrower, because it opens where the grenade was last seen, which on a short throw is still the thrower's hand. Damage is scored per body part (fixed offsets below the tracked head) with the damage table, and the best part counts.
+- **Combat explosions** follow native's query and falloff. A victim not on blue or orange is never hit, and the owner's teammates are skipped, but the owner is hit by their own blast. A STUN FIELD stuns its own thrower too, once its grenade has reported where it is. An ARC MINE takes only the nearest player, and the stun passes on to their nearest teammate within 4 m after 1.27 s. Training dummies set ARC MINEs off here, which native's do not. Damage is scored per body part (fixed offsets below the tracked head) with the damage table, and the best part counts.
 - **Fission's payload and pillars.** Reaching the end, the payload goes to its end state, and the level's end vars follow a frame later and the explosion event a frame after that, in native's order. In overtime the meter holds while the payload is contested and drains over `round_timers/overtime` with no attacker on it. Each end-game pillar rises once it has taken 50 damage and comes down 25.03 s later. Its level var is 0 while it is up and 1.0 while it is down. The vars of pillars 0x101, 0x102 and 0x107 were never recorded; they are worked out from the others' by the handle hash.
 - **Surge's (Gauss) doors.** Each checkpoint door has a level var, 1.0 shut and 0 open, which the server sets along with the door's toggle events: checkpoint 1's 21.36 s after it is reached (shut again as the payload reaches trackpoint 157), checkpoint 2's 5.03 s after.
 - **Component events are addressed to real handles.** The arena IdsResponse we send (native's own) assigns the match graph handle `0xa02d` and the disc-FX handle `0xa01b`, so round-start, scoring and announcer events go to those handles, as native does. The handles come from whatever IdsResponse the server sends: a different native session used `0x002f`/`0x001b`.
 - **Arena baseline.** The replicated-variable baseline is native's own pre-match set from a fresh public match. An older baseline taken mid-match carried flag values that made the client run pre-match like a private match, with the tunnels open.
-- **Drive.** Packets are handled as they arrive and server frames run at `--frame-hz` in both drives. With `--drive tick` (the default) a 10 ms pass also checks the session and runs whatever is due. With `--drive event` there is no such pass: the checks ride on each server frame, and the loop sleeps until the earliest of a reliable resend, a gear timer, a late balance table, a map switch, a loadout save, the spectators-only grace, the end of a finished match or an empty session's timeout. In event drive, relayed player state also goes out on its own: `--relay-hold-us` after the first record arrives, everything queued for each player leaves in one packet, unless the next server frame is under 1 ms away. Each player gets at most one such early packet per frame of their own client (its measured send interval, 72 Hz until measured), and the server frame carries the rest, so 12 players don't each get ~800 packets a second. Every 30 s the engine logs each link's packet rates, how long relayed player state waited before it went out (`relay_p50_ms`, `relay_p95_ms`, `relay_max_ms`), and how many early packets went out and were held for the frame (`early`, `paced`); at debug level, event drive also logs its deadline wakes per second.
-
-**What players get.** Measured on one machine with the probe (`--probe-udp`, 72 Hz clients, 120 Hz frames, 40 s per run). State age is how old another player's movement is when it reaches a client, from their client through the server; the gap is the time between two of one player's states arriving, which the game smooths their movement over (their client sends every 13.9 ms).
-
-| Clean network | Tick | Event |
-|---|---|---|
-| State age p50 / p95 (2, 8, 10 and 12 players) | 4.3–4.9 / 8.4–8.7 ms | 2.3–2.4 / 3.6–4.3 ms |
-| Gap p50, mean distance from 13.9 ms (12 players) | 16.4 ms, 3.7 ms | 14.0 ms, 1.2 ms |
-| Gap p99 / max (12 players) | 17.4 / 17.8 ms | 18.9 / 20.1 ms |
-| Hitches (a gap over 25 ms) | 0% | 0% |
-| Per player: packets/s, kbit/s (12 players) | 127, 772 | 167, 805 |
-| Server CPU in 40 s of a 12-player match | 0.34 s | 0.38 s |
-
-In tick drive a 72 Hz player's states leave on 120 Hz frames, so they reach the others alternately 8.3 and 16.7 ms apart. In event drive they arrive at the player's own rhythm. The tail is a little wider (p99 18.9 against 17.4 ms) because a held-back state waits for the frame.
-
-| Simulated bad network (`--probe-delay-ms`, `--probe-jitter-ms`, `--probe-loss-pct`) | Tick | Event |
-|---|---|---|
-| 30 ± 10 ms, 2% loss, 12 players: state age p50 / p95, hitches | 41.1 / 47.3 ms, 6.2% | 40.4 / 45.9 ms, 5.0% |
-| 80 ± 30 ms, 5% loss, 8 players: state age p50 / p95, hitches | 98.7 / 113.7 ms, 27.0% | 98.1 / 112.6 ms, 26.1% |
-
-On a bad network the few milliseconds saved are small next to the network's own jitter. Both drives show the same ping to players. Event drive is still off by default (the launcher has it as "Faster player updates (experimental)") until it has been played with full lobbies of real headsets.
-
-The hold's timer has 1 ms resolution, so the wait doesn't go much below 2 ms.
+- **Drive.** Packets are handled as they arrive and server frames run at `--frame-hz` in both drives. With `--drive tick` (the default) a 10 ms pass also checks the session and runs whatever is due. With `--drive event` there is no such pass: the checks ride on each server frame, and the loop sleeps until the earliest of a reliable resend, a gear timer, a late balance table, a map switch, a loadout save, the spectators-only grace, the end of a finished match or an empty session's timeout. Every 30 s the engine logs each link's packet rates, how long relayed player state waited before it went out (`relay_p50_ms`, `relay_p95_ms`, `relay_max_ms`); at debug level, event drive also logs its deadline wakes per second.
 
 In event drive a session runs no server frames while nobody is connected: an empty match waiting for its first player, or the seconds after the last one leaves. Its deadlines still wake it, and the first packet from a connecting player starts the frames again at the current frame number. In one test, an empty session ran 4,065 frames in tick drive and none in event drive.
 

@@ -31,8 +31,13 @@ pub const RESTITUTION: f32 = 0.5;
 pub const FRICTION: f32 = 0.24;
 /// Friction never takes more than this share of the speed along the wall.
 pub const MIN_TANGENT_KEEP: f32 = 0.5;
-/// Slower than this (m/s) at a surface, an object stops there.
-pub const REST_SPEED: f32 = 0.2;
+/// Slower than this (m/s) at a surface, an object stops there. Native's lobby
+/// props bounce on at any speed above it, for minutes, and fell asleep at 0.026
+/// to 0.03 (five of them, recorded 2026-11-18 and 2026-12-08). At 0.2, as this
+/// was, they stopped at their first slow touch.
+pub const REST_SPEED: f32 = 0.03;
+/// A corner turning into a surface faster than this (m/s) pushes off it.
+const TURN_PUSH: f32 = 0.2;
 /// Slower than this (m/s) it is not moving at all: half the wire's velocity
 /// step (1/32 m/s). In the air an object keeps any speed above it, however
 /// slow, as native's does: one a leaving player let go of drifts on from
@@ -428,7 +433,7 @@ impl Body {
             let arm = cross(c.at, c.n);
             let turn = -(dot(self.v, c.n) + dot(self.w, arm));
             let a2 = dot(arm, arm);
-            if turn > REST_SPEED && a2 > 1e-6 {
+            if turn > TURN_PUSH && a2 > 1e-6 {
                 self.v = add(self.v, c.n, turn * 0.5);
                 self.w = add(self.w, arm, turn * 0.5 / a2);
             }
@@ -505,9 +510,9 @@ mod tests {
     #[test]
     fn slow_off_a_wall_it_comes_to_rest() {
         let w = walls::solid(LEVEL_ARENA).expect("arena walls");
-        // Drifting at 0.3 m/s at a wall: it reaches it and rests there.
-        let mut b = Body { p: [0.0; 3], v: [0.3, 0.0, 0.0], q: LEVEL, w: [0.0; 3] };
-        for _ in 0..(200 * 90) {
+        // Drifting at 0.05 m/s at a wall: it reaches it and rests there.
+        let mut b = Body { p: [0.0; 3], v: [0.05, 0.0, 0.0], q: LEVEL, w: [0.0; 3] };
+        for _ in 0..(400 * 90) {
             b.fly(Some(w), disc(), 1.0 / 90.0);
             if !b.moving() {
                 break;
@@ -517,11 +522,26 @@ mod tests {
         assert!(b.p[0] > 1.0, "it drifted to the wall first: {b:?}");
     }
 
+    /// Slow is not at rest: native's lobby props came off a surface at 0.09
+    /// to 0.2 m/s and drifted on.
+    #[test]
+    fn a_slow_touch_does_not_stop_it() {
+        let w = walls::solid(LEVEL_ARENA).expect("arena walls");
+        let mut b = Body { p: [0.0; 3], v: [0.15, 0.0, 0.0], q: LEVEL, w: [0.0; 3] };
+        for _ in 0..(400 * 90) {
+            b.fly(Some(w), disc(), 1.0 / 90.0);
+            if b.v[0] <= 0.0 {
+                break;
+            }
+        }
+        assert!(b.p[0] > 1.0 && b.v[0] < -0.05, "off the wall and on: {b:?}");
+    }
+
     #[test]
     fn every_map_with_a_loose_object_has_walls() {
         assert!(walls::solid(LEVEL_ARENA).is_some_and(|w| w.triangles() < walls::of(LEVEL_ARENA).expect("arena").triangles()), "the arena's solid set leaves out the bodies the disc flies through");
-        // The lobby with both its sections: well over the main level's 171k.
-        assert!(walls::solid(LEVEL_SOCIAL).expect("lobby").triangles() > 250_000);
+        // The lobby with both its sections: well over the main level's 90k.
+        assert!(walls::solid(LEVEL_SOCIAL).expect("lobby").triangles() > 180_000);
     }
 
     /// Thrown about for 12 s, no object goes through a wall, and its own

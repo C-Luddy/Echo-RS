@@ -284,7 +284,7 @@ pub struct GoalInfo {
     pub distance: f32,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct DiscTracker {
     hist: VecDeque<Sample>,
     owner: Option<(u16, u8)>,
@@ -297,6 +297,10 @@ pub struct DiscTracker {
     /// (thrower, thrower's team, where it was released). Gone once the new
     /// owner has the disc in a hand.
     bumped: Option<(u16, u8, [i32; 3])>,
+    /// Where the disc was last in a hand, as its owner's game says
+    /// (`msg::disc_last_held`): what the game scores a goal by, whoever
+    /// headbutted the disc since.
+    pub held_at: Option<[i32; 3]>,
     pub credits: Vec<(u16, Stat)>,
     /// Clears (slots), for the awards: not a screen stat.
     pub clears: Vec<u16>,
@@ -638,12 +642,12 @@ impl DiscTracker {
         if self.bumper(scoring_team)
             && let Some((_, _, start)) = self.bumped
         {
-            return Some(zone_distance(start, scoring_team));
+            return Some(zone_distance(self.held_at.unwrap_or(start), scoring_team));
         }
         if team != scoring_team {
             return None;
         }
-        Some(self.flight.filter(|f| f.thrower == scorer).map_or(0.0, |f| zone_distance(f.start, scoring_team)))
+        Some(self.flight.filter(|f| f.thrower == scorer).map_or(0.0, |f| zone_distance(self.held_at.unwrap_or(f.start), scoring_team)))
     }
 
     pub fn goal(&mut self, t_us: u64, at: [i32; 3], scoring_team: u8, sc: &super::balance::Scoring) -> GoalInfo {
@@ -658,6 +662,7 @@ impl DiscTracker {
         {
             // Off an opponent's head into their own goal: the thrower's
             // goal, measured from the throw's release.
+            let start = self.held_at.unwrap_or(start);
             info.speed = speed;
             info.distance = len(sub(at, start)) / 1000.0;
             let zd = zone_distance(start, scoring_team);
@@ -677,9 +682,10 @@ impl DiscTracker {
             return info; // an own goal: the team scores, nobody is credited
         }
         if let Some(f) = self.flight.filter(|f| f.thrower == scorer) {
+            let start = self.held_at.unwrap_or(f.start);
             info.speed = speed;
-            info.distance = len(sub(at, f.start)) / 1000.0;
-            let zd = zone_distance(f.start, scoring_team);
+            info.distance = len(sub(at, start)) / 1000.0;
+            let zd = zone_distance(start, scoring_team);
             let long = zone_of(zd) > 0;
             info.points = pts(zd);
             // Native's list: slam dunk, inside, long, bounce, long bounce,
@@ -1018,6 +1024,29 @@ mod held_tests {
         let g = t.goal(1_000_000, [0, 0, 36_000], 0, &super::super::balance::Scoring::default());
         assert_eq!((g.points, g.goal_type), (3, GOAL_LONG_HEADBUTT), "{g:?}");
         assert!((g.distance - 9.0).abs() < 0.1, "{g:?}");
+    }
+
+    /// Thrown from outside the bubble, off a wall, headbutted in from inside
+    /// it: by the thrower or by a teammate, 3 points. Thrown from inside, 2.
+    #[test]
+    fn a_headbutt_keeps_the_throws_points() {
+        for header in [0u16, 3] {
+            for (from, want) in [(20_000, (3, GOAL_LONG_HEADBUTT)), (31_000, (2, GOAL_HEADBUTT))] {
+                let mut t = DiscTracker::new();
+                t.held_at = Some([0, 0, from]);
+                t.sample(0, None, 0, 0, [0, 0, from], Some(true), false);
+                for i in 1..20u64 {
+                    t.sample(i * 16_000, None, 0, 0, [i as i32 * 200, 0, from + i as i32 * 100], Some(false), false);
+                }
+                for i in 20..40u64 {
+                    t.sample(i * 16_000, None, header, 0, [0, 0, 34_000 + (i as i32 - 20) * 100], Some(false), true);
+                }
+                let at = [0, 0, 36_000];
+                assert_eq!(zone_of(t.shot_distance(at, 0).unwrap()), usize::from(want.0 == 3));
+                let g = t.goal(700_000, at, 0, &super::super::balance::Scoring::default());
+                assert_eq!((g.points, g.goal_type), want, "headbutted by {header}, thrown at {from}: {g:?}");
+            }
+        }
     }
 
     #[test]

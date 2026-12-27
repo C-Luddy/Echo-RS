@@ -27,7 +27,7 @@
 //!   (an extra `AbilityCooldown`, a full `DamageableHealthBroadcast` and the
 //!   heal bubbles' last parameters).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -57,6 +57,28 @@ pub const BULLET_COLLISION: u64 = h("SR15NetDamageableBulletCollision");
 pub const TRACKED_DAMAGE: u64 = h("SR15NetDamageableLocallyTrackedDamage");
 pub const DAMAGE_DEALT: u64 = h("SR15NetDamageableDamageDealt");
 pub const ABILITY_ACTIVATE: u64 = h("SR15NetAbilityActivate");
+/// Component messages native's server passes on to everyone but the sender
+/// (its handlers broadcast them as they came): a property changed for a while
+/// (PHASE SHIFT), things linked by a socket, tethers, a stun ended early.
+const PASSED_ON: [u64; 11] = [
+    h("SR15NetPropertyModifiersAdd"),
+    h("SR15NetSocketLink"),
+    h("SR15NetSocketUnlink"),
+    h("SR15NetTetherActivate"),
+    h("SR15NetTetherConnected"),
+    h("SR15NetTetherConnectingUpdate"),
+    h("SR15NetTetherConnectionBroken"),
+    h("SR15NetTetherFoundTarget"),
+    h("SR15NetTetherParamUpdate"),
+    h("SR15RemoveStun"),
+    DESTROY_MAGAZINE,
+];
+/// A pin pulled: native's server pulls it too and tells everyone with the
+/// other message (same bytes).
+const INPUT_PULL_PIN: u64 = h("SR15NetGameInputPullPinMsg");
+const REPLICATE_PULL_PIN: u64 = h("SR15NetGameReplicatePullPinMsg");
+/// A client asks for its pouch back at once: native does it unchecked.
+const COOLDOWN_REFUND_REQUEST: u64 = h("SR15NetCooldownRefundRequest");
 pub const ABILITY_COOLDOWN: u64 = h("SR15NetAbilityCooldown");
 pub const HEAL_BUBBLE_PARAMS: u64 = h("SR15NetHealBubbleParamUpdate");
 pub const HEAL_BUBBLE_ACTIVATE: u64 = h("SR15NetGameActivateHealBubbleMsg");
@@ -142,9 +164,12 @@ const EX_DOT: [u8; 8] = [0x06, 0x2a, 0xbc, 0x9b, 0x8f, 0xed, 0x2c, 0xea];
 /// What a shooter's hit marker names (`LocallyTrackedDamage` bytes 8..16).
 const MARK_ROCKET: [u8; 8] = [0x8d, 0xa7, 0xeb, 0x67, 0xbd, 0x59, 0x0f, 0x11];
 const MARK_SCOUT: [u8; 8] = [0xe7, 0xda, 0xbe, 0xe8, 0x48, 0x77, 0x82, 0x03];
-/// `GameFireGun` byte 0: the weapon that fired (COMET 0x1e, METEOR 0x2d).
-const GUN_SCOUT: u8 = 0x1e;
-const GUN_ROCKET: u8 = 0x2d;
+/// `GameFireGun` byte 0 is the gun's place in the gun pool: 15 a weapon, one
+/// for each player slot (every native recording: slot 1's COMET is 0x1f, slot
+/// 3's 0x21). This is the weapon part: COMET 2, METEOR 3.
+const GUN_SCOUT: u8 = 2;
+const GUN_ROCKET: u8 = 3;
+const GUNS_A_WEAPON: u8 = 15;
 /// `DamageableHealthBroadcast` damage kinds (u32 at 20): explosions 4, ordnance 2.
 const HURT_EXPLOSION: u32 = 4;
 /// A shot's body part for the head (`multiplier`'s markers).
@@ -404,6 +429,10 @@ pub const VENT_MANUAL: u64 = 0x7a89_1445_f2ac_8220;
 /// sets its heat to 0 then (2026-11-16, 0.52 and 0.91 to 0).
 pub const GUN_TAKEN: u64 = 0x635d_09de_ff71_64c0;
 
+/// Bullets of one gun this close together are one pull of a gun that fires
+/// several at once (NOVA, which fires twice a second at most).
+const SAME_PULL: Duration = Duration::from_millis(100);
+
 #[derive(Clone, Copy)]
 struct GunHeat {
     level: f32,
@@ -421,11 +450,13 @@ struct GunHeat {
     /// A manual vent: draining at `vent_rate` (`heat_venting_rate`) until 0.
     vent_rate: f32,
     manual_vent: bool,
+    /// The last shot's damage (which gun it is, for the log).
+    damage: f32,
 }
 
 impl Default for GunHeat {
     fn default() -> Self {
-        Self { level: 0.0, last_shot: None, last_tick: Instant::now(), delay: Duration::from_secs(1), cooling: 0.2, venting: 0.4, overheated: false, vent_rate: 0.6, manual_vent: false }
+        Self { level: 0.0, last_shot: None, last_tick: Instant::now(), delay: Duration::from_secs(1), cooling: 0.2, venting: 0.4, overheated: false, vent_rate: 0.6, manual_vent: false, damage: 0.0 }
     }
 }
 
@@ -467,10 +498,8 @@ pub struct Tally {
     pub shot_at: u32,
     pub damage_taken: f32,
     pub deaths: u32,
-    /// Dropped: PHASE SHIFT's immunity, just respawned, a teammate's or a
-    /// spectator's.
+    /// Dropped: PHASE SHIFT's immunity, a teammate's or a spectator's.
     pub dropped_immune: u32,
-    pub dropped_spawning: u32,
     pub dropped_team: u32,
     /// Their own shots on a player id the server knew no one by.
     pub shots_on_nobody: u32,
@@ -505,70 +534,142 @@ fn id_handle(id: [u8; 8]) -> Option<(u16, u16)> {
 }
 /// The damageable id every health message starts with.
 const DAMAGEABLE: [u8; 8] = [0x8e, 0xc2, 0x1d, 0x00, 0xd3, 0x15, 0x99, 0x3f];
-/// A dead player's client asks to respawn after 6.5 s; if it never does, the
-/// server brings them back itself.
-const RESPAWN_AFTER: Duration = Duration::from_secs(10);
-/// A match: native respawns the dead 6.65 s after the kill (Gauss recording).
-/// A match: how long the server waits for a dead player's own game to ask
-/// to respawn before it brings them back itself. Native's server never
-/// respawns anyone: each victim's game asks when its respawn is due (Dyson
-/// server recording: 6.7-6.8 s after the kill, once 2.75 s; it depends on
-/// the mode) and the server passes the ask on at once. Ours respawned
-/// everyone itself 6.65 s after the kill: where the mode's wait was longer,
-/// the player came back alive where they died, free to move and shoot,
-/// until their game's own respawn moved them to the spawn ~2 s later.
-const MATCH_RESPAWN: Duration = Duration::from_secs(15);
-/// Just respawned: until the player's body is seen this far from where it
-/// died (their game moved it to a spawn), or `SPAWN_SETTLE` at most, they
-/// neither claim objectives nor take damage. The server's own body position
-/// is the death spot until the client's next update: players killed on a
-/// capture point claimed it, and could be hit, for that moment.
-const SPAWN_MOVED: f32 = 1.0;
-const SPAWN_SETTLE: Duration = Duration::from_secs(2);
 /// Gear stations: eight sets of fifteen bits, one bit per player slot.
 const STATIONS: u32 = 8;
 const STATION_SLOTS: u32 = 15;
-/// The area's training dummies: each body part's place, where native's splash
-/// markers report it hit (the same bytes for every blast), and the hit code
-/// native's markers carry for each (`LocallyTrackedDamage` byte 32). Dummy
-/// 0x0d's three parts are native's (lobby recordings 2026-11-16 and
-/// 2026-12-08); 0x17's two, where native's METEOR and DOT FIELD marked it
-/// (2026-11-16); 0x16's single place, where native marked it.
-const DUMMIES: &[(&[[f32; 3]], u32)] = &[
-    (&[[f32::from_bits(0x422f_ccec), f32::from_bits(0x3f8f_c60a), f32::from_bits(0xc1cb_6388)], [f32::from_bits(0x4230_9c5c), f32::from_bits(0x3f9c_c266), f32::from_bits(0xc1c9_4d74)]], 0x17),
-    (
-        &[
-            [f32::from_bits(0x425f_0a45), f32::from_bits(0x3fa3_799c), f32::from_bits(0xc09d_0ef3)],
-            [f32::from_bits(0x425f_7ee4), f32::from_bits(0x3ffe_da2f), f32::from_bits(0xc0b3_1cdf)],
-            [f32::from_bits(0x425f_691a), f32::from_bits(0x401c_a014), f32::from_bits(0xc0b3_e06d)],
-        ],
-        0x0d,
-    ),
-    (&[[50.26, 4.91, -8.09]], 0x16),
-];
-/// A dummy part's size: a blast reaches it this much further, and a METEOR's
-/// falloff is measured from its surface (native: 40 at 1.17 m from the part,
-/// 20 at 1.75 m, halfway down its 1.0-1.75 m falloff).
+/// A training dummy: its slot among its level's damageables (the hit code
+/// native's markers carry, `LocallyTrackedDamage` byte 32), and its parts.
+struct Dummy {
+    code: u32,
+    parts: Vec<DummyPart>,
+    path: Option<DummyPath>,
+}
+
+/// The round a lobby dummy walks (eight of the thirteen do): the level's
+/// mover script (6f6afc66bee5d2a6) puts it between two of `points` by the
+/// server's clock alone, so every game and the server have it in one place.
+struct DummyPath {
+    /// Where the level (and `DummyPart`) has it.
+    rest: [f32; 3],
+    /// Seconds from one point to the next, however far apart.
+    leg: f32,
+    /// To the last point and back the same way, or on from the last to the first.
+    back: bool,
+    points: Vec<[f32; 3]>,
+}
+
+impl DummyPath {
+    /// How far from `rest` it is at the session time `us`. The script starts
+    /// a leg on: at 0 it is on its way from the second point (native server
+    /// recording 2026-11-18: 18 hits on two of them, all on their boxes with
+    /// the shooter's 0.18 s, up to 2.2 m from where they rest).
+    fn shift(&self, us: u64) -> [f32; 3] {
+        let n = self.points.len();
+        let round = if self.back { 2 * (n - 1) } else { n };
+        // The script's modulus in whole µs (0x00da1fb0).
+        let secs = (us % ((round as f32 * self.leg * 1e6) as u64).max(1)) as f32 * 1e-6;
+        let legs = (secs / self.leg).max(0.0);
+        let point = |i: usize| {
+            let i = i % round;
+            self.points[if i < n { i } else { round - i }]
+        };
+        let (from, to, k) = (point(legs as usize + 1), point(legs as usize + 2), legs.fract());
+        std::array::from_fn(|i| from[i] + (to[i] - from[i]) * k - self.rest[i])
+    }
+}
+
+impl Dummy {
+    /// Its parts where they are at the session time `us`.
+    fn parts_at(&self, us: u64) -> impl Iterator<Item = DummyPart> + '_ {
+        let by = self.path.as_ref().map_or([0.0; 3], |p| p.shift(us));
+        self.parts.iter().map(move |p| DummyPart { low: std::array::from_fn(|k| p.low[k] + by[k]), high: std::array::from_fn(|k| p.high[k] + by[k]), limb: p.limb })
+    }
+}
+
+/// One of a dummy's 16 bodies: the box around it (lowest and highest corner).
+/// Native tests a blast against that box and measures to its middle, which is
+/// also the point it reports (0x001992d0).
+#[derive(Clone, Copy)]
+struct DummyPart {
+    low: [f32; 3],
+    high: [f32; 3],
+    limb: Limb,
+}
+
+/// The body part a dummy's body counts as; a blast hits each at most once.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Limb {
+    LeftArm,
+    LeftLeg,
+    Torso,
+    Head,
+    RightLeg,
+    RightArm,
+}
+
+impl DummyPart {
+    fn middle(&self) -> [f32; 3] {
+        std::array::from_fn(|k| (self.low[k] + self.high[k]) / 2.0)
+    }
+
+    /// How far `p` is from the box (0 inside).
+    fn gap(&self, p: [f32; 3]) -> f32 {
+        dist(p, std::array::from_fn(|k| p[k].clamp(self.low[k], self.high[k])))
+    }
+}
+
+/// Which parts of a dummy a blast hits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Aim {
+    /// Any; of several the first in the level's order (every part hurt alike).
+    Any,
+    /// Any, the torso and head before arms and legs, which a METEOR hurts less.
+    Vitals,
+    /// The torso and head only: native leaves arms and legs out for the damage
+    /// types `stun` and `arc` (0x00cb61d0).
+    TorsoAndHead,
+}
+
+/// The lobby combat room's dummies (codes 0x0b..=0x17) and a match's war
+/// rooms' (0..=11), from the game's levels (`tools/gen_dummies.py`).
+fn dummies(war_room: bool) -> &'static [Dummy] {
+    static ALL: OnceLock<[Vec<Dummy>; 2]> = OnceLock::new();
+    &ALL.get_or_init(|| {
+        let mut all: [Vec<Dummy>; 2] = [Vec::new(), Vec::new()];
+        for line in include_str!("data/dummies.txt").lines().filter(|l| !l.starts_with('#')) {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            let c: Vec<f32> = f[3..].iter().map(|x| x.parse().expect("a number")).collect();
+            if f[2] == "path" {
+                let points: Vec<[f32; 3]> = c[5..].chunks_exact(3).map(|p| [p[0], p[1], p[2]]).collect();
+                let dummy = all[0].last_mut().expect("its parts first");
+                dummy.path = Some(DummyPath { leg: c[0], back: c[1] == 2.0, rest: [c[2], c[3], c[4]], points });
+                continue;
+            }
+            let (code, part): (u32, usize) = (f[1].parse().expect("slot"), f[2].parse().expect("part"));
+            let limb = match part {
+                0..=2 => Limb::LeftArm,
+                3..=5 => Limb::LeftLeg,
+                8 => Limb::Head,
+                9..=11 => Limb::RightLeg,
+                12..=14 => Limb::RightArm,
+                _ => Limb::Torso,
+            };
+            let list: &mut Vec<Dummy> = &mut all[usize::from(f[0] == "war_room")];
+            if part == 0 {
+                list.push(Dummy { code, parts: Vec::new(), path: None });
+            }
+            list.last_mut().expect("part 0 first").parts.push(DummyPart { low: [c[0], c[1], c[2]], high: [c[3], c[4], c[5]], limb });
+        }
+        all
+    })[usize::from(war_room)]
+}
+/// The lobby's damageables are eleven barriers, then the dummies; only the
+/// dummies can be punched or stunned: dummy 0x0b is punchable 0, and 0x17 the
+/// 0x0c native's stuns on it name.
+const DUMMY_PUNCHABLE: u32 = 0x0b;
+/// A dummy's distance from a blast is given this far short of the part's
+/// middle, as a player's is to their body's surface.
 const DUMMY_PART_RADIUS: f32 = 0.375;
-/// A match's war rooms' twelve training dummies (the war room level's
-/// damageables, `0bef8d109eafa108`, pool slots 0..11): their bodies, 1.3 m over
-/// the actors' places (bullets hit them 1.2-1.4 m up), and their pool slot,
-/// which markers name (`[slot u32][1]`, in the war room's space).
-const WAR_ROOM_DUMMIES: &[[f32; 3]] = &[
-    [205.675, -9.571, -187.111],
-    [195.879, -6.424, -182.117],
-    [210.663, -9.635, -204.388],
-    [203.512, -9.565, -213.805],
-    [181.457, -13.832, -200.085],
-    [185.552, -7.452, -211.445],
-    [-168.535, -13.832, 199.912],
-    [-146.802, -9.694, 185.853],
-    [-139.36, -9.329, 195.551],
-    [-144.683, -9.479, 213.064],
-    [-164.103, -7.412, 188.919],
-    [-153.959, -6.095, 217.622],
-];
-const WAR_ROOM_DUMMY_RADIUS: f32 = 0.5;
 /// A hit code with this bit is a war room dummy's (its marker goes in the war
 /// room's space).
 const WAR_ROOM_CODE: u32 = 1 << 31;
@@ -610,12 +711,9 @@ struct Life {
     /// the bullet's direction from its `BulletCollision`; 0 for blasts).
     hurt: Option<(u32, [f32; 3], [u8; 8], [f32; 3])>,
     dead: bool,
-    died_at: Option<Instant>,
-    /// When health last went down, and when regeneration last sent.
+    /// When health last went down, and whether it comes back by itself.
     lost_at: Option<Instant>,
-    regen_at: Option<Instant>,
-    /// Respawned at, and where the body was then (see `SPAWN_MOVED`).
-    respawned: Option<(Instant, Option<[f32; 3]>)>,
+    regen: bool,
     /// Who landed the last hit: their player handle (`gen << 16 | slot`),
     /// the health row's field after the hit kind. Native (Dyson, Gauss and
     /// Fission recordings, every hit on a player): each shooter's own handle,
@@ -632,7 +730,7 @@ impl Life {
 
 impl Default for Life {
     fn default() -> Self {
-        Self { health: FULL_HEALTH, core: FULL_CORE, hurt: None, dead: false, died_at: None, lost_at: None, regen_at: None, respawned: None, by: u32::MAX }
+        Self { health: FULL_HEALTH, core: FULL_CORE, hurt: None, dead: false, lost_at: None, regen: false, by: u32::MAX }
     }
 }
 
@@ -646,6 +744,12 @@ impl Default for Life {
 fn player_handle(bodies: &HashMap<SocketAddr, (u16, [f32; 3])>, slots: &HashMap<SocketAddr, u32>, gens: &HashMap<SocketAddr, u16>, who: &SocketAddr) -> u32 {
     let slot = bodies.get(who).map(|b| u32::from(b.0)).or_else(|| slots.get(who).copied()).unwrap_or(0);
     (u32::from(gens.get(who).copied().unwrap_or(0)) << 16) | (slot & 0xffff)
+}
+
+/// Where a player handle comes in the health list: by slot, whatever its
+/// generation (native Gauss: `0, 0x1_0002, 4`).
+fn row_place(handle: u32) -> u32 {
+    handle.rotate_left(16)
 }
 
 fn health_body(owner: [u8; 8], slot: u32, life: &Life, entry: bool) -> Vec<u8> {
@@ -705,8 +809,9 @@ const MAG_RELEASED: [u8; 8] = [0x63, 0x88, 0xfd, 0x28, 0x03, 0x87, 0xe3, 0x23];
 /// client's `MAG_THROWN` (3.5 s, `arming_length`, after it lets go) is its
 /// armed state: from then on it can be set off.
 const MAG_TRIGGERED: [u8; 8] = [0x39, 0x86, 0xbe, 0x89, 0x8d, 0xde, 0xd9, 0x56];
-/// What each ARC MINE victim gets 1.27 s after the blast (native, all three
-/// lobby recordings of 2026-12-08): a no-hit of this kind on its body.
+/// The explosion every player's body carries, which an ARC MINE's stun sets
+/// off 1.27 s later (native, all three lobby recordings of 2026-12-08: a
+/// no-hit, as nobody of the victim's team was near). See `ArcChain`.
 const EX_ARC_AFTER: [u8; 8] = [0xc2, 0x64, 0xde, 0x40, 0x19, 0x9c, 0x7b, 0xa5];
 const ARC_AFTER_DELAY: Duration = Duration::from_millis(1267);
 /// Second half of every `CooldownActive` the native server sent.
@@ -773,8 +878,12 @@ pub fn handles(ty: u64) -> bool {
         PLAYER_RESPAWN_COMPLETE,
         DEPOSIT_MAGAZINE,
         AUTO_TARGET_FIRE,
+        STUN_MSG,
+        INPUT_PULL_PIN,
+        COOLDOWN_REFUND_REQUEST,
     ]
     .contains(&ty)
+        || PASSED_ON.contains(&ty)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -821,6 +930,18 @@ struct Mine {
     /// When a shot first hit it: its owner's client then says it is used
     /// (native); the server takes it down itself if that never comes.
     shot_at: Option<Instant>,
+}
+
+/// An ARC MINE's stun passing on: `chain_delay` after `from` was stunned, their
+/// body goes off as the mine did (native: the explosion `EX_ARC_AFTER` on every
+/// player's body), on their nearest teammate within `chain_radius` it has not
+/// had yet.
+struct ArcChain {
+    at: Instant,
+    from: SocketAddr,
+    /// Whose mine it was.
+    by: SocketAddr,
+    had: Vec<SocketAddr>,
 }
 
 /// How long the server waits for a shot ARC MINE's owner to say it is used
@@ -933,10 +1054,6 @@ pub struct Gear {
     later: Vec<(Instant, SocketAddr, Out)>,
     /// Each player's slot and body position (metres).
     bodies: HashMap<SocketAddr, (u16, [f32; 3])>,
-    /// Lag compensation: each body's recent positions (`HISTORY` of them).
-    history: HashMap<SocketAddr, VecDeque<(Instant, [f32; 3])>>,
-    /// Each player's round trip, from the session (`set_ping`).
-    pings: HashMap<SocketAddr, Duration>,
     /// Each player's team (0 blue, 1 orange, else not playing), kept by the session.
     pub teams: HashMap<SocketAddr, u8>,
     /// What reached each player while here (the "player left" line).
@@ -953,12 +1070,21 @@ pub struct Gear {
     /// health broadcast always lists every player in the combat area (or the
     /// match), in handle order, never just the one that changed.
     health_rows: std::collections::BTreeMap<u32, Vec<u8>>,
+    /// The last `regen_frame`.
+    regen_last: Option<Instant>,
     /// What clients claim, checked (see `checks`).
     checks: super::checks::Checks,
     /// Where each thrown ordnance is, by magazine: a physics record's
     /// component id is the magazine's own id. One player can have several out
     /// (a mine lying still, a DRONE, the DETONATOR just thrown).
     mag_at: HashMap<[u8; 8], ([f32; 3], Instant)>,
+    /// Until when each player is stunned: an explosion stuns nobody twice.
+    stunned: HashMap<SocketAddr, Instant>,
+    /// The same for the training dummies, by code: until when, and how long
+    /// the last stun was (a punch's lasts as long as the one before it).
+    dummy_stunned: HashMap<u32, (Instant, Duration)>,
+    /// ARC MINE stuns about to pass on (see `ArcChain`).
+    chains: Vec<ArcChain>,
     /// Where each player's last reported thrown ordnance is, whichever it was
     /// (see `where_is`).
     thrown_at: HashMap<SocketAddr, [f32; 3]>,
@@ -1056,6 +1182,9 @@ pub struct Gear {
     space: [u8; 8],
     /// A combat match: everyone is in combat, and the server respawns the dead.
     in_match: bool,
+    /// The session's time as games know it (µs), which places the lobby's
+    /// walking dummies.
+    pub time_us: u64,
 }
 
 fn arr8(d: &[u8], o: usize) -> [u8; 8] {
@@ -1092,16 +1221,18 @@ impl Gear {
             mags: HashMap::new(),
             later: Vec::new(),
             bodies: HashMap::new(),
-            history: HashMap::new(),
-            pings: HashMap::new(),
             teams: HashMap::new(),
             tally: HashMap::new(),
             slots: HashMap::new(),
             gens: HashMap::new(),
             replay_now: None,
             health_rows: std::collections::BTreeMap::new(),
+            regen_last: None,
             checks: super::checks::Checks::default(),
             mag_at: HashMap::new(),
+            stunned: HashMap::new(),
+            dummy_stunned: HashMap::new(),
+            chains: Vec::new(),
             thrown_at: HashMap::new(),
             thrown_seen: HashMap::new(),
             spawned_at: HashMap::new(),
@@ -1143,6 +1274,7 @@ impl Gear {
             link_use: HashMap::new(),
             space: AREA,
             in_match: false,
+            time_us: 0,
         }
     }
 
@@ -1245,8 +1377,11 @@ impl Gear {
             ABILITY_COOLDOWN | PLAYER_RESPAWN => {
                 self.tac_running.remove(&from);
             }
-            SPAWN_MAGAZINE | DEPOSIT_MAGAZINE => {
+            SPAWN_MAGAZINE | DEPOSIT_MAGAZINE | COOLDOWN_REFUND_REQUEST => {
                 self.owed_refund.remove(&from);
+                if d.len() >= 8 {
+                    self.end_wait(arr8(d, 0));
+                }
             }
             MAGAZINE_STATE if d.len() == 24 => {
                 let state = arr8(d, 16);
@@ -1274,6 +1409,18 @@ impl Gear {
             }
             _ => {}
         }
+    }
+
+    /// A pouch's wait for its next ordnance is over, or will not come: native
+    /// has one timer per pouch, not one per throw (`CR15NetMagazinePouchCS`,
+    /// 0x00d86790). It ends with the refund, one the client asked for (another
+    /// ordnance chosen), or the ordnance put back, and an ordnance still out
+    /// when the pouch is full again starts none. Left to run, the old refund
+    /// recharged the next ordnance early (native Combustion 2026-11-16: an ARC
+    /// MINE taken out at 287.2 s, put back and taken out again at 293.3 s came
+    /// back at 318.3 s, 25 s after the second time only).
+    fn end_wait(&mut self, pouch: [u8; 8]) {
+        self.later.retain(|(_, _, o)| !(matches!(o.ty, COOLDOWN_ACTIVE | COOLDOWN_REFUND) && o.body.get(..8) == Some(pouch.as_slice())));
     }
 
     /// Recharges the server owes and never sent: an ordnance whose
@@ -1380,7 +1527,9 @@ impl Gear {
 
     /// Whether the level's own walls stand between `a` and `b`.
     fn level_blocked(&self, a: [f32; 3], b: [f32; 3], skip: f32) -> bool {
-        super::walls::of(u64::from_le_bytes(self.space)).is_some_and(|w| w.blocked(a, b, skip))
+        // The lobby's combat room goes by its area here, not its level.
+        let level = if self.space == AREA { super::msg::LEVEL_SOCIAL } else { u64::from_le_bytes(self.space) };
+        super::walls::of(level).is_some_and(|w| w.blocked(a, b, skip))
     }
 
     /// Whether level geometry or a standing barrier stands between `a` and `b`
@@ -1403,7 +1552,7 @@ impl Gear {
     pub fn finish(&mut self, mut o: Out) -> Out {
         if o.ty == HEALTH_BROADCAST && o.body.len() == 64 {
             let slot = u32::from_le_bytes(o.body[8..12].try_into().expect("4"));
-            self.health_rows.insert(slot, o.body[8..].to_vec());
+            self.health_rows.insert(row_place(slot), o.body[8..].to_vec());
             o.body = self.health_list(arr8(&o.body, 0));
         }
         o
@@ -1421,7 +1570,7 @@ impl Gear {
     /// others' list again, as native sent it at once (lobby, 2026-12-08).
     fn drop_health_row(&mut self, who: &SocketAddr) -> Option<Out> {
         let slot = self.slot_of(who);
-        self.health_rows.remove(&slot)?;
+        self.health_rows.remove(&row_place(slot))?;
         (!self.health_rows.is_empty()).then(|| out(To::All, HEALTH_BROADCAST, &self.health_list(DAMAGEABLE)))
     }
 
@@ -1447,47 +1596,51 @@ impl Gear {
         if self.in_match { combat_weapons() } else { weapons() }
     }
 
-    /// A stun for `victim` (a player id, else the lobby's training dummy).
-    /// A match: native's `SR15StunPlayerMsg` with the gear's stun length.
-    /// The lobby: `SR15StunMsg` (`[space][slot | generation << 16]`, the
-    /// dummy 0x0c), as native's lobby sent it.
-    /// A stun from `by`: a player's is `SR15StunPlayerMsg [victim handle]
-    /// [stunner handle][secs][0]` in matches and the social lobby alike
-    /// (native lobby 2026-12-08: STUN FIELD and ARC MINE both); anything
-    /// else's `SR15StunMsg [space][0x0c]`.
-    fn stun_out(&self, space: &[u8; 8], victim: [u8; 8], player: bool, secs: f32, by: SocketAddr) -> Out {
-        if player && let Some((slot, g)) = id_handle(victim) {
-            let mut b = ((u32::from(g) << 16) | u32::from(slot)).to_le_bytes().to_vec();
-            b.extend_from_slice(&player_handle(&self.bodies, &self.slots, &self.gens, &by).to_le_bytes());
-            b.extend_from_slice(&secs.to_le_bytes());
-            b.extend_from_slice(&0u32.to_le_bytes());
-            return out(To::All, STUN_PLAYER_MSG, &b);
+    /// A stun by an explosion of `by`'s on `hit`: a player's is
+    /// `SR15StunPlayerMsg [victim handle][stunner handle][secs][0]`, in matches
+    /// and the social lobby alike (native lobby 2026-12-08: STUN FIELD and ARC
+    /// MINE both); a dummy's `SR15StunMsg [space][its punchable slot]`. As
+    /// native's (`ApplyTargetDamage`): none for a player who is down or already
+    /// stunned.
+    fn stun_out(&mut self, space: &[u8; 8], hit: &Hit, secs: f32, by: SocketAddr, now: Instant) -> Option<Out> {
+        let Some(who) = hit.3 else {
+            if self.dummy_stunned.get(&hit.4).is_some_and(|(t, _)| *t > now) {
+                return None;
+            }
+            let lasts = Duration::from_secs_f32(secs.clamp(0.0, 60.0));
+            self.dummy_stunned.insert(hit.4, (now + lasts, lasts));
+            let (space, slot) = if hit.4 & WAR_ROOM_CODE != 0 { (&WAR_ROOM_SPACE, hit.4 & !WAR_ROOM_CODE) } else { (space, hit.4.saturating_sub(DUMMY_PUNCHABLE)) };
+            return Some(out(To::All, STUN_MSG, &[space.as_slice(), &u64::from(slot).to_le_bytes()].concat()));
+        };
+        if !self.alive(who) || self.stunned.get(&who).is_some_and(|t| *t > now) {
+            return None;
         }
-        let target: u64 = if player { u64::from(id_handle(victim).map_or(0, |(s, g)| (u32::from(g) << 16) | u32::from(s))) } else { 0x0c };
-        out(To::All, STUN_MSG, &[space.as_slice(), &target.to_le_bytes()].concat())
+        self.stunned.insert(who, now + Duration::from_secs_f32(secs.clamp(0.0, 60.0)));
+        let mut b = player_handle(&self.bodies, &self.slots, &self.gens, &who).to_le_bytes().to_vec();
+        b.extend_from_slice(&player_handle(&self.bodies, &self.slots, &self.gens, &by).to_le_bytes());
+        b.extend_from_slice(&secs.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        Some(out(To::All, STUN_PLAYER_MSG, &b))
+    }
+
+    /// A stun a player's own game decided (a punch), passed on by the session:
+    /// `[victim slot u16][generation u16][stunner handle][secs]`.
+    pub fn stunned_by_punch(&mut self, d: &[u8], now: Instant) {
+        if d.len() < 12 {
+            return;
+        }
+        let slot = u32::from(u16::from_le_bytes([d[0], d[1]]));
+        let secs = f32_at(d, 8);
+        if let Some(who) = self.slots.iter().find(|(_, s)| **s == slot).map(|(a, _)| *a)
+            && secs.is_finite()
+        {
+            self.stunned.insert(who, now + Duration::from_secs_f32(secs.clamp(0.0, 60.0)));
+        }
     }
 
     /// Whether a player is alive (not dead and waiting to respawn).
     pub fn alive(&self, who: SocketAddr) -> bool {
         !self.lives.get(&who).is_some_and(|l| l.dead)
-    }
-
-    /// Alive and not still on their way out of a respawn (`SPAWN_MOVED`):
-    /// what claims objectives and can be hurt.
-    pub fn present(&self, who: SocketAddr) -> bool {
-        self.alive(who) && !self.spawning(who, self.clock())
-    }
-
-    fn spawning(&self, who: SocketAddr, now: Instant) -> bool {
-        self.lives.get(&who).and_then(|l| l.respawned).is_some_and(|(t, _)| now.saturating_duration_since(t) < SPAWN_SETTLE)
-    }
-
-    /// A respawn: the spawning window from the body's last known place.
-    fn mark_respawned(&mut self, who: SocketAddr, now: Instant) {
-        let at = self.bodies.get(&who).map(|b| b.1);
-        if let Some(l) = self.lives.get_mut(&who) {
-            l.respawned = Some((now, at));
-        }
     }
 
     /// A punch stuns only when the puncher is in the combat area.
@@ -1544,19 +1697,8 @@ impl Gear {
             let pos = transform(d);
             if self.in_combat(&from) {
                 self.checks.moved(from, pos, now);
-                let h = self.history.entry(from).or_default();
-                h.push_back((now, pos));
-                while h.front().is_some_and(|(t, _)| now.saturating_duration_since(*t) > HISTORY) {
-                    h.pop_front();
-                }
             }
             self.bodies.insert(from, (u16::from_le_bytes([d[0], d[1]]), pos));
-            if let Some(l) = self.lives.get_mut(&from)
-                && let Some((_, at)) = l.respawned
-                && at.is_none_or(|a| dist(a, pos) > SPAWN_MOVED)
-            {
-                l.respawned = None;
-            }
         } else if d[4..8] == self.space[..4] {
             for (id, pos) in records(d) {
                 // Only magazines this player has out (the id is the client's word).
@@ -1595,7 +1737,7 @@ impl Gear {
         self.heat.remove(&who);
         self.bubbles.remove(&who);
         let slot = self.slot_of(&who);
-        self.health_rows.remove(&slot);
+        self.health_rows.remove(&row_place(slot));
         let outs = match self.station_slot(&who) {
             // Native (Dyson server recording): a player leaving a match gets
             // the same, from the server, at once.
@@ -1604,12 +1746,12 @@ impl Gear {
         };
         self.slots.remove(&who);
         self.bodies.remove(&who);
-        self.history.remove(&who);
-        self.pings.remove(&who);
         self.thrown_at.remove(&who);
         self.thrown_seen.remove(&who);
         self.spawned_at.remove(&who);
         self.owed_refund.remove(&who);
+        // The next player in this slot has the same pouch: not this one's refund.
+        self.later.retain(|(_, from, o)| *from != who || !matches!(o.ty, COOLDOWN_ACTIVE | COOLDOWN_REFUND));
         self.tac_running.remove(&who);
         let mags = &self.mags;
         self.mag_at.retain(|k, _| mags.get(k).is_some_and(|m| m.thrower != who));
@@ -1620,6 +1762,8 @@ impl Gear {
         self.oc_heals.retain(|h| h.who != who);
         self.oc_linked.retain(|t, u| *t != who && *u != who);
         self.mines.retain(|m| m.thrower != who);
+        self.stunned.remove(&who);
+        self.chains.retain(|c| c.from != who);
         self.tactical.remove(&who);
         self.last_wall.remove(&who);
         self.point_tokens.remove(&who);
@@ -1657,8 +1801,7 @@ impl Gear {
     /// `falloff(distance to that part) x the part's damage table multiplier`
     /// (`CalculateTotalDamage`), and the best part is the hit. Only the head is
     /// tracked here, so the parts stand at fixed heights below it. `head` is
-    /// where the victim was hit, which with lag compensation is not where they
-    /// are now: worked out from there, a blast that hit could do no damage.
+    /// where the victim was hit.
     fn part_damage(&self, head: [f32; 3], at: [f32; 3], falloff: &dyn Fn(f32) -> f32, table: &str) -> (f32, &'static str) {
         let w = if self.in_match { combat_weapons() } else { weapons() };
         let mult = |part: &str| w.pointer(&format!("/damage_table/{table}/{part}")).and_then(Value::as_f64).map_or(1.0, |m| m as f32);
@@ -1668,39 +1811,31 @@ impl Gear {
             .fold((0.0, "torso"), |best, x| if x.0 > best.0 { x } else { best })
     }
 
+    /// `table`'s multiplier for the part of dummy `code` whose middle is `at`.
+    fn dummy_part_mult(&self, code: u32, at: [f32; 3], table: &str) -> f32 {
+        let limb = dummies(self.in_match).iter().find(|d| d.code == code & !WAR_ROOM_CODE).and_then(|d| d.parts_at(self.time_us).find(|p| p.middle() == at)).map_or(Limb::Torso, |p| p.limb);
+        let part = match limb {
+            Limb::Torso => "torso",
+            Limb::Head => "head",
+            Limb::LeftArm | Limb::RightArm => "arm",
+            Limb::LeftLeg | Limb::RightLeg => "leg",
+        };
+        let w = if self.in_match { combat_weapons() } else { weapons() };
+        w.pointer(&format!("/damage_table/{table}/{part}")).and_then(Value::as_f64).unwrap_or(1.0) as f32
+    }
+
     /// Everything an explosion at `at` from `by` reaches: (victim id, reported position, distance, player).
-    /// Lag compensated: each player where they are now or where the thrower's
-    /// game showed them, whichever the blast reaches nearer.
+    /// Each player where their game last put them: native's server never
+    /// rewinds anyone (`CR15NetExplosionCS`), nor moves a body on from its
+    /// newest state.
     fn victims(&self, at: [f32; 3], radius: f32, by: Option<SocketAddr>) -> Vec<Hit> {
-        self.victims_lagged(at, radius, by, false, true, BODY_RADIUS)
+        self.victims_reach(at, radius, by, false, BODY_RADIUS, Aim::TorsoAndHead)
     }
 
-    /// A player's round trip as the session measured it.
-    pub fn set_ping(&mut self, who: SocketAddr, rtt: Duration) {
-        self.pings.insert(who, rtt);
-    }
-
-    /// Where `victim` was on `by`'s screen: their position one round trip of
-    /// `by`'s and `SHOWN_LATE` (at most `REWIND_MAX`) before their latest. A blast reported by
-    /// a player was set off against what that player saw, which the victim's
-    /// game sent here a round trip earlier.
-    fn seen_by(&self, victim: SocketAddr, by: SocketAddr) -> Option<[f32; 3]> {
-        let back = (self.pings.get(&by).copied().unwrap_or_default() + SHOWN_LATE).min(REWIND_MAX);
-        let h = self.history.get(&victim)?;
-        let (last, _) = h.back()?;
-        let when = last.checked_sub(back)?;
-        h.iter().rev().find(|(t, _)| *t <= when).or(h.front()).map(|(_, p)| *p)
-    }
-
-    /// `victims`; with `through_walls` (the DOT FIELD, the one effect that
+    /// `victims`; a player is reached `body` beyond `radius`, a dummy where
+    /// `aim` says. With `through_walls` (the DOT FIELD, the one effect that
     /// reaches through walls) only a standing ENERGY BARRIER shields.
-    fn victims_in(&self, at: [f32; 3], radius: f32, by: Option<SocketAddr>, through_walls: bool) -> Vec<Hit> {
-        self.victims_lagged(at, radius, by, through_walls, false, BODY_RADIUS)
-    }
-
-    /// `victims_in`; with `rewind`, each player is also tried where `by` saw
-    /// them; a player is reached `body` beyond `radius`.
-    fn victims_lagged(&self, at: [f32; 3], radius: f32, by: Option<SocketAddr>, through_walls: bool, rewind: bool, body: f32) -> Vec<Hit> {
+    fn victims_reach(&self, at: [f32; 3], radius: f32, by: Option<SocketAddr>, through_walls: bool, body: f32, aim: Aim) -> Vec<Hit> {
         let mut v = Vec::new();
         for (a, (slot, p)) in &self.bodies {
             // Only players in the combat area can be hit (no stun or damage in the lobby).
@@ -1709,39 +1844,33 @@ impl Gear {
             }
             // The tracked position is the head: a blast at the feet is measured
             // to the body below it, not to the head 1.5 m up.
-            let then = if rewind { by.and_then(|b| self.seen_by(*a, b)) } else { None };
-            let mut best: Option<([f32; 3], f32)> = None;
-            for q in std::iter::once(*p).chain(then) {
-                let d = body_dist(at, q);
-                if d <= radius + body && best.is_none_or(|(_, bd)| d < bd) && self.reaches_in(at, q, through_walls) {
-                    best = Some((q, d));
-                }
-            }
-            if let Some((q, d)) = best {
-                if q != *p && body_dist(at, *p) > radius + body {
-                    debug!(victim = %a, by = ?by, now_m = body_dist(at, *p), then_m = d, "blast hit where the thrower saw the victim (lag compensation)");
-                }
-                let id = self.id_of(a, *slot);
-                v.push((id, [q[0], q[1] - BODY_DROP, q[2]], d, Some(*a), PLAYER_CODE));
+            let d = body_dist(at, *p);
+            if d <= radius + body && self.reaches_in(at, *p, through_walls) {
+                v.push((self.id_of(a, *slot), [p[0], p[1] - BODY_DROP, p[2]], d, Some(*a), PLAYER_CODE));
             }
         }
-        // The lobby's training dummies (none in a match).
-        // Each is hit at its nearest part in sight (native tries every one); the distance is to the part's surface.
-        for (parts, code) in DUMMIES.iter().filter(|_| !self.in_match) {
-            let near = parts
-                .iter()
-                .map(|p| (*p, dist(at, *p)))
-                .filter(|(p, d)| *d <= radius + DUMMY_PART_RADIUS && !self.blocked_in(at, *p, through_walls))
-                .min_by(|a, b| a.1.total_cmp(&b.1));
-            if let Some((p, d)) = near {
-                v.push((NO_PLAYER, p, (d - DUMMY_PART_RADIUS).max(0.0), None, *code));
+        // The training dummies: the lobby's, or a match's war rooms'. Native
+        // (0x001992d0): a part is hit when the blast touches its box and sees
+        // its middle; of one limb's parts the nearest counts, of the limbs the
+        // one hurt most, the first in the level's order if they are alike.
+        for dummy in dummies(self.in_match) {
+            let mut best: Option<(Limb, [f32; 3], f32)> = None;
+            for part in dummy.parts_at(self.time_us) {
+                let vital = matches!(part.limb, Limb::Torso | Limb::Head);
+                if (aim == Aim::TorsoAndHead && !vital) || part.gap(at) > radius {
+                    continue;
+                }
+                let (middle, better) = (part.middle(), |b: &(Limb, [f32; 3], f32), d: f32| {
+                    if b.0 == part.limb { d < b.2 } else { aim == Aim::Vitals && vital && !matches!(b.0, Limb::Torso | Limb::Head) }
+                });
+                let d = dist(at, middle);
+                if best.as_ref().is_none_or(|b| better(b, d)) && !self.blocked_in(at, middle, through_walls) {
+                    best = Some((part.limb, middle, d));
+                }
             }
-        }
-        // A match's war room dummies.
-        for (i, p) in WAR_ROOM_DUMMIES.iter().enumerate().filter(|_| self.in_match) {
-            let d = dist(at, *p);
-            if d <= radius + WAR_ROOM_DUMMY_RADIUS && !self.blocked_in(at, *p, through_walls) {
-                v.push((NO_PLAYER, *p, (d - WAR_ROOM_DUMMY_RADIUS).max(0.0), None, WAR_ROOM_CODE | i as u32));
+            if let Some((_, middle, d)) = best {
+                let code = if self.in_match { WAR_ROOM_CODE | dummy.code } else { dummy.code };
+                v.push((NO_PLAYER, middle, (d - DUMMY_PART_RADIUS).max(0.0), None, code));
             }
         }
         v
@@ -1767,16 +1896,25 @@ impl Gear {
         // Ours cooled at `heat_venting_rate`, three to four times faster:
         // only PULSAR, firing inside its delay, ever reached an overheat.
         let per_shot = wp("heat_per_shot", 10.0) * 2.0 / wp("fire_count", 2.0).max(2.0);
+        // NOVA's pull is nine bullets, each its own message, in one frame: one
+        // shot's heat (native Combustion server recording: +0.13 a pull, 43 of
+        // 46). Ours heated for every bullet, so one pull filled the meter.
+        let cone = w.pointer(&format!("/weapon_properties/{weapon}/volume_damage")).is_some();
         let h = self.heat.entry(from).or_default();
+        if cone && h.damage == damage && h.last_shot.is_some_and(|s| now.saturating_duration_since(s) < SAME_PULL) {
+            return;
+        }
         h.cooling = wp("heat_cooling_rate", 20.0) / 100.0;
         h.venting = wp("heat_overheat_venting_rate", 40.0) / 100.0;
         h.vent_rate = wp("heat_venting_rate", 60.0) / 100.0;
         h.delay = Duration::from_secs_f32(wp("heat_cooldown_delay", 1.0).clamp(0.0, 10.0));
         h.last_shot = Some(now);
         h.last_tick = now;
+        h.damage = damage;
         if !h.overheated {
             h.level = (h.level + per_shot / 100.0).min(1.0);
             if h.level >= 1.0 {
+                tracing::info!(%from, gun = %weapon, "gun overheated by the server's count");
                 h.overheated = true;
             }
         }
@@ -1788,7 +1926,7 @@ impl Gear {
             VENT_START_A | VENT_START_B => {
                 let h = self.heat.entry(from).or_default();
                 if !h.overheated {
-                    tracing::debug!(%from, level = h.level, "gun venting");
+                    tracing::info!(%from, level = h.level, damage = h.damage, "gun venting: overheated");
                 }
                 h.level = 1.0;
                 h.overheated = true;
@@ -1803,7 +1941,7 @@ impl Gear {
                 // PULSAR's especially, the gun whose shots all come inside
                 // its cooldown delay.
                 if h.level > 0.0 {
-                    tracing::debug!(%from, level = h.level, rate = h.vent_rate, counted_overheat = h.overheated, "gun vented by hand");
+                    tracing::info!(%from, level = h.level, damage = h.damage, rate = h.vent_rate, counted_overheat = h.overheated, "gun vented by hand");
                     h.overheated = false;
                     h.manual_vent = true;
                     h.last_tick = now;
@@ -2349,10 +2487,6 @@ impl Gear {
             return Vec::new();
         }
         let now = self.clock();
-        if self.spawning(who, now) {
-            self.tally.entry(who).or_default().dropped_spawning += 1;
-            return Vec::new();
-        }
         let amount = self.after_overcharge(who, amount, now);
         let cheat = self.cheats_death(who, now);
         let life = self.lives.entry(who).or_default();
@@ -2376,12 +2510,11 @@ impl Gear {
         life.hurt = Some((kind, pos, cause, dir));
         life.by = killer;
         life.lost_at = Some(now);
-        life.regen_at = None;
+        life.regen = false;
         let mut v = Vec::new();
         if life.core <= 0.0 {
             life.health = 0.0;
             life.dead = true;
-            life.died_at = Some(now);
             tracing::info!(victim = %who, victim_slot = format_args!("{slot:#x}"), killer = ?by, killer_slot = format_args!("{killer:#x}"), cause = %hex8(cause), "player killed");
             // Shots pass their body part as the kind (explosions 4, ordnance 2).
             self.credits.push(Credit::Kill { by: by.filter(|a| *a != who), victim: who, head: kind == PART_HEAD && by.is_some() });
@@ -2403,7 +2536,7 @@ impl Gear {
     /// A player is reached `body` beyond `radius`.
     fn explode_on(&self, kind: [u8; 8], id: [u8; 8], at: [f32; 3], radius: f32, by: SocketAddr, body: f32) -> (Vec<Out>, Vec<Hit>) {
         let space = self.space;
-        let hits = self.victims_lagged(at, radius, Some(by), false, true, body);
+        let hits = self.victims_reach(at, radius, Some(by), false, body, if kind == EX_ROCKET { Aim::Vitals } else { Aim::Any });
         debug!(kind = %hex8(kind), x = at[0], y = at[1], z = at[2], radius, hits = hits.len(), "explosion");
         if hits.is_empty() {
             let b = [space.as_slice(), &kind, &id].concat();
@@ -2421,7 +2554,6 @@ impl Gear {
         life.health = FULL_HEALTH;
         life.core = FULL_CORE;
         life.dead = false;
-        life.died_at = None;
         let life = *life;
         if !self.inside.contains(&from) {
             self.inside.push(from);
@@ -2527,6 +2659,21 @@ impl Gear {
         let space = self.space;
         self.watch_recharge(from, ty, d, now);
         match ty {
+            // A dummy the sender's game stunned (a punch): to the others, as
+            // it came. Dropped here, only the puncher saw it stunned.
+            STUN_MSG => {
+                if d.len() == 16 {
+                    let slot = u32::from_le_bytes(d[8..12].try_into().expect("4")) & 0xffff;
+                    let code = if d[..8] == WAR_ROOM_SPACE { WAR_ROOM_CODE | slot } else { slot + DUMMY_PUNCHABLE };
+                    if let Some(s) = self.dummy_stunned.get_mut(&code) {
+                        s.0 = now + s.1;
+                    }
+                }
+                vec![out(To::Others, ty, d)]
+            }
+            _ if PASSED_ON.contains(&ty) => vec![out(To::Others, ty, d)],
+            INPUT_PULL_PIN => vec![out(To::All, REPLICATE_PULL_PIN, d)],
+            COOLDOWN_REFUND_REQUEST if d.len() == 16 => vec![out(To::Others, COOLDOWN_REFUND, d)],
             TELEPORT_REQUEST => vec![out(To::Sender, TELEPORT, d)],
             BITFIELD_REQUEST if d.len() == 8 && d == self.space => vec![out(To::Sender, BITFIELD_RESPONSE, &self.bitfield())],
             SET_BITS if d.len() == 8 => {
@@ -2583,9 +2730,10 @@ impl Gear {
                         self.shots.clear();
                     }
                     let damage = f32::from_le_bytes(d[48..52].try_into().expect("4"));
-                    self.shots.insert(arr8(d, 56), (d[0], damage));
+                    let gun = d[0] / GUNS_A_WEAPON;
+                    self.shots.insert(arr8(d, 56), (gun, damage));
                     // METEOR and COMET push with their blast instead.
-                    if !self.in_match && self.in_combat(&from) && !matches!(d[0], GUN_SCOUT | GUN_ROCKET) {
+                    if !self.in_match && self.in_combat(&from) && !matches!(gun, GUN_SCOUT | GUN_ROCKET) {
                         self.prop_shots.push(super::props::Shot::Bullet { at: f3(d, 20), velocity: f3(d, 36), damage });
                     }
                 }
@@ -2609,25 +2757,17 @@ impl Gear {
                 info!(%from, bubble = %d.get(8..16).map(|b| b.iter().map(|x| format!("{x:02x}")).collect::<String>()).unwrap_or_default(), "heal bubble on that is neither OVERCHARGE nor REPAIR MATRIX: nobody is healed by it");
                 vec![out(To::Others, ty, d)]
             }
-            PLAYER_RESPAWN if d.len() >= 8 && self.in_match && !self.lives.get(&from).is_some_and(|l| l.dead) => {
-                // Already back (its own earlier ask, or the server's after
-                // `MATCH_RESPAWN`): a second respawn sent out left its body,
-                // in the others' games, where it respawned while it played on.
-                debug!(%from, "respawn ask from a player who is not dead: dropped (already respawned)");
-                Vec::new()
-            }
+            // Whether they are dead or not, as native ("respawning anyway").
             PLAYER_RESPAWN if d.len() >= 8 => {
                 self.bubble_owner.insert(from, arr8(d, 0));
                 let life = self.lives.entry(from).or_default();
                 life.health = FULL_HEALTH;
                 life.core = FULL_CORE;
                 life.dead = false;
-                life.died_at = None;
                 // Native: the respawn broadcast keeps the killing hit's record.
                 life.lost_at = None;
-                life.regen_at = None;
+                life.regen = false;
                 let life = *life;
-                self.mark_respawned(from, self.clock());
                 debug!(%from, "player respawned");
                 // The row their hits go on. Under another handle, their dead row
                 // stayed in every later health list.
@@ -2635,11 +2775,12 @@ impl Gear {
                 let known = self.bodies.contains_key(&from) || self.slots.contains_key(&from);
                 let slot = if known { self.slot_of(&from) } else { asked.unwrap_or(self.slot_of(&from)) };
                 if let Some(a) = asked.filter(|a| *a != slot) {
-                    self.health_rows.remove(&a);
+                    self.health_rows.remove(&row_place(a));
                 }
                 vec![out(To::All, ty, d), out(To::All, HEALTH_BROADCAST, &health_body(arr8(d, 0), slot, &life, false))]
             }
-            PLAYER_RESPAWN_COMPLETE => vec![out(To::Others, ty, d)],
+            // For the server alone (native combat recordings: 48 in, none out).
+            PLAYER_RESPAWN_COMPLETE => Vec::new(),
             DEPOSIT_MAGAZINE if d.len() == 16 => {
                 debug!(%from, mag = %hex8(arr8(d, 8)), "ordnance put back");
                 self.mags.remove(&arr8(d, 8));
@@ -2722,7 +2863,7 @@ impl Gear {
                     return v;
                 }
                 let index = u32::from(u16::from_le_bytes([target[0], target[1]]));
-                let dummy = DUMMIES.iter().any(|(_, c)| *c == index);
+                let dummy = !self.in_match && dummies(false).iter().any(|d| d.code == index);
                 if target[4..8] == HANDLE_KIND && !dummy {
                     // The level's barriers, or a sublevel's (Fission's climax).
                     let known = self.barrier_in(&d[40..44], target);
@@ -2837,11 +2978,11 @@ impl Gear {
                 if damage(0.0) > 0.0 {
                     v.extend(self.blast_mines(from, at, radius, &*damage, now));
                 }
-                if !walls.is_empty() && hits.is_empty() {
-                    v.retain(|o| o.ty != EXPLOSION_NOTHING_HIT);
+                if !walls.is_empty() || !hits.is_empty() {
+                    v.retain(|o| !matches!(o.ty, EXPLOSION_NOTHING_HIT | EXPLOSION_PLAYER_DAMAGE));
                 }
                 v.extend(walls);
-                for (_, pos, dd, who, code) in hits {
+                for (victim, pos, dd, who, code) in hits {
                     let own = who == Some(from);
                     let base = match who {
                         Some(_) if !comet => self.part_damage(head_of(pos), at, &|d: f32| damage((d - ROCKET_PART_RADIUS).max(0.0)), table).0,
@@ -2858,6 +2999,10 @@ impl Gear {
                                 wp("scout_aoe", "min_explosion_damage", 1.0)
                             }
                         }
+                        // A METEOR: the whole 40, by the part it hit, however far
+                        // off (native: 40.0 at 1.17 m from a chest, exactly
+                        // 20.0 at 1.75 m from a leg).
+                        None if kind == EX_ROCKET => damage(0.0) * self.dummy_part_mult(code, pos, table),
                         _ => damage(dd),
                     };
                     let amount = base * if own { own_scale } else { 1.0 };
@@ -2869,6 +3014,9 @@ impl Gear {
                     if let Some(a) = who {
                         v.extend(self.hurt(a, amount, HURT_EXPLOSION, pos, mark, Some(from)));
                     }
+                    // Native, target by target: what it does to them (a kill),
+                    // then that it hit (`ApplyTargetDamage`, 0x00cae0f0).
+                    v.push(out(To::All, EXPLOSION_PLAYER_DAMAGE, &player_damage(&space, kind, pos, victim, id)));
                 }
                 v
             }
@@ -2920,15 +3068,16 @@ impl Gear {
                         // (`DET_RADIUS`). The map's walls and barriers shield,
                         // nothing else does: native has no rule of its own
                         // for a det stuck to a surface.
-                        // One blast event, at the nearest victim: one per victim
-                        // drew several blasts.
+                        // A hit event for everyone it reaches, as native (Dyson
+                        // recordings: up to three for one det). Ours told only
+                        // the nearest.
                         let radius = weapons().pointer("/grenade_properties/det/radius").and_then(Value::as_f64).unwrap_or(DET_RADIUS) as f32;
                         let (mut o, mut hits) = self.explode_on(EX_DET, id, at, radius, thrower, DET_PART_RADIUS);
                         // Where the blast went off, as the server knows it:
                         // the DET's last position report, how old it is, and
                         // whether it came after the DET was spawned (else the
                         // position is an earlier throw's).
-                        let nearest = DUMMIES.iter().filter(|_| !self.in_match).flat_map(|(ps, _)| ps.iter()).map(|p| dist(at, *p)).fold(f32::INFINITY, f32::min);
+                        let nearest = dummies(self.in_match).iter().flat_map(|d| d.parts_at(self.time_us)).map(|p| p.gap(at)).fold(f32::INFINITY, f32::min);
                         debug!(
                             %thrower,
                             own_reports = self.mag_at.contains_key(&id),
@@ -2941,8 +3090,7 @@ impl Gear {
                         );
                         hits.sort_by(|x, y| x.2.total_cmp(&y.2));
                         if !hits.is_empty() {
-                            o.truncate(0);
-                            o.push(out(To::All, EXPLOSION_PLAYER_DAMAGE, &player_damage(&space, EX_DET, hits[0].1, hits[0].0, id)));
+                            o.clear();
                         }
                         // Barriers: native's dets broke Dyson's 101s outright
                         // (65 x 2.15) and left one 2 m off at 4 (97 taken).
@@ -2953,7 +3101,7 @@ impl Gear {
                         }
                         blast.extend(o);
                         blast.extend(walls);
-                        for (_, pos, dd, who, code) in hits {
+                        for (victim, pos, dd, who, code) in hits {
                             if who.is_none() {
                                 blast.push(out(To::Sender, TRACKED_DAMAGE, &marker(&space, ITEM_DET, det_falloff(dd), pos, code)));
                             }
@@ -2961,6 +3109,7 @@ impl Gear {
                                 let amount = self.part_damage(head_of(pos), at, &|d: f32| det_falloff((d - DET_PART_RADIUS).max(0.0)), "det").0;
                                 blast.extend(self.hurt(a, amount, HURT_ORDNANCE, pos, ITEM_DET, Some(thrower)));
                             }
+                            blast.push(out(To::All, EXPLOSION_PLAYER_DAMAGE, &player_damage(&space, EX_DET, pos, victim, id)));
                         }
                         self.later.extend(blast.into_iter().map(|o| (blast_at, thrower, o)));
                     } else if item == ITEM_STUN || item == ITEM_DOT {
@@ -3094,11 +3243,11 @@ impl Gear {
         life.core += to_core;
         life.health += to_shield;
         self.tally.entry(who).or_default().healed += got;
-        if life.full() {
+        // One who regenerates has the flag until the next frame ends it.
+        if life.full() && !life.regen {
             life.lost_at = None;
-            life.regen_at = None;
         }
-        let b = if life.regen_at.is_some() { regen_tick_body(owner, slot, life) } else { health_body(owner, slot, life, false) };
+        let b = if life.regen { regen_tick_body(owner, slot, life) } else { health_body(owner, slot, life, false) };
         self.credits.push(Credit::Heal { by, amount: got });
         Some(out(To::All, HEALTH_BROADCAST, &b))
     }
@@ -3160,9 +3309,11 @@ impl Gear {
         self.neutrons.push(Neutron { at, thrower: from, actor: arr8(d, 48), fire_at: placed + delay });
     }
 
-    /// NEUTRONs whose charge is up: every enemy within `radius` (to the
-    /// body's line, as the field players are shown) is stunned, as a STUN
-    /// FIELD stuns, credited to its owner.
+    /// NEUTRONs whose charge is up: every enemy within `radius` of where the
+    /// wall was placed (to the body's line) is stunned, as a STUN FIELD stuns,
+    /// and a training dummy (native Combustion 2026-11-16: a war room's, 0.7 m
+    /// from the wall with its user 4 m away by then). Never its user: it is
+    /// EchoCombat's own tac mod, not the game's STUN FIELD (the host's word).
     fn neutron_blasts(&mut self, now: Instant, ready: &mut Vec<(SocketAddr, Out)>) {
         if self.neutrons.is_empty() {
             return;
@@ -3175,41 +3326,43 @@ impl Gear {
             go
         };
         for n in due {
-            // A bubble going off around its user (where they are now), 2.5 m
-            // to the body; walls and barriers in the way shield (`victims`).
-            let at = self.bodies.get(&n.thrower).map_or(n.at, |b| b.1);
+            // Walls and barriers in the way shield (`victims`).
+            let at = n.at;
             let hits: Vec<Hit> = self
-                .victims(at, (radius - BODY_RADIUS).max(0.0), Some(n.thrower))
+                .victims_reach(at, radius, Some(n.thrower), false, 0.0, Aim::Any)
                 .into_iter()
-                .filter(|h| h.3.is_some_and(|a| a != n.thrower && self.present(a) && !self.immune(&a, "stun_imm")))
+                .filter(|h| h.3.is_none_or(|a| a != n.thrower && self.alive(a) && !self.immune(&a, "stun_imm")))
                 .collect();
-            debug!(thrower = %n.thrower, ?at, stunned = hits.len(), "NEUTRON went off around its user");
+            debug!(thrower = %n.thrower, ?at, stunned = hits.len(), "NEUTRON went off");
             if hits.is_empty() {
                 ready.push((n.thrower, out(To::All, EXPLOSION_NOTHING_HIT, &[space.as_slice(), &EX_STUN, &n.actor].concat())));
             }
-            for (victim, pos, _, _, _) in hits {
-                self.credits.push(Credit::Stun { by: n.thrower });
-                ready.push((n.thrower, out(To::All, EXPLOSION_PLAYER_DAMAGE, &player_damage(&space, EX_STUN, pos, victim, n.actor))));
-                ready.push((n.thrower, self.stun_out(&space, victim, true, point_setting("stun_duration", 1.25), n.thrower)));
+            for h in hits {
+                ready.push((n.thrower, out(To::All, EXPLOSION_PLAYER_DAMAGE, &player_damage(&space, EX_STUN, h.1, h.0, n.actor))));
+                if let Some(o) = self.stun_out(&space, &h, point_setting("stun_duration", 1.25), n.thrower, now) {
+                    if h.3.is_some() {
+                        self.credits.push(Credit::Stun { by: n.thrower });
+                    }
+                    ready.push((n.thrower, o));
+                }
             }
         }
     }
 
     /// ARC MINEs (`grenade_properties.arc`): armed once its client says so,
     /// an enemy within `detect_radius` sets it off (`MAG_TRIGGERED` to all at
-    /// once) and it goes off `detect_delay_length` later; it then stuns every
-    /// enemy within `radius` (as a STUN FIELD's stun does) and sets off the
-    /// same team's other armed mines within `chain_radius` `chain_delay`
-    /// later. Native sends nothing more but each victim's after-hit: the
-    /// clients say used, and the destroy follows that.
+    /// once) and it goes off `detect_delay_length` later; it then stuns the
+    /// nearest enemy within `radius` (its explosion is `NearestOnly`), and the
+    /// stun passes on from body to body (`ArcChain`). Native sends nothing
+    /// more: the clients say used, and the destroy follows that.
     fn arc_mines(&mut self, now: Instant, ready: &mut Vec<(SocketAddr, Out)>) {
+        self.arc_chains(now, ready);
         if self.mines.is_empty() {
             return;
         }
         let space = self.space;
-        let (detect, radius, chain) = (arc_setting("detect_radius", 3.5), arc_setting("radius", 4.5), arc_setting("chain_radius", 4.0));
+        let (detect, radius) = (arc_setting("detect_radius", 3.5), arc_setting("radius", 4.5));
         let detect_delay = Duration::from_secs_f32(arc_setting("detect_delay_length", 1.0).max(0.0));
-        let chain_delay = Duration::from_secs_f32(arc_setting("chain_delay", 1.25).max(0.0));
         // Until it arms it may still be flying: follow the thrown position.
         for m in &mut self.mines {
             if (m.at.is_none() || now < m.armed_at)
@@ -3220,9 +3373,9 @@ impl Gear {
         }
         let enemy_near = |g: &Gear, m: &Mine, r: f32| -> Vec<Hit> {
             let Some(at) = m.at else { return Vec::new() };
-            // Training dummies set it off and are stunned too (the host,
-            // 2026-12-09: arc mines did nothing to them).
-            g.victims(at, r, Some(m.thrower)).into_iter().filter(|h| h.3.is_none_or(|a| a != m.thrower && g.present(a) && !g.immune(&a, "stun_imm"))).collect()
+            // Training dummies set it off and are stunned too: the host's
+            // wish (2026-12-09). Native's leaves them be (`PlayersOnly`).
+            g.victims(at, r, Some(m.thrower)).into_iter().filter(|h| h.3.is_none_or(|a| a != m.thrower && g.alive(a) && !g.immune(&a, "stun_imm"))).collect()
         };
         for i in 0..self.mines.len() {
             let m = &self.mines[i];
@@ -3245,35 +3398,68 @@ impl Gear {
         let firing: Vec<usize> = (0..self.mines.len()).filter(|&i| !gone.contains(&self.mines[i].mag) && self.mines[i].fire_at.is_some_and(|t| t <= now)).collect();
         for i in firing {
             let m = &self.mines[i];
-            let hits = enemy_near(self, m, radius);
-            let (mag, thrower, at) = (m.mag, m.thrower, m.at);
+            let mut hits = enemy_near(self, m, radius);
+            // Of the players only the nearest, as native.
+            hits.sort_by(|x, y| x.3.is_none().cmp(&y.3.is_none()).then(x.2.total_cmp(&y.2)));
+            let mut one = false;
+            hits.retain(|h| h.3.is_none() || !std::mem::replace(&mut one, true));
+            let (mag, thrower) = (m.mag, m.thrower);
             debug!(mag = %hex8(mag), stunned = hits.len(), "ARC MINE went off");
             if hits.is_empty() {
                 ready.push((thrower, out(To::All, EXPLOSION_NOTHING_HIT, &[space.as_slice(), &EX_ARC, &mag].concat())));
             }
-            for (victim, pos, _, who, _) in hits {
-                ready.push((thrower, out(To::All, EXPLOSION_PLAYER_DAMAGE, &player_damage(&space, EX_ARC, pos, victim, mag))));
-                ready.push((thrower, self.stun_out(&space, victim, who.is_some(), arc_setting("stun_length", 2.0), thrower)));
-                if who.is_some() {
-                    self.credits.push(Credit::Stun { by: thrower });
-                    self.later.push((now + ARC_AFTER_DELAY, thrower, out(To::All, EXPLOSION_NOTHING_HIT, &[DAMAGEABLE.as_slice(), &EX_ARC_AFTER, &victim].concat())));
-                }
-            }
-            // The chain: the same team's armed mines nearby.
-            let team = self.teams.get(&thrower).copied().filter(|t| *t < 2);
-            let teams = &self.teams;
-            for (j, o) in self.mines.iter_mut().enumerate() {
-                let same = o.thrower == thrower || (team.is_some() && teams.get(&o.thrower).copied() == team);
-                if j != i && same && o.fire_at.is_none() && now >= o.armed_at && at.zip(o.at).is_some_and(|(a, b)| dist(a, b) <= chain) {
-                    o.fire_at = Some(now + chain_delay);
-                    ready.push((o.thrower, out(To::All, MAGAZINE_STATE, &[o.head.as_slice(), &o.mag, &MAG_TRIGGERED].concat())));
-                }
+            for h in hits {
+                self.arc_hit(&space, EX_ARC, mag, &h, thrower, Vec::new(), now, ready);
             }
             // Native: nothing more from the server; the clients say used
             // and the destroy follows that.
             gone.push(mag);
         }
         self.mines.retain(|m| !gone.contains(&m.mag));
+    }
+
+    /// An ARC MINE's explosion (or one passing on, `id` then the body it is on)
+    /// reaches `h`: the hit, the stun, and what passes on from them next.
+    #[allow(clippy::too_many_arguments)]
+    fn arc_hit(&mut self, space: &[u8; 8], kind: [u8; 8], id: [u8; 8], h: &Hit, by: SocketAddr, mut had: Vec<SocketAddr>, now: Instant, ready: &mut Vec<(SocketAddr, Out)>) {
+        ready.push((by, out(To::All, EXPLOSION_PLAYER_DAMAGE, &player_damage(space, kind, h.1, h.0, id))));
+        if let Some(o) = self.stun_out(space, h, arc_setting("stun_length", 2.0), by, now) {
+            if h.3.is_some() {
+                self.credits.push(Credit::Stun { by });
+            }
+            ready.push((by, o));
+        }
+        if let Some(who) = h.3 {
+            had.push(who);
+            self.chains.push(ArcChain { at: now + ARC_AFTER_DELAY, from: who, by, had });
+        }
+    }
+
+    /// ARC MINE stuns whose `chain_delay` is up (see `ArcChain`).
+    fn arc_chains(&mut self, now: Instant, ready: &mut Vec<(SocketAddr, Out)>) {
+        let (due, wait): (Vec<ArcChain>, Vec<ArcChain>) = std::mem::take(&mut self.chains).into_iter().partition(|c| c.at <= now);
+        self.chains = wait;
+        let reach = arc_setting("chain_radius", 4.0);
+        for c in due {
+            let Some(&(slot, p)) = self.bodies.get(&c.from) else { continue };
+            let (id, at) = (self.id_of(&c.from, slot), [p[0], p[1] - BODY_DROP, p[2]]);
+            let team = self.teams.get(&c.from).copied().filter(|t| *t < 2);
+            let next = self
+                .bodies
+                .iter()
+                .filter(|(a, _)| team.is_some() && self.teams.get(*a).copied() == team && !c.had.contains(a) && self.in_combat(a) && self.alive(**a) && !self.immune(a, "exp_imm") && !self.immune(a, "stun_imm"))
+                .map(|(a, (s, p))| (*a, *s, *p, body_dist(at, *p)))
+                .filter(|(_, _, p, d)| *d <= reach + BODY_RADIUS && self.reaches(at, *p))
+                .min_by(|x, y| x.3.total_cmp(&y.3));
+            match next {
+                None => ready.push((c.by, out(To::All, EXPLOSION_NOTHING_HIT, &[DAMAGEABLE.as_slice(), &EX_ARC_AFTER, &id].concat()))),
+                Some((a, s, p, d)) => {
+                    debug!(from = %c.from, to = %a, "ARC MINE stun passed on");
+                    let h: Hit = (self.id_of(&a, s), [p[0], p[1] - BODY_DROP, p[2]], d, Some(a), PLAYER_CODE);
+                    self.arc_hit(&DAMAGEABLE, EX_ARC_AFTER, id, &h, c.by, c.had, now, ready);
+                }
+            }
+        }
     }
 
     /// A blast (or a DOT FIELD tick) at `at` reaching `reach`: the thrower's
@@ -3465,6 +3651,61 @@ impl Gear {
         self.matrices = ms;
     }
 
+    /// One server frame of regeneration, native's (`CR15NetDamageableCS::Update`,
+    /// 0x00d64d20): in the frame a hit, a heal or a respawn `changed` anyone's
+    /// health nobody regenerates, and otherwise only the first in the list
+    /// who has something to get back; the others wait for a frame in which
+    /// nobody before them did. (Native's four combat server recordings: 13,900
+    /// health lists, never two shields up by regeneration in one, 80 with two
+    /// flagged and only the first up.) Ours gave it to all of them at once.
+    pub fn regen_frame(&mut self, now: Instant, changed: bool) -> Option<(SocketAddr, Out)> {
+        // Frames missed (a late wake) are made up in one.
+        let dt = frame_dt();
+        let since = self.regen_last.replace(now).map_or(dt, |t| now.saturating_duration_since(t));
+        let frames = (since.as_secs_f64() / dt.as_secs_f64()).round().clamp(1.0, 30.0) as u32;
+        if changed {
+            return None;
+        }
+        // The handle has the generation: a rejoined player's game
+        // (generation 1) took no regen broadcast for generation 0, so its
+        // health never came back on screen until the next hit's showed it.
+        let mut order: Vec<(u32, SocketAddr)> =
+            self.lives.iter().filter(|(_, l)| !l.dead && l.lost_at.is_some()).map(|(a, _)| (player_handle(&self.bodies, &self.slots, &self.gens, a), *a)).collect();
+        order.sort_unstable_by_key(|(h, _)| row_place(*h));
+        for (slot, who) in order {
+            let owner = self.bubble_owner.get(&who).copied().unwrap_or(DAMAGEABLE);
+            let Some(life) = self.lives.get_mut(&who) else { continue };
+            if life.full() {
+                life.lost_at = None;
+                if std::mem::take(&mut life.regen) {
+                    // The frame after the one that filled it: the last hit's own record ends it.
+                    return Some((who, out(To::All, HEALTH_BROADCAST, &health_body(owner, slot, life, false))));
+                }
+                continue;
+            }
+            if !life.regen && life.lost_at.is_some_and(|t| now < t + REGEN_DELAY) {
+                continue;
+            }
+            life.regen = true;
+            // A fixed +FULL/180 each frame at 120 Hz (0.62) to the health
+            // and the shield; what the health has too much of in the frame
+            // that fills it is all the shield gets then.
+            for _ in 0..frames {
+                let mut gain = REGEN_PER_SEC * dt.as_secs_f32();
+                if life.core < FULL_CORE {
+                    life.core += gain;
+                    if life.core > FULL_CORE {
+                        gain = life.core - FULL_CORE;
+                        life.core = FULL_CORE;
+                    }
+                }
+                life.health = (life.health + gain).min(FULL_HEALTH);
+            }
+            return Some((who, out(To::All, HEALTH_BROADCAST, &regen_tick_body(owner, slot, life))));
+        }
+        None
+    }
+
     /// The bubbles' heals up to now, whatever is left of their step: a health
     /// list is about to go out. A game takes a shield that did not grow since
     /// the list before as its healing over, and starts the sound again with
@@ -3492,7 +3733,6 @@ impl Gear {
             || !self.neutrons.is_empty()
             || !self.oc_heals.is_empty()
             || !self.matrices.is_empty()
-            || self.lives.values().any(|l| l.dead || l.lost_at.is_some())
             || self.heat.values().any(|h| h.level > 0.0 || h.overheated || h.manual_vent);
         let timers = [
             self.later.iter().map(|(t, _, _)| *t).min(),
@@ -3530,72 +3770,12 @@ impl Gear {
                     life.health -= off_shield;
                     life.core = (life.core - (tick - off_shield)).max(if lethal { 0.0 } else { 1.0 });
                     life.lost_at = Some(now);
-                    life.regen_at = None;
+                    life.regen = false;
                     let life = *life;
                     ready.push((dr.who, out(To::All, HEALTH_BROADCAST, &health_body(dr.owner, slot, &life, false))));
                 }
             }
             self.drains.retain(|d| d.left > 0);
-        }
-        // A dead player whose client never asked to respawn (in a match,
-        // `MATCH_RESPAWN`: the game's own ask normally comes first, as in
-        // native, `PlayerRespawn [damageable 8][slot u32][0 u32]`).
-        let wait = if self.in_match { MATCH_RESPAWN } else { RESPAWN_AFTER };
-        let stuck: Vec<SocketAddr> =
-            self.lives.iter().filter(|(_, l)| l.dead && l.died_at.is_some_and(|t| now.duration_since(t) > wait)).map(|(a, _)| *a).collect();
-        for who in stuck {
-            let slot = self.slot_of(&who);
-            let owner = self.bubble_owner.get(&who).copied().unwrap_or(DAMAGEABLE);
-            let at = self.bodies.get(&who).map(|b| b.1);
-            if let Some(life) = self.lives.get_mut(&who) {
-                *life = Life { respawned: Some((now, at)), hurt: life.hurt, ..Life::default() };
-                debug!(%who, "dead player brought back by the server");
-                if self.in_match {
-                    let b = [DAMAGEABLE.as_slice(), &slot.to_le_bytes(), &[0; 4]].concat();
-                    ready.push((who, out(To::All, PLAYER_RESPAWN, &b)));
-                }
-                ready.push((who, out(To::All, HEALTH_BROADCAST, &health_body(owner, slot, life, false))));
-            }
-        }
-        // Health regeneration.
-        let draining: Vec<SocketAddr> = self.drains.iter().map(|d| d.who).collect();
-        for (who, life) in &mut self.lives {
-            let Some(lost) = life.lost_at else { continue };
-            // With the generation: a rejoined player's game (generation 1)
-            // took no regen broadcast for generation 0, so its health never
-            // came back on screen until the next hit's broadcast showed it.
-            let slot = player_handle(&self.bodies, &self.slots, &self.gens, who);
-            if life.dead || (life.full() && life.regen_at.is_none()) || draining.contains(who) || now < lost + REGEN_DELAY {
-                continue;
-            }
-            let owner = self.bubble_owner.get(who).copied().unwrap_or(DAMAGEABLE);
-            // Native: after the tick that reached full, the last hit's own
-            // record at full ends it.
-            if life.full() {
-                if now < life.regen_at.unwrap_or(now) + frame_dt().mul_f32(0.5) {
-                    continue;
-                }
-                life.lost_at = None;
-                life.regen_at = None;
-                ready.push((*who, out(To::All, HEALTH_BROADCAST, &health_body(owner, slot, life, false))));
-                continue;
-            }
-            let since = life.regen_at.unwrap_or(lost + REGEN_DELAY);
-            // Native: a fixed +FULL/180 each frame (0.62 at 120 Hz). Frames
-            // missed (a late wake) are made up in one broadcast; the frame
-            // phase stays where the regeneration started.
-            let dt = frame_dt();
-            if life.regen_at.is_some() && now < since + dt.mul_f32(0.5) {
-                continue;
-            }
-            let frames = if life.regen_at.is_some() { (now.saturating_duration_since(since).as_secs_f64() / dt.as_secs_f64()).round().max(1.0) as u32 } else { 1 };
-            let gain = REGEN_PER_SEC * dt.as_secs_f32() * frames as f32;
-            // Native: the health under the shield fills alongside the shield.
-            life.core = (life.core + gain).min(FULL_CORE);
-            life.health = (life.health + gain).min(FULL_HEALTH);
-            life.regen_at = Some(if life.regen_at.is_some() { since + dt * frames } else { now });
-            let b = regen_tick_body(owner, slot, life);
-            ready.push((*who, out(To::All, HEALTH_BROADCAST, &b)));
         }
         self.repair(now, &mut ready, REGEN_STEP);
         self.overcharge_heal(now, &mut ready, REGEN_STEP);
@@ -3629,19 +3809,17 @@ impl Gear {
             while f.next <= now && f.next < f.until {
                 f.next += f.every;
                 // A DOT FIELD reaches exactly its radius (to the body's line, no
-                // body width added: the field players are shown is that size).
-                // A STUN FIELD grows to its full size (`stun_reach`), measured the same way.
-                let grown = stun_reach(f.next.saturating_duration_since(f.start));
-                let reach = if f.kind == EX_DOT { (f.radius - BODY_RADIUS).max(0.0) } else { (grown + STUN_BODY_PAD - BODY_RADIUS).max(0.0) };
-                // The DOT FIELD reaches through walls; a STUN FIELD does not.
-                let mut hits = self.victims_in(f.at, reach, Some(f.thrower), f.kind == EX_DOT);
-                if f.kind != EX_DOT {
-                    hits.retain(|h| h.3.is_some() || dist(f.at, h.1) <= grown - STUN_DUMMY_SLACK);
-                }
+                // body width added: the field players are shown is that size),
+                // through walls. A STUN FIELD grows to its full size
+                // (`stun_reach`); walls stop it.
+                let hits = if f.kind == EX_DOT {
+                    self.victims_reach(f.at, f.radius, Some(f.thrower), true, 0.0, Aim::Any)
+                } else {
+                    self.victims_reach(f.at, stun_reach(f.next.saturating_duration_since(f.start)), Some(f.thrower), false, STUN_BODY_PAD, Aim::TorsoAndHead)
+                };
                 if f.kind == EX_DOT {
                     let tick = weapons().pointer("/grenade_properties/dot/damage_per_tick").and_then(Value::as_f64).unwrap_or(4.0) as f32;
                     for (victim, pos, _, who, code) in &hits {
-                        ready.push((f.thrower, out(To::All, EXPLOSION_PLAYER_DAMAGE, &player_damage(&space, f.kind, *pos, *victim, f.mag))));
                         if who.is_none() {
                             ready.push((f.thrower, out(To::Sender, TRACKED_DAMAGE, &marker(&space, ITEM_DOT, tick, *pos, *code))));
                         }
@@ -3650,6 +3828,7 @@ impl Gear {
                                 ready.push((*a, o));
                             }
                         }
+                        ready.push((f.thrower, out(To::All, EXPLOSION_PLAYER_DAMAGE, &player_damage(&space, f.kind, *pos, *victim, f.mag))));
                     }
                     // Mines and drones in the field take its ticks too.
                     for o in self.blast_mines_in(f.thrower, f.at, f.radius, &move |_| tick, now, true) {
@@ -3662,22 +3841,25 @@ impl Gear {
                 if !f.tracked && f.next.saturating_duration_since(f.start) < STUN_SETTLE {
                     continue;
                 }
-                // Never its own thrower: the field opens where the grenade was last
-                // seen, which on a short throw is still the thrower's hand.
-                let fresh: Vec<Hit> = hits.into_iter().filter(|h| h.3 != Some(f.thrower) && !f.hit.contains(&hit_key(h)) && !h.3.is_some_and(|a| self.immune(&a, "stun_imm"))).collect();
+                // Its own thrower too (native's explosion has `IncludeOwner`,
+                // each target once), but only once the grenade itself says
+                // where it is: before that `at` can be the thrower's hand.
+                let own = f.tracked;
+                let fresh: Vec<Hit> = hits.into_iter().filter(|h| (own || h.3 != Some(f.thrower)) && !f.hit.contains(&hit_key(h)) && !h.3.is_some_and(|a| self.immune(&a, "stun_imm"))).collect();
                 if fresh.is_empty() {
                     ready.push((f.thrower, out(To::All, EXPLOSION_NOTHING_HIT, &[space.as_slice(), &f.kind, &f.mag].concat())));
                 }
                 for h in fresh {
                     f.hit.push(hit_key(&h));
-                    let (victim, pos, _, who, _) = h;
-                    debug!(thrower = %f.thrower, victim = ?who, dist = format!("{:.1}", dist(pos, f.at)), age_ms = f.next.saturating_duration_since(f.start).as_millis() as u64, tracked = f.tracked, "stun field hit");
-                    if who.is_some_and(|a| a != f.thrower) {
-                        self.credits.push(Credit::Stun { by: f.thrower });
-                    }
-                    ready.push((f.thrower, out(To::All, EXPLOSION_PLAYER_DAMAGE, &player_damage(&space, f.kind, pos, victim, f.mag))));
+                    debug!(thrower = %f.thrower, victim = ?h.3, dist = format!("{:.1}", dist(h.1, f.at)), age_ms = f.next.saturating_duration_since(f.start).as_millis() as u64, tracked = f.tracked, "stun field hit");
+                    ready.push((f.thrower, out(To::All, EXPLOSION_PLAYER_DAMAGE, &player_damage(&space, f.kind, h.1, h.0, f.mag))));
                     let secs = self.weapons_table().pointer("/grenade_properties/stun/stun_length").and_then(Value::as_f64).unwrap_or(1.75) as f32;
-                    ready.push((f.thrower, self.stun_out(&space, victim, who.is_some(), secs, f.thrower)));
+                    if let Some(o) = self.stun_out(&space, &h, secs, f.thrower, now) {
+                        if h.3.is_some_and(|a| a != f.thrower) {
+                            self.credits.push(Credit::Stun { by: f.thrower });
+                        }
+                        ready.push((f.thrower, o));
+                    }
                 }
             }
         }
@@ -3843,34 +4025,21 @@ fn ordnance_health(item: [u8; 8]) -> f32 {
 }
 
 /// A STUN FIELD's radius `t` after it went off (`grenade_properties.stun`):
-/// growing to `target_aoe_radius` (1 m) over `growth_time` (0.5 s), eased out
-/// by `growth_exponent` (3: fast first, then slowing). Native (social lobby
-/// 2026-12-08, a rolling field): a player 0.85-0.98 m off in its first 0.2 s
-/// and 1.19 m off at 0.58 s was left alone, then stunned at 1.16 m at 0.60 s;
-/// (2026-11-16) a dummy 0.99 m off at 0.41 s was not hit, at 0.92 m it was.
+/// growing to `target_aoe_radius` (1 m) over `growth_time` (0.5 s) by
+/// `growth_exponent` (3: slowly first, then fast). Native (social lobby
+/// 2026-11-16): one rolling at a dummy, 0.68 m from its chest at 0.437 s and
+/// 0.61 m at 0.459 s, stunned it at 0.449 s; growing fast first it would have
+/// at 0.35 s. (2026-12-08) A player 0.85-0.98 m off in its first 0.2 s and
+/// 1.19 m off at 0.58 s was left alone, then stunned at 1.16 m at 0.60 s.
 fn stun_reach(t: Duration) -> f32 {
     let g = |k: &str, def: f64| weapons().pointer(&format!("/grenade_properties/stun/{k}")).and_then(Value::as_f64).unwrap_or(def) as f32;
     let (full, grow, exp) = (g("target_aoe_radius", 1.0), g("growth_time", 0.5).max(0.0), g("growth_exponent", 3.0).max(0.01));
     let p = if grow <= 0.0 { 1.0 } else { (t.as_secs_f32() / grow).clamp(0.0, 1.0) };
-    full * (1.0 - (1.0 - p).powf(exp))
+    full * p.powf(exp)
 }
 /// A STUN FIELD reaches a player this far past its radius, measured to the
 /// body's line (`body_dist`): native stunned at 1.16 m, not at 1.19 m.
 const STUN_BODY_PAD: f32 = 0.175;
-/// And a dummy part this far inside it (native: hit at 0.92 m, not at 0.99 m).
-const STUN_DUMMY_SLACK: f32 = 0.05;
-
-/// Lag compensation: a blast is measured against the victim as the thrower
-/// saw them, at most this far back (beyond it, the thrower's view is too old
-/// to trust).
-const REWIND_MAX: Duration = Duration::from_millis(250);
-/// How far behind its latest update a game draws the other players. A
-/// thrower aims at that, not at the latest: Fission 2026-12-08 (LAN, ping
-/// ~0), METEORs at a running player 2.03-2.15 m off missed that 100 ms back
-/// were 1.88-2.07 m off.
-const SHOWN_LATE: Duration = Duration::from_millis(100);
-/// How much of each body's movement is kept for it.
-const HISTORY: Duration = Duration::from_millis(400);
 
 /// UMBRAL VEIL's stand-in for games without EchoCombat: a DETONATOR puff this often.
 const VEIL_PUFF_EVERY: Duration = Duration::from_secs(2);
@@ -4020,6 +4189,10 @@ mod tests {
 
     fn unhex(s: &str) -> Vec<u8> {
         (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex")).collect()
+    }
+
+    fn u32_at(d: &[u8], o: usize) -> u32 {
+        u32::from_le_bytes(d[o..o + 4].try_into().expect("4"))
     }
 
     fn addr() -> SocketAddr {
@@ -4263,8 +4436,8 @@ mod tests {
         assert_eq!(v[0].ty, EXPLOSION_NOTHING_HIT, "outside the combat area");
         g.inside.push(other);
         let v = g.on_message(addr(), ACTIVATE_EXPLOSION, &explosion([40.9, 1.2, -23.5]), Instant::now());
-        assert_eq!(v[0].ty, EXPLOSION_PLAYER_DAMAGE);
-        assert_eq!(&v[0].body[32..40], &unhex("f034d5099974113f")[..]);
+        let hit = v.iter().find(|o| o.ty == EXPLOSION_PLAYER_DAMAGE).expect("hit");
+        assert_eq!(&hit.body[32..40], &unhex("f034d5099974113f")[..]);
         // Native marks only the dummies' hits.
         assert!(v.iter().all(|o| o.ty != TRACKED_DAMAGE));
         // Out of range: nothing hit.
@@ -4328,7 +4501,7 @@ mod tests {
         // A METEOR beside war room dummy 4 (the one native's Gauss bullets hit
         // at about (181.8, -13.7, -200.4)).
         let v = g.on_message(addr(), ACTIVATE_EXPLOSION, &explosion([181.8, -13.7, -199.6]), Instant::now());
-        assert_eq!(v[0].ty, EXPLOSION_PLAYER_DAMAGE);
+        assert!(v.iter().any(|o| o.ty == EXPLOSION_PLAYER_DAMAGE));
         let m = v.iter().find(|o| o.ty == TRACKED_DAMAGE).expect("a marker");
         assert_eq!(&m.body[..8], &WAR_ROOM_SPACE);
         assert_eq!(&m.body[32..40], &unhex("0400000001000000"));
@@ -4375,11 +4548,19 @@ mod tests {
         assert_eq!(unhex("a45180dac9c72de3"), gun("scout").to_vec(), "COMET symbol");
     }
 
+    /// Native's bytes, but the place at `at` may differ in its last bits: a
+    /// part's middle is worked out from the level's shapes (0.001 mm).
+    fn same_but_for_rounding(ours: &[u8], native: &[u8], at: usize) {
+        assert_eq!((&ours[..at], &ours[at + 12..]), (&native[..at], &native[at + 12..]));
+        let off = dist(f3(ours, at), f3(native, at));
+        assert!(off < 0.00001, "{off} m off");
+    }
+
     #[test]
     fn meteor_on_the_dummy_matches_native() {
         let v = Gear::new().on_message(addr(), ACTIVATE_EXPLOSION, &explosion([43.83, 1.195, -25.31]), Instant::now());
-        assert_eq!(v[0].body, unhex("26452bfcf77799cbdc354e7e5c3d0ab3eccc2f420ac68f3f8863cbc100000000ffffffffffffffff060404dd10903ea0"));
-        assert_eq!(v[1].body, unhex("26452bfcf77799cb8da7eb67bd590f1100002042eccc2f420ac68f3f8863cbc11700000001000000"));
+        same_but_for_rounding(&v[1].body, &unhex("26452bfcf77799cbdc354e7e5c3d0ab3eccc2f420ac68f3f8863cbc100000000ffffffffffffffff060404dd10903ea0"), 16);
+        same_but_for_rounding(&v[0].body, &unhex("26452bfcf77799cb8da7eb67bd590f1100002042eccc2f420ac68f3f8863cbc11700000001000000"), 20);
     }
 
     #[test]
@@ -4535,6 +4716,21 @@ mod tests {
 
     /// A manual vent (native 2026-11-16: 0.42, the client's vent events, then
     /// full and down at 0.4/s; its end event, 0): PULSAR vents at 0.3/s.
+    /// NOVA's nine bullets a pull heat it once, as native: 0.13 a pull.
+    #[test]
+    fn a_nova_pull_heats_once() {
+        let me: SocketAddr = "10.0.0.1:1".parse().expect("addr");
+        let mut g = Gear::default();
+        let heat = |g: &Gear| f32::from_bits(g.heat_vars(&[(me, 0)])[0].1 as u32);
+        let t = Instant::now();
+        for pull in 0..3u64 {
+            for bullet in 0..9 {
+                g.heat_shot(me, 2.0, t + Duration::from_millis(500 * pull + bullet));
+            }
+            assert!((heat(&g) - 0.13 * (pull + 1) as f32).abs() < 0.001, "pull {pull}: {}", heat(&g));
+        }
+    }
+
     /// Shots while venting add nothing; taking a gun from a station is 0.
     #[test]
     fn client_vent_events_drive_the_meter() {
@@ -4646,9 +4842,8 @@ mod tests {
         let v = g.on_message(addr(), ACTIVATE_EXPLOSION, &explosion([47.04, 0.98, -68.59]), t0);
         let hb = v.iter().find(|o| o.ty == HEALTH_BROADCAST).expect("health");
         assert_eq!(&hb.body[12..16], &72f32.to_le_bytes(), "the full 40");
-        g.history.clear();
         let v = g.on_message(addr(), ACTIVATE_EXPLOSION, &explosion([47.84, 1.5, -68.59]), t0);
-        assert_eq!(v[0].ty, EXPLOSION_PLAYER_DAMAGE, "2.2 m: hit");
+        assert!(v.iter().any(|o| o.ty == EXPLOSION_PLAYER_DAMAGE), "2.2 m: hit");
         let v = g.on_message(addr(), ACTIVATE_EXPLOSION, &explosion([48.04, 1.5, -68.59]), t0);
         assert_eq!(v[0].ty, EXPLOSION_NOTHING_HIT, "2.4 m: missed");
     }
@@ -4696,16 +4891,9 @@ mod tests {
         let v = g.on_message(me, PLAYER_RESPAWN, &unhex("8ec21d00d315993f0000000000000000"), t0);
         assert_eq!(v[0].ty, PLAYER_RESPAWN);
         assert_eq!(&v[1].body[12..16], &112f32.to_le_bytes());
-        // Respawned, body still where it died: not on objectives, not hurt.
-        assert!(g.alive(me) && !g.present(me));
-        let v = g.on_message(me, ACTIVATE_EXPLOSION, &explosion([45.64, 1.8, -68.59]), t0);
-        assert!(v.iter().all(|o| o.ty != HEALTH_BROADCAST), "no damage while spawning");
-        // A body update this close to the death spot keeps it so.
-        g.observe_physics(me, &body(0, [45_900, 2_000, -68_590]));
-        assert!(!g.present(me));
-        // At the spawn: back in play, and hurt again.
+        // Back in play from that moment, as native.
+        assert!(g.alive(me));
         g.observe_physics(me, &body(0, [10_000, 2_000, -20_000]));
-        assert!(g.present(me));
         let v = g.on_message(me, ACTIVATE_EXPLOSION, &explosion([10.0, 1.8, -20.0]), t0);
         assert!(v.iter().any(|o| o.ty == HEALTH_BROADCAST), "hurt after spawning");
     }
@@ -4726,6 +4914,16 @@ mod tests {
         let dmg = f32::from_le_bytes(m.body[16..20].try_into().expect("4"));
         // Native: a 30 shot's splash, 10.5, on a dummy part in its radius.
         assert!((dmg - 10.5).abs() < 0.01, "{dmg}");
+        // Byte 0 is the shooter's gun, not only the weapon: slot 1's COMET is
+        // 0x1f, slot 3's 0x21 (native Fission 2026-11-16), slot 14's the last.
+        // They blew up as METEORs. Slot 2's METEOR is 0x2f (Gauss).
+        for (gun, mark) in [(0x1fu8, MARK_SCOUT), (0x21, MARK_SCOUT), (0x2c, MARK_SCOUT), (0x2d, MARK_ROCKET), (0x2f, MARK_ROCKET)] {
+            fire[0] = gun;
+            g.on_message(addr(), FIRE_GUN, &fire, t0);
+            let v = g.on_message(addr(), ACTIVATE_EXPLOSION, &explosion([43.83, 1.195, -25.31]), t0);
+            let m = v.iter().find(|o| o.ty == TRACKED_DAMAGE).expect("marker");
+            assert_eq!(m.body[8..16], mark, "gun {gun:#x}");
+        }
     }
 
     /// Two players in the area, 0.3 m apart: the collision names slot 1 (the
@@ -4742,27 +4940,6 @@ mod tests {
             g.on_message(a, SET_OWNER, &[0; 8], t0);
         }
         (g, me, them, t0)
-    }
-
-    /// Lag compensation: a DETONATOR thrown by a player with a 200 ms round
-    /// trip hits a victim who was in its reach 200 ms ago and has moved out;
-    /// without that ping (only `SHOWN_LATE` back) it misses.
-    #[test]
-    fn blasts_hit_where_the_thrower_saw_the_victim() {
-        let (mut g, me, them, t0) = two_in_the_area();
-        g.set_match(super::super::combat::LEVEL_GAUSS);
-        let at = |x: i32| body(1, [43_800 + x, 1_870, -25_300]);
-        for k in 0..=20 {
-            // Walking 7 m/s away along x, one update every 10 ms.
-            g.observe_physics_at(them, &at(300 + 70 * k), t0 + Duration::from_millis(10 * k as u64));
-        }
-        let blast = [43.8 + 0.3, 1.87, -25.3];
-        let near = |g: &Gear| g.victims(blast, 0.3, Some(me)).iter().any(|h| h.3 == Some(them));
-        assert!(!near(&g), "1.4 m away now, 0.7 m as the thrower's game draws them");
-        g.set_ping(me, Duration::from_millis(200));
-        assert!(near(&g), "there 200 ms ago, on the thrower's screen");
-        g.set_ping(me, Duration::from_secs(2));
-        assert!(near(&g), "capped, still a hit within 250 ms");
     }
 
     #[test]
@@ -5144,6 +5321,7 @@ mod tests {
             HEALTH_BROADCAST, DEAL_DAMAGE, TRACKED_DAMAGE, PLAYER_KILLED, PLAYER_RESPAWN, SHIELD_REPAIRED,
             EXPLOSION_PLAYER_DAMAGE, COOLDOWN_ACTIVE, COOLDOWN_REFUND, DESTROY_MAGAZINE, ABILITY_COOLDOWN,
             ABILITY_ACTIVATE, MAGAZINE_STATE, HEAL_BUBBLE_PARAMS, SET_BITS, SPAWN_MAGAZINE, super::super::msg::STUN,
+            STUN_MSG, EXPLOSION_NOTHING_HIT,
         ];
         let name = |ty: u64| -> String {
             [
@@ -5154,6 +5332,7 @@ mod tests {
                 (ABILITY_COOLDOWN, "AbilityCooldown"), (ABILITY_ACTIVATE, "AbilityActivate"),
                 (MAGAZINE_STATE, "MagazineState"), (HEAL_BUBBLE_PARAMS, "HealBubble"), (SET_BITS, "SetBits"),
                 (SPAWN_MAGAZINE, "SpawnMagazine"), (super::super::msg::STUN, "Stun"),
+                (STUN_MSG, "StunDummy"), (EXPLOSION_NOTHING_HIT, "NothingHit"),
             ]
             .iter()
             .find(|(t, _)| *t == ty)
@@ -5197,7 +5376,7 @@ mod tests {
             for (who, o) in g.due(at) {
                 let o = g.finish(o);
                 if made.contains(&o.ty) {
-                    let _ = writeln!(log, "{t:8.3} OURS   {:<16} {:?} from p{} {}", name(o.ty), o.to, who.port() - 20000, hex(&o.body));
+                    let _ = writeln!(log, "{t:8.3} OURS   {:<16} {:?} from p{} {}", name(o.ty), o.to, who.port().saturating_sub(20000), hex(&o.body));
                 }
             }
             match c[0] {
@@ -5211,6 +5390,8 @@ mod tests {
                         g.observe_physics_at(from, &d, at);
                     } else if ty == super::super::msg::EQUIPMENT && d.len() == 56 {
                         g.set_equipment(from, &d);
+                    } else if ty == 0xe82d_f958_23db_043b {
+                        g.wall_placed(from, &d, at);
                     } else if ty == super::super::msg::LOADOUT_NUMBER {
                         // As the session: not within 2 s of a team change.
                         if team_at.get(&from).is_none_or(|t| at.duration_since(*t) >= Duration::from_secs(2)) {
@@ -5344,7 +5525,7 @@ mod tests {
         g.on_message(me, HEAL_BUBBLE_ACTIVATE, &unhex("8ec21d00d315993fd1eb3d3fa8a2fdb10000000000000000"), from);
         let mut flags = Vec::new();
         for k in 0..300u32 {
-            for (a, o) in g.due(from + Duration::from_millis(5) * k) {
+            for (a, o) in frame(&mut g, from + Duration::from_millis(5) * k) {
                 if a == them && o.ty == HEALTH_BROADCAST {
                     flags.push(o.body[20] & 8 != 0);
                 }
@@ -5649,7 +5830,7 @@ mod tests {
     /// one and stuns it, and a DETONATOR's blast reaches them.
     #[test]
     fn war_room_dummies_take_every_field_mine_and_blast() {
-        let d = WAR_ROOM_DUMMIES[0];
+        let d = dummies(true)[0].parts[6].middle();
         let near = [d[0] + 0.6, d[1], d[2]];
         let dummy_stuns = |v: &[(SocketAddr, Out)]| v.iter().filter(|(_, o)| o.ty == STUN_MSG).count();
         for kind in [EX_STUN, EX_DOT] {
@@ -5665,15 +5846,6 @@ mod tests {
             } else {
                 assert!(v.iter().any(|(_, o)| o.ty == TRACKED_DAMAGE), "dot damage marker");
             }
-        }
-        // Two lobby dummies in one STUN FIELD: both stunned.
-        let (mut g, me, _them, t0) = two_in_the_area();
-        let (a, b) = (DUMMIES[1].0[0], DUMMIES[2].0[0]);
-        let mid = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, (a[2] + b[2]) / 2.0];
-        if dist(a, mid) < 0.9 {
-            g.thrown_at.insert(me, mid);
-            g.fields.push(Field { kind: EX_STUN, mag: [0; 8], at: mid, thrower: me, until: t0 + Duration::from_secs(6), next: t0, every: Duration::from_millis(250), radius: stun_reach(Duration::MAX), start: t0, hit: Vec::new(), moved: t0, tracked: true });
-            assert_eq!(dummy_stuns(&g.due(t0 + Duration::from_secs(3))), 2);
         }
         // An ARC MINE by a war room dummy, nobody else near.
         let (mut g, me, them, t0) = two_in_the_area();
@@ -5824,8 +5996,8 @@ mod tests {
         assert!(!g.mags.contains_key(&arr8(&unhex(mag), 0)));
     }
 
-    /// NEUTRON: a wall from a player with `point` equipped stuns the enemy
-    /// within 2.5 m 1.25 s later, credited to its owner; another tac mod's
+    /// NEUTRON: a wall from a player with `point` equipped stuns everyone but
+    /// their team within 2.5 m of it 1.25 s later, credited to its owner; another tac mod's
     /// wall (an ENERGY BARRIER) does nothing.
     #[test]
     fn neutron_stuns_enemies_after_its_charge() {
@@ -5844,30 +6016,36 @@ mod tests {
         let stuns = |v: &[(SocketAddr, Out)]| v.iter().filter(|(_, o)| o.ty == STUN_PLAYER_MSG).count();
         assert_eq!(stuns(&g.due(t0 + Duration::from_secs(1))), 0, "still charging");
         let v = g.due(t0 + Duration::from_millis(1300));
-        assert_eq!(stuns(&v), 1);
+        assert_eq!(stuns(&v), 1, "the enemy, not its user standing in it");
+        let hit: Vec<&[u8]> = v.iter().filter(|(_, o)| o.ty == EXPLOSION_PLAYER_DAMAGE).map(|(_, o)| &o.body[32..40]).collect();
+        assert!(hit.contains(&player_id(1, 0).as_slice()), "{hit:02x?}");
+        assert!(hit.iter().all(|h| *h == player_id(1, 0) || *h == NO_PLAYER), "the enemy and a dummy, not its user: {hit:02x?}");
         assert!(v.iter().any(|(_, o)| o.ty == EXPLOSION_PLAYER_DAMAGE && o.body[8..16] == EX_STUN));
         assert_eq!(g.credits, vec![Credit::Stun { by: me }]);
         assert!(g.neutrons.is_empty());
-        // It goes off around its user, wherever the wall is: 2 m from them,
-        // with the wall 20 m away, they are stunned; 3 m off they are not.
+        // It goes off where it was placed, wherever its user is by then.
         let far = |x: f32| {
             let mut w = wall.clone();
             w[16..20].copy_from_slice(&x.to_le_bytes());
             w
         };
-        g.observe_physics(them, &body(1, [43_800, 1_870, -23_300]));
+        g.stunned.clear();
         g.wall_placed(me, &far(65.0), t0);
-        assert_eq!(stuns(&g.due(t0 + Duration::from_millis(1300))), 1, "2 m from its user");
-        g.observe_physics(them, &body(1, [43_800, 1_870, -22_300]));
-        // Long there, not a moment ago 2 m off.
-        g.history.clear();
-        g.wall_placed(me, &far(65.0), t0);
+        assert_eq!(stuns(&g.due(t0 + Duration::from_millis(1300))), 0, "20 m from the wall");
+        g.observe_physics(me, &body(0, [60_000, 1_870, -25_300]));
+        g.observe_physics(them, &body(1, [45_100, 1_870, -23_300]));
+        g.stunned.clear();
+        g.wall_placed(me, &wall, t0);
+        assert_eq!(stuns(&g.due(t0 + Duration::from_millis(1300))), 1, "2 m from the wall, its user gone");
+        g.observe_physics(them, &body(1, [45_100, 1_870, -22_300]));
+        g.stunned.clear();
+        g.wall_placed(me, &wall, t0);
         assert_eq!(stuns(&g.due(t0 + Duration::from_millis(1300))), 0, "3 m: out of range");
         // Not through a wall: an ENERGY BARRIER between them shields.
-        g.observe_physics(them, &body(1, [43_800, 1_870, -23_300]));
+        g.observe_physics(them, &body(1, [45_100, 1_870, -23_300]));
         let mut shield = wall.clone();
         shield[0..16].copy_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x80, 0x3f]);
-        for (k, x) in [43.8f32, 1.6, -24.3].iter().enumerate() {
+        for (k, x) in [45.1f32, 1.6, -24.3].iter().enumerate() {
             shield[16 + 4 * k..20 + 4 * k].copy_from_slice(&x.to_le_bytes());
         }
         shield[48] ^= 0x55;
@@ -5875,7 +6053,8 @@ mod tests {
         barrier_kit[16..24].copy_from_slice(&unhex("1a0b261335d4d241"));
         g.set_equipment(them, &barrier_kit);
         g.wall_placed(them, &shield, t0);
-        g.wall_placed(me, &far(65.0), t0);
+        g.stunned.clear();
+        g.wall_placed(me, &wall, t0);
         assert_eq!(stuns(&g.due(t0 + Duration::from_millis(1300))), 0, "behind a wall");
         g.walls.clear();
         g.credits.clear();
@@ -5897,37 +6076,335 @@ mod tests {
         assert!(g.neutrons.is_empty(), "too far apart");
     }
 
-    /// STUN FIELD: nothing when it goes off, 1 m from 0.5 s on, eased out
+    /// STUN FIELD: nothing when it goes off, 1 m from 0.5 s on, slowly first
     /// (native's: a player 1.19 m off at 0.58 s left alone, 1.16 m at 0.60 s stunned).
     #[test]
     fn stun_field_grows_to_its_settings_size() {
         assert!(stun_reach(Duration::ZERO).abs() < 0.01);
         let early = stun_reach(Duration::from_millis(183)) + STUN_BODY_PAD;
         assert!(early < 0.98, "{early}");
-        let mid = stun_reach(Duration::from_millis(250));
-        assert!(mid > 0.8 && mid < 1.0, "{mid}");
+        assert!((stun_reach(Duration::from_millis(250)) - 0.125).abs() < 0.01);
         assert!((stun_reach(Duration::from_secs(1)) - 1.0).abs() < 0.01);
         assert!((stun_reach(Duration::MAX) - 1.0).abs() < 0.01);
         let full = stun_reach(Duration::from_millis(600)) + STUN_BODY_PAD;
         assert!(full >= 1.16 && full < 1.19, "{full}");
     }
 
-    /// A STUN FIELD never stuns its own thrower, even one standing in it
-    /// (it opens where the grenade was last seen: on a short throw, the hand).
+    /// A STUN FIELD stuns its own thrower too (native: `IncludeOwner`), once,
+    /// but not before its grenade has said where it is (until then the field is
+    /// where the last one was seen: the hand, on a short throw).
     #[test]
-    fn stun_field_spares_its_thrower() {
+    fn stun_field_stuns_its_thrower_too() {
+        for tracked in [false, true] {
+            let (mut g, me, them, t0) = two_in_the_area();
+            g.teams.insert(me, 0);
+            g.teams.insert(them, 1);
+            g.credits.clear();
+            let at = g.bodies[&me].1;
+            let p = g.bodies[&them].0;
+            g.bodies.insert(them, (p, [at[0] + 1.0, at[1], at[2]]));
+            g.fields.push(Field { kind: EX_STUN, mag: [0; 8], at: [at[0], at[1] - 1.5, at[2]], thrower: me, until: t0 + Duration::from_secs(6), next: t0, every: Duration::from_millis(8), radius: 4.0, start: t0, hit: Vec::new(), moved: t0, tracked });
+            let v = g.due(t0 + Duration::from_secs(1));
+            let stunned: Vec<u32> = v.iter().filter(|(_, o)| o.ty == STUN_PLAYER_MSG && o.to == To::All).map(|(_, o)| u32_at(&o.body, 0)).collect();
+            assert!(stunned.contains(&1), "the enemy");
+            assert_eq!(stunned.iter().filter(|s| **s == 0).count(), usize::from(tracked), "the thrower");
+            assert_eq!(g.credits, vec![Credit::Stun { by: me }], "no credit for one's own");
+        }
+    }
+
+    /// Native's lobby stun on the dummy by the entrance (2026-11-16 and
+    /// 2026-11-18): `[area][0x0c]`; every dummy has its own number, a war
+    /// room's in its own space (native Combustion: `0bef8d109eafa108`, 0).
+    #[test]
+    fn a_stun_names_the_dummy_it_is_on() {
+        let (mut g, me, _, t0) = two_in_the_area();
+        let mut slots: Vec<u32> = dummies(false).iter().map(|d| d.code - DUMMY_PUNCHABLE).collect();
+        slots.sort_unstable();
+        assert_eq!(slots, (0..13).collect::<Vec<_>>());
+        let mut stun = |code: u32| {
+            let space = g.space;
+            g.stun_out(&space, &(NO_PLAYER, [0.0; 3], 0.0, None, code), 1.75, me, t0).expect("stun").body
+        };
+        assert_eq!(stun(0x17), unhex("26452bfcf77799cb0c00000000000000"));
+        assert_eq!(stun(0x0b), unhex("26452bfcf77799cb0000000000000000"));
+        assert_eq!(stun(WAR_ROOM_CODE), unhex("0bef8d109eafa1080000000000000000"));
+        assert_eq!(stun(WAR_ROOM_CODE | 11), unhex("0bef8d109eafa1080b00000000000000"));
+    }
+
+    /// The dummies' parts are the game's own: every point native reported on
+    /// one is the middle of one of their boxes.
+    #[test]
+    fn dummies_stand_where_native_hits_them() {
+        assert_eq!((dummies(false).len(), dummies(true).len()), (13, 12));
+        assert!(dummies(false).iter().chain(dummies(true)).all(|d| d.parts.len() == 16));
+        for (war_room, code, at) in [
+            (false, 0x17, "eccc2f420ac68f3f8863cbc1"),
+            (false, 0x17, "5c9c304266c29c3f744dc9c1"),
+            (false, 0x0d, "450a5f429c79a33ff30e9dc0"),
+            (false, 0x0d, "e47e5f422fdafe3fdf1cb3c0"),
+            (true, 0, "ba714d43e8361ac198c43bc3"),
+        ] {
+            let at = f3(&unhex(at), 0);
+            let dummy = dummies(war_room).iter().find(|d| d.code == code).expect("code");
+            let off = dummy.parts.iter().map(|p| dist(p.middle(), at)).fold(f32::INFINITY, f32::min);
+            assert!(off < 0.001, "{code:#x}: {off}");
+        }
+    }
+
+    /// The lobby's walking dummies are where native's were: every shot that
+    /// hit two of them (native server recording 2026-11-18; the server's time
+    /// as it passed the hit on, µs, and where it hit) is on them 0.2 s
+    /// before, the shooter's way to the server and back.
+    #[test]
+    fn walking_dummies_are_where_native_had_them() {
+        let walking: Vec<u32> = dummies(false).iter().filter(|d| d.path.is_some()).map(|d| d.code).collect();
+        assert_eq!(walking, (14..=21).collect::<Vec<_>>());
+        assert!(dummies(true).iter().all(|d| d.path.is_none()));
+        let mut resting = 0.0f32;
+        for (code, us, at) in [
+            (14, 569595496, [59.5077, 3.1573, -10.9798]),
+            (14, 569745496, [59.2624, 3.1628, -10.3798]),
+            (14, 569987496, [59.0794, 3.0908, -9.8027]),
+            (14, 570045496, [59.0248, 3.1275, -9.5590]),
+            (14, 570429496, [59.0105, 3.2813, -9.2396]),
+            (14, 574103796, [59.0488, 3.4532, -8.8940]),
+            (14, 574245996, [59.0345, 3.4488, -8.8737]),
+            (17, 587414396, [50.3788, 3.6233, 0.4551]),
+            (17, 587689996, [50.7379, 3.2713, 1.0750]),
+            (17, 587831796, [51.1299, 3.1753, 1.0422]),
+            (17, 587965096, [51.3497, 3.2907, 1.0730]),
+            (17, 588106196, [51.5828, 3.3468, 1.1548]),
+            (17, 588248096, [51.6341, 3.3962, 1.1592]),
+            (17, 588398296, [51.6363, 3.2994, 0.8974]),
+            (17, 588914896, [51.7162, 1.5753, 1.9256]),
+            (17, 589064696, [51.5509, 1.3846, 1.4584]),
+            (17, 589197696, [51.5338, 1.5181, 1.2460]),
+            (17, 591065396, [54.2684, 3.1393, 1.9548]),
+        ] {
+            let dummy = dummies(false).iter().find(|d| d.code == code).expect("code");
+            let off = dummy.parts_at(us - 200_000).map(|p| p.gap(at)).fold(f32::INFINITY, f32::min);
+            assert!(off < 0.1, "{code} at {us}: {off} m off");
+            resting = resting.max(dummy.parts.iter().map(|p| p.gap(at)).fold(f32::INFINITY, f32::min));
+        }
+        assert!(resting > 2.0, "far from where they rest: {resting}");
+    }
+
+    /// A blast, a STUN FIELD and a DOT FIELD reach a walking dummy where it is
+    /// at the session's time, not where it rests, and a METEOR's damage still
+    /// knows the part.
+    #[test]
+    fn blasts_follow_a_walking_dummy() {
+        let (mut g, me, _, _) = two_in_the_area();
+        let d = dummies(false).iter().find(|d| d.code == 19).expect("19");
+        for us in [1_000_000, 5_500_000, 30_300_000] {
+            g.time_us = us;
+            let chest = d.parts_at(us).nth(15).expect("chest").middle();
+            for aim in [Aim::Any, Aim::Vitals, Aim::TorsoAndHead] {
+                let hit = g.victims_reach(chest, 0.05, Some(me), false, 0.0, aim).into_iter().find(|h| h.4 == 19).expect("reached");
+                assert_eq!(g.dummy_part_mult(19, hit.1, "meteor"), 1.0);
+            }
+            assert!(!g.victims_reach(d.parts[15].middle(), 0.05, Some(me), false, 0.0, Aim::Any).iter().any(|h| h.4 == 19), "it left its rest place");
+        }
+    }
+
+    /// The lobby's walls stop its blasts too (the area is not a level's name:
+    /// they had none), save the DOT FIELD's.
+    #[test]
+    fn lobby_walls_stop_blasts() {
+        let g = Gear::new();
+        assert_eq!(g.space, AREA);
+        let w = super::super::walls::of(super::super::msg::LEVEL_SOCIAL).expect("walls");
+        let (d, p) = dummies(false).iter().flat_map(|d| d.parts.iter().map(move |p| (d.code, *p))).find_map(|(code, p)| {
+            let c = p.middle();
+            (0..64).find_map(|i| {
+                let a = i as f32 * 0.098_17;
+                let at = [c[0] + 2.4 * a.cos(), c[1], c[2] + 2.4 * a.sin()];
+                (dummies(false).iter().any(|d| d.code == code && d.path.is_none()) && dummies(false).iter().filter(|d| d.code == code).flat_map(|d| &d.parts).all(|q| w.blocked(at, q.middle(), 0.0))).then_some((code, at))
+            })
+        }).expect("a wall by a dummy");
+        let on = |through: bool| g.victims_reach(p, 2.5, None, through, 0.0, Aim::Any).iter().any(|h| h.4 == d);
+        assert!(on(true) && !on(false));
+    }
+
+    /// Native's METEORs on dummy 0x0d (2026-11-16 and 2026-12-08): 20 on a
+    /// leg at the edge of the blast, 40 on its body, near or far.
+    #[test]
+    fn meteor_damage_on_a_dummy_goes_by_the_part() {
+        let chest = dummies(false).iter().find(|d| d.code == 0x0d).expect("0x0d").parts[15];
+        let leg = dummies(false).iter().find(|d| d.code == 0x0d).expect("0x0d").parts[5];
+        // Straight down from the foot, and straight out from the chest.
+        let under = [leg.middle()[0], leg.low[1] - 1.6, leg.middle()[2]];
+        let above = [chest.middle()[0], chest.high[1] + 1.0, chest.middle()[2]];
+        for (at, want) in [(under, 20.0), (above, 40.0)] {
+            let v = Gear::new().on_message(addr(), ACTIVATE_EXPLOSION, &explosion(at), Instant::now());
+            let m = v.iter().find(|o| o.ty == TRACKED_DAMAGE && o.body[32..36] == 0x0du32.to_le_bytes()).expect("marker");
+            assert_eq!(f32_at(&m.body, 16), want);
+        }
+    }
+
+    /// Native's lobby STUN FIELD of 2026-11-16, 83.173 s: its grenade's path
+    /// as recorded, past the dummy by the entrance, stunned at 83.622 s on the
+    /// chest. Then never again, though it stays in the field.
+    #[test]
+    fn a_rolling_stun_field_stuns_a_dummy_when_native_did() {
+        let (mut g, me, _, t0) = two_in_the_area();
+        let (from, to) = ([41.92f32, 1.19, -24.33], [43.34f32, 1.29, -25.24]);
+        g.fields.push(Field { kind: EX_STUN, mag: [7; 8], at: from, thrower: me, until: t0 + Duration::from_secs(6), next: t0, every: Duration::from_millis(8), radius: stun_reach(Duration::MAX), start: t0, hit: Vec::new(), moved: t0, tracked: true });
+        let mut stuns = Vec::new();
+        for ms in 0..1500u64 {
+            let k = ((ms as f32 + 8.0) / 534.0).min(1.0);
+            g.mag_at.insert([7; 8], (std::array::from_fn(|i| from[i] + (to[i] - from[i]) * k), t0));
+            for (_, o) in g.due(t0 + Duration::from_millis(ms)) {
+                if o.ty == EXPLOSION_PLAYER_DAMAGE && o.body[32..40] == NO_PLAYER {
+                    assert!(dist(f3(&o.body, 16), f3(&unhex("eccc2f420ac68f3f8863cbc1"), 0)) < 0.00001, "the chest");
+                } else if o.ty == STUN_MSG {
+                    stuns.push(ms);
+                }
+            }
+        }
+        assert_eq!(stuns.len(), 1, "{stuns:?}");
+        assert!((434..=464).contains(&stuns[0]), "{stuns:?}");
+    }
+
+    /// A STUN FIELD at a dummy's hand does nothing to it (native leaves arms
+    /// and legs out), a DOT FIELD there hurts it; the first limb in the
+    /// level's order is the one named.
+    #[test]
+    fn a_stun_field_needs_the_torso_or_head() {
+        let (g, me, _, _) = two_in_the_area();
+        let dummy = dummies(false).iter().find(|d| d.code == 0x17).expect("0x17");
+        let hand = dummy.parts[2].middle();
+        let on = |r: f32, aim: Aim| g.victims_reach(hand, r, Some(me), true, 0.0, aim).into_iter().find(|h| h.3.is_none() && h.4 == 0x17).map(|h| h.1);
+        assert_eq!(on(0.2, Aim::TorsoAndHead), None);
+        assert_eq!(on(0.2, Aim::Any), Some(hand));
+        assert_eq!(on(0.2, Aim::Vitals), Some(hand), "nothing better in reach");
+        // The right arm and the chest in reach too: still the left arm.
+        assert_eq!(on(2.5, Aim::Any), Some(hand));
+        assert!(on(2.5, Aim::Vitals).is_some_and(|p| p != hand));
+        assert!(on(2.5, Aim::TorsoAndHead).is_some_and(|p| p != hand));
+    }
+
+    /// A dummy already stunned is not stunned again until it is over
+    /// (native: `Blast::stun`), whoever stuns it, a punch included.
+    #[test]
+    fn a_stunned_dummy_is_not_stunned_again() {
         let (mut g, me, them, t0) = two_in_the_area();
-        g.teams.insert(me, 0);
-        g.teams.insert(them, 1);
-        let at = g.bodies[&me].1;
-        let p = g.bodies[&them].0;
-        g.bodies.insert(them, (p, [at[0] + 1.0, at[1], at[2]]));
-        g.fields.push(Field { kind: EX_STUN, mag: [0; 8], at: [at[0], at[1] - 1.5, at[2]], thrower: me, until: t0 + Duration::from_secs(6), next: t0, every: Duration::from_millis(8), radius: 4.0, start: t0, hit: Vec::new(), moved: t0, tracked: false });
-        g.due(t0 + Duration::from_secs(1));
-        let mine = g.id_of(&me, g.bodies[&me].0);
-        let hit = &g.fields[0].hit;
-        assert!(hit.contains(&g.id_of(&them, p)), "the enemy");
-        assert!(!hit.contains(&mine), "not the thrower");
+        let space = g.space;
+        let hit = |code| (NO_PLAYER, [0.0; 3], 0.0, None, code);
+        let s = Duration::from_secs_f32;
+        assert!(g.stun_out(&space, &hit(0x0b), 1.75, me, t0).is_some());
+        assert!(g.stun_out(&space, &hit(0x0b), 1.75, them, t0 + s(1.7)).is_none());
+        assert!(g.stun_out(&space, &hit(0x0c), 1.75, me, t0 + s(1.7)).is_some(), "another dummy");
+        assert!(g.stun_out(&space, &hit(0x0b), 1.75, me, t0 + s(1.8)).is_some());
+        let punched = t0 + s(4.0);
+        g.on_message(me, STUN_MSG, &unhex("26452bfcf77799cb0000000000000000"), punched);
+        assert!(g.stun_out(&space, &hit(0x0b), 1.75, them, punched + s(1.0)).is_none());
+        assert!(g.stun_out(&space, &hit(0x0b), 1.75, them, punched + s(1.8)).is_some());
+    }
+
+    /// One wait per pouch, as native: an earlier ordnance's refund does not
+    /// recharge the next one early, whether the first was put back, changed
+    /// for another, still out, or somebody else's who had the slot.
+    #[test]
+    fn an_earlier_ordnance_does_not_recharge_the_next_one() {
+        let pouch = "f134d5099974113f";
+        let spawn = |g: &mut Gear, who, item: [u8; 8], mag: &str, t| g.on_message(who, SPAWN_MAGAZINE, &[unhex(&format!("{pouch}01000000211e8241da8ec03faea66dc1")).as_slice(), &item, &unhex(mag)].concat(), t);
+        let throw = |g: &mut Gear, who, mag: &str, t| g.on_message(who, MAGAZINE_STATE, &unhex(&format!("26452bfcf77799cb{mag}a9509fd4dfc72de3")), t);
+        let s = Duration::from_secs_f32;
+        // Refunds from 0 to 100 s, in tenths.
+        let refunds = |g: &mut Gear, t0: Instant, from: u32| -> Vec<u32> {
+            (from..1000).filter(|i| g.due(t0 + s(*i as f32 / 10.0)).iter().any(|(_, o)| o.ty == COOLDOWN_REFUND)).collect()
+        };
+        let (a, b) = ("658d84f5712baa05", "05f47928f5f6ff2b");
+        // Native Combustion, 287.18 s on: 25 s after the second time out.
+        let (mut g, me, _, t0) = two_in_the_area();
+        spawn(&mut g, me, ITEM_ARC, a, t0);
+        g.on_message(me, DEPOSIT_MAGAZINE, &unhex(&format!("{pouch}{a}")), t0 + s(4.4));
+        spawn(&mut g, me, ITEM_ARC, b, t0 + s(6.1));
+        assert_eq!(refunds(&mut g, t0, 61), vec![311]);
+        // A DETONATOR used, then a STUN FIELD chosen at a station and thrown
+        // 10 s later: 6 s of field and its own 35 s, not the DETONATOR's.
+        let (mut g, me, _, t0) = two_in_the_area();
+        spawn(&mut g, me, ITEM_DET, a, t0);
+        throw(&mut g, me, a, t0);
+        g.due(t0 + s(1.0));
+        g.on_message(me, COOLDOWN_REFUND_REQUEST, &unhex(&format!("{pouch}58c51a933fe33556")), t0 + s(5.0));
+        spawn(&mut g, me, ITEM_STUN, b, t0 + s(9.0));
+        throw(&mut g, me, b, t0 + s(10.0));
+        assert_eq!(refunds(&mut g, t0, 100), vec![510]);
+        // Changed while the first still rolls: its end starts no wait.
+        let (mut g, me, _, t0) = two_in_the_area();
+        spawn(&mut g, me, ITEM_STUN, a, t0);
+        throw(&mut g, me, a, t0);
+        g.on_message(me, COOLDOWN_REFUND_REQUEST, &unhex(&format!("{pouch}58c51a933fe33556")), t0 + s(2.0));
+        assert!((20..1000).all(|i| g.due(t0 + s(i as f32 / 10.0)).iter().all(|(_, o)| o.ty != COOLDOWN_ACTIVE && o.ty != COOLDOWN_REFUND)));
+        // Its owner left: whoever takes the slot next has the same pouch.
+        let (mut g, me, them, t0) = two_in_the_area();
+        spawn(&mut g, me, ITEM_DET, a, t0);
+        throw(&mut g, me, a, t0);
+        g.due(t0 + s(1.0));
+        g.forget(me);
+        spawn(&mut g, them, ITEM_STUN, b, t0 + s(19.0));
+        throw(&mut g, them, b, t0 + s(20.0));
+        assert_eq!(refunds(&mut g, t0, 200), vec![610]);
+    }
+
+    /// A dummy a player's game stunned: to the others as it came, as native.
+    /// The other component messages the same; a pulled pin comes back as the
+    /// server's own message.
+    #[test]
+    fn component_messages_are_passed_on() {
+        let (mut g, me, _, t0) = two_in_the_area();
+        let d = unhex("26452bfcf77799cb0200000000000000");
+        for ty in PASSED_ON.into_iter().chain([STUN_MSG]) {
+            assert!(handles(ty));
+            assert_eq!(g.on_message(me, ty, &d, t0), vec![out(To::Others, ty, &d)]);
+        }
+        assert_eq!(g.on_message(me, INPUT_PULL_PIN, &d, t0), vec![out(To::All, REPLICATE_PULL_PIN, &d)]);
+        assert_eq!(g.on_message(me, COOLDOWN_REFUND_REQUEST, &d, t0), vec![out(To::Others, COOLDOWN_REFUND, &d)]);
+    }
+
+    /// Nobody is stunned again while stunned, whoever stunned them first (a
+    /// punch, passed on), nor while down.
+    #[test]
+    fn an_explosion_does_not_stun_twice() {
+        let (mut g, me, them, t0) = two_in_the_area();
+        g.slots.insert(them, 1);
+        let space = g.space;
+        let hit: Hit = (NO_PLAYER, [0.0; 3], 0.0, Some(them), PLAYER_CODE);
+        g.stunned_by_punch(&unhex("01000000000000000000e03f00000000"), t0);
+        assert!(g.stun_out(&space, &hit, 1.75, me, t0 + Duration::from_secs(1)).is_none());
+        assert!(g.stun_out(&space, &hit, 1.75, me, t0 + Duration::from_secs(2)).is_some());
+        assert!(g.stun_out(&space, &hit, 1.75, me, t0 + Duration::from_secs(3)).is_none());
+        g.lives.entry(them).or_default().dead = true;
+        assert!(g.stun_out(&space, &hit, 1.75, me, t0 + Duration::from_secs(9)).is_none());
+    }
+
+    /// An ARC MINE stuns only the nearest player; the stun then passes on to
+    /// their nearest teammate within 4 m, each once.
+    #[test]
+    fn arc_mine_stun_passes_from_body_to_body() {
+        let (mut g, me, a, t0) = two_in_the_area();
+        let (b, c): (SocketAddr, SocketAddr) = ("127.0.0.1:7002".parse().expect("a"), "127.0.0.1:7003".parse().expect("a"));
+        let p = g.bodies[&a].1;
+        for (i, who) in [b, c].into_iter().enumerate() {
+            g.bodies.insert(who, (2 + i as u16, [p[0] + 1.5 * (i as f32 + 1.0), p[1], p[2]]));
+            g.inside.push(who);
+        }
+        g.teams.extend([(me, 0), (a, 1), (b, 1), (c, 1)]);
+        let mag = [7u8; 8];
+        g.mines.push(Mine { mag, head: [0; 8], thrower: me, at: Some([p[0] - 0.5, p[1] - 1.0, p[2]]), armed_at: t0, fire_at: Some(t0), shot_at: None });
+        let stuns = |v: &[(SocketAddr, Out)]| v.iter().filter(|(_, o)| o.ty == STUN_PLAYER_MSG).map(|(_, o)| u32_at(&o.body, 0)).collect::<Vec<_>>();
+        assert_eq!(stuns(&g.due(t0)), [1]);
+        let v = g.due(t0 + ARC_AFTER_DELAY);
+        assert_eq!(stuns(&v), [2]);
+        let hit = v.iter().find(|(_, o)| o.ty == EXPLOSION_PLAYER_DAMAGE).expect("hit");
+        assert_eq!(hit.1.body[..16], [DAMAGEABLE, EX_ARC_AFTER].concat());
+        assert_eq!(hit.1.body[40..], g.id_of(&a, 1), "from the first one's body");
+        assert_eq!(stuns(&g.due(t0 + ARC_AFTER_DELAY * 2)), [3]);
+        let v = g.due(t0 + ARC_AFTER_DELAY * 3);
+        assert!(stuns(&v).is_empty() && v.iter().any(|(_, o)| o.ty == EXPLOSION_NOTHING_HIT));
+        assert!(g.chains.is_empty());
     }
 
     /// Cheat death follows the settings: EchoCombat's 5 s by default.
@@ -5959,7 +6436,6 @@ mod tests {
             }
             tried += 1;
             let mut hit = |head: [f32; 3]| {
-                g.history.clear();
                 g.bodies.insert(them, (1, head));
                 g.victims(at, DET_RADIUS as f32, Some(me)).iter().any(|h| h.3 == Some(them))
             };
@@ -6046,24 +6522,24 @@ mod tests {
         assert_eq!(blast(2.5), 0.0);
     }
 
-    /// A METEOR that hits where its shooter saw the victim does the damage of
-    /// that spot, not of where the victim is by now (nothing at all).
+    /// A blast is measured against where the victims are now, whatever the
+    /// shooter's ping (native never rewinds anyone).
     #[test]
-    fn splash_damage_is_worked_out_where_it_hit() {
+    fn a_blast_counts_where_the_victim_is_now() {
         let (mut g, me, them, t0) = two_in_the_area();
         g.set_match(super::super::combat::LEVEL_GAUSS);
         g.teams.insert(me, 0);
         g.teams.insert(them, 1);
-        g.history.clear();
         for k in 0..=25 {
             // 10 m/s away along x.
             g.observe_physics_at(them, &body(1, [44_100 + 100 * k, 1_870, -25_300]), t0 + Duration::from_millis(10 * k as u64));
         }
-        g.set_ping(me, Duration::from_millis(150));
-        let v = g.on_message(me, ACTIVATE_EXPLOSION, &explosion([44.1, 1.6, -25.3]), t0 + Duration::from_millis(250));
-        assert!(v.iter().any(|o| o.ty == HEALTH_BROADCAST), "{v:?}");
-        let lost = FULL_HEALTH - g.lives[&them].health;
-        assert!(lost >= 39.9, "right on them on the shooter's screen: {lost}");
+        let mut lost = |x: f32| {
+            g.on_message(me, ACTIVATE_EXPLOSION, &explosion([x, 1.6, -25.3]), t0 + Duration::from_millis(250));
+            FULL_HEALTH - g.lives.get(&them).map_or(FULL_HEALTH, |l| l.health)
+        };
+        assert_eq!(lost(44.1), 0.0, "they have left there");
+        assert!(lost(46.6) >= 39.9, "and are here");
     }
 
     /// The shield (native Fission, 2026-11-16): a full-charge COMET head hit
@@ -6232,6 +6708,32 @@ mod tests {
         assert_eq!(v, vec![out(To::Others, AUTO_TARGET_FIRE, &[1, 2, 3])]);
     }
 
+    /// One server frame: what is due, then the regeneration (`send_health`).
+    fn frame(g: &mut Gear, now: Instant) -> Vec<(SocketAddr, Out)> {
+        let mut v = g.due(now);
+        let changed = v.iter().any(|(_, o)| o.ty == HEALTH_BROADCAST);
+        v.extend(g.regen_frame(now, changed));
+        v
+    }
+
+    /// Native's: one player a frame, the lowest slot first, and nobody in a
+    /// frame that changed someone's health.
+    #[test]
+    fn one_player_regenerates_at_a_time() {
+        let (mut g, me, them, _) = two_in_the_area();
+        g.hurt(me, 50.0, 4, [0.0; 3], [1; 8], None);
+        g.hurt(them, 50.0, 4, [0.0; 3], [1; 8], None);
+        let t = Instant::now() + REGEN_DELAY + Duration::from_secs(1);
+        let at = |k: u32| t + frame_dt() * k;
+        assert!(g.regen_frame(at(0), true).is_none(), "someone was hit this frame");
+        let order: Vec<SocketAddr> = (1..400).filter_map(|k| g.regen_frame(at(k), false)).map(|(a, _)| a).collect();
+        let swaps = order.windows(2).filter(|w| w[0] != w[1]).count();
+        assert_eq!((swaps, order[0], order[order.len() - 1]), (1, me, them), "one after the other");
+        assert!(g.lives[&me].full() && g.lives[&them].full());
+        // 50 of 112 at 112 a 1.5 s: 81 frames each and the one that ends it.
+        assert!((160..=166).contains(&order.len()), "{}", order.len());
+    }
+
     #[test]
     fn health_regenerates_after_a_pause() {
         let mut g = Gear::new();
@@ -6240,11 +6742,11 @@ mod tests {
         g.on_message(me, HEAL_BUBBLE_PARAMS, &unhex("8ec21d00d315993f41e35b49673283b9f234d5099974113f00000000000080bf0000803f0000404000004040000020418401404100000000"), t0);
         g.hurt(me, 50.0, HURT_EXPLOSION, [0.0; 3], MARK_ROCKET, None);
         let t = Instant::now();
-        assert!(g.due(t + Duration::from_secs(5)).iter().all(|(_, o)| o.ty != HEALTH_BROADCAST), "too early");
-        assert!(g.due(t + Duration::from_millis(11_400)).iter().all(|(_, o)| o.ty != HEALTH_BROADCAST), "native: 11.5 s");
+        assert!(frame(&mut g, t + Duration::from_secs(5)).iter().all(|(_, o)| o.ty != HEALTH_BROADCAST), "too early");
+        assert!(frame(&mut g, t + Duration::from_millis(11_400)).iter().all(|(_, o)| o.ty != HEALTH_BROADCAST), "native: 11.5 s");
         // Native (lobby 2026-12-08): the last hit kept, its kind + 8, a
         // broadcast each frame, 112 in 1.5 s.
-        let first = g.due(t + Duration::from_millis(11_510));
+        let first = frame(&mut g, t + Duration::from_millis(11_510));
         let hb = &first.iter().find(|(_, o)| o.ty == HEALTH_BROADCAST).expect("regen").1;
         assert_eq!(&hb.body[20..24], &(HURT_EXPLOSION + 8).to_le_bytes());
         assert_eq!(&hb.body[28..32], &[0; 4]);
@@ -6252,7 +6754,7 @@ mod tests {
         let mut last = Vec::new();
         let mut ticks = 1;
         for k in 1..400 {
-            last = g.due(t + Duration::from_millis(11_510 + 10 * k));
+            last = frame(&mut g, t + Duration::from_millis(11_510 + 10 * k));
             if last.iter().any(|(_, o)| o.ty == HEALTH_BROADCAST) {
                 ticks += 1;
             }
@@ -6265,7 +6767,7 @@ mod tests {
         let hb = &last.iter().find(|(_, o)| o.ty == HEALTH_BROADCAST).expect("full").1;
         assert_eq!(&hb.body[12..16], &112f32.to_le_bytes());
         assert_eq!(&hb.body[20..24], &HURT_EXPLOSION.to_le_bytes());
-        assert!(g.due(t + Duration::from_secs(30)).iter().all(|(_, o)| o.ty != HEALTH_BROADCAST), "stops at full");
+        assert!(frame(&mut g, t + Duration::from_secs(30)).iter().all(|(_, o)| o.ty != HEALTH_BROADCAST), "stops at full");
     }
 
     /// A rejoined player (generation 1): the regen broadcasts carry the
@@ -6277,46 +6779,31 @@ mod tests {
         g.gens.insert(them, 1);
         g.hurt(them, 50.0, HURT_EXPLOSION, [0.0; 3], MARK_ROCKET, None);
         let t = Instant::now();
-        let v = g.due(t + Duration::from_millis(12_500));
+        let v = frame(&mut g, t + Duration::from_millis(12_500));
         let hb = &v.iter().find(|(w, o)| *w == them && o.ty == HEALTH_BROADCAST).expect("regen").1;
         assert_eq!(&hb.body[8..12], &0x1_0001u32.to_le_bytes());
     }
 
     /// In a match the dead player's own game says when they respawn (native
     /// Dyson: its ask 6.7 s after the kill, passed on at once); the server
-    /// brings them back itself only if no ask ever comes.
+    /// never brings anyone back itself.
     #[test]
     fn a_match_respawns_when_the_player_s_game_asks() {
         let (mut g, _, them, t0) = two_in_the_area();
         g.set_match(super::super::combat::LEVEL_GAUSS);
         let life = g.lives.entry(them).or_default();
         life.dead = true;
-        life.died_at = Some(t0);
         let respawns = |v: &[(SocketAddr, Out)]| v.iter().filter(|(_, o)| o.ty == PLAYER_RESPAWN).count();
         assert_eq!(respawns(&g.due(t0 + Duration::from_secs(7))), 0, "not where they died, before their game's own respawn");
         assert!(!g.alive(them));
         let v = g.on_message(them, PLAYER_RESPAWN, &unhex("8ec21d00d315993f0100000000000000"), t0 + Duration::from_secs(9));
         assert_eq!(v[0].ty, PLAYER_RESPAWN);
         assert!(g.alive(them));
-        // A game that never asks is brought back after `MATCH_RESPAWN`.
-        let life = g.lives.entry(them).or_default();
-        life.dead = true;
-        life.died_at = Some(t0);
-        assert_eq!(respawns(&g.due(t0 + MATCH_RESPAWN + Duration::from_millis(100))), 1);
-    }
-
-    /// In a match the server respawns the dead; a lagging client's own late
-    /// ask, once it is alive again, is not sent out as a second respawn.
-    #[test]
-    fn a_late_respawn_ask_from_a_live_player_is_dropped() {
-        let (mut g, _, them, t0) = two_in_the_area();
-        g.set_match(super::super::combat::LEVEL_GAUSS);
-        let ask = unhex("8ec21d00d315993f0100000000000000");
-        assert!(g.on_message(them, PLAYER_RESPAWN, &ask, t0).is_empty());
+        // One who asks while alive is respawned anyway; one whose game never
+        // asks stays dead.
+        assert_eq!(g.on_message(them, PLAYER_RESPAWN, &unhex("8ec21d00d315993f0100000000000000"), t0).iter().filter(|o| o.ty == PLAYER_RESPAWN).count(), 1);
         g.lives.entry(them).or_default().dead = true;
-        let v = g.on_message(them, PLAYER_RESPAWN, &ask, t0);
-        assert_eq!(v[0].ty, PLAYER_RESPAWN, "dead: taken");
-        assert!(g.on_message(them, PLAYER_RESPAWN, &ask, t0).is_empty(), "then a repeat is not");
+        assert_eq!(respawns(&g.due(t0 + Duration::from_secs(60))), 0);
     }
 
     #[test]

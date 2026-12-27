@@ -3,6 +3,176 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.9.5 (2026-12-27)
+
+### Fixed
+- Arena: a headbutt no longer counts as a new shot. A disc thrown from outside the
+  bubble and headbutted in is worth 3, also when a teammate headbutts it. The server
+  now scores by where the disc was last in a hand, which every game sends along, as
+  the game's own server does.
+- A changed jersey number is saved. The server read the wrong part of the game's
+  message, which always says 1, so a new number was not noticed, and could be stored
+  as 1. Replays show the right number too. (Issue 9)
+
+## 0.9.4 (2026-12-27)
+
+### Fixed
+- CIRCUIT BREAKER no longer stuns the player who used it. 0.9.1 made it do so by
+  mistake; it stuns enemies and training dummies only.
+
+## 0.9.3 (2026-12-27)
+
+### Fixed
+- Eight of the lobby's thirteen training dummies walk a round, and the server had
+  them standing still: blasts, STUN FIELDs, DOT FIELDs and ARC MINEs hit the spot
+  they started from, up to 12 m off. The server now has them where the game does.
+- The lobby's walls stop blasts and stuns there, as in the game. They did not.
+- After REMATCH (or a restart) in a private Combat match the podium's button stayed
+  on PAUSE. It is TEAM READY again.
+- SERIES-10 ONLY also sets the game's own standard body rule, as EchoCombat's server
+  does. Games without EchoCombat's own swap follow it from the next time a body is
+  put on.
+
+## 0.9.2 (2026-12-27)
+
+### Fixed
+- The first grab of every lobby prop and disc, and of the disc in each arena match,
+  was refused, so it took two. In between, the prop was in the player's hand in their
+  own game and still in its place on the server: it stuttered, and showed twice.
+- Lobby discs and props no longer go through the panes and grids over the lobby's
+  openings, the doors to the combat room, or its barriers while they are up. The
+  server did not have those surfaces.
+- The stock lobby's walls on the server came from a changed lobby: pieces of wall
+  were missing, and there were walls where the game has none. They are the
+  game's own now.
+- An ordnance could recharge early: the refund of an earlier one (changed at a
+  station, an ARC MINE put back, or thrown by whoever had the slot before) still
+  came and counted for the new one. There is one timer per player now, as in the game.
+- Blasts and STUN FIELDs hit the training dummies where they stand. Most were up to
+  2.7 m off on the server, each only two or three points; they are the game's own
+  16 body parts now, in the lobby and the war rooms. A STUN FIELD needs the body or
+  head and grows as the game's does, a METEOR does its damage by the part it hits,
+  and a dummy already stunned is not stunned again.
+- A spectator whose game sends no equipment waited 45 s for the players' and the
+  disc's places. They come once the match has loaded.
+
+## 0.9.1 (2026-12-27)
+
+The server's networking now follows the game's own server throughout: what it
+sends, when, and who decides what. Kept as ours: ping on the scoreboard, the
+added announcer lines, rewards, saved stats and teams after a rejoin, 8v8, and
+the EchoCombat parts of Combat.
+
+### Fixed
+- Lag, a disc that was not where it looked, and players, discs and props that
+  jumped. The server's times were stamped from the computer's uptime, up to 65 ms
+  off on a machine that had been on for days, and its own disc and props ran 60 s
+  ahead, so games drew them up to 3 s further along than they were. Both now carry
+  the exact time of the frame they go out in.
+- Nothing goes out between server frames any more, and all of one frame's updates
+  go out together. Games drop an update that arrives late, so some were lost.
+- Combat: the payload leans with its track again, up and down the ramps, as on the game's own
+  server (as much as 48 degrees on Gauss). It stayed level and went into the slopes.
+- Lobby props and discs, in the Christmas lobby too, drift on after a slow touch of a
+  wall, as they do on the game's own server. They stopped dead at the first touch
+  under 0.2 m/s; now they come to rest at 0.03 m/s.
+- Lost voice: from about 20 s into talking, every speaker's packets were renumbered
+  wrongly. They now go on byte for byte as they came.
+- Grabs: who gets the disc, a prop or a throw is decided by the game's own rule. A
+  grab counts only if the player had seen the disc since its holder got it. The
+  server no longer takes the disc from a player who is silent for a second.
+- The ping that games use to place other players and the disc is worked out as the
+  game's own server does it.
+- A goal that the goalie grabbed in time, by their own game, does not count
+  (goalie ping advantage).
+- The disc stays where it went into the goal, and is free to grab after a round,
+  until the launch count brings it back.
+- Stuns on training dummies: all 13 in the lobby can be stunned and damaged by
+  ordnance (the server knew three and always named the same one), as can each war
+  room dummy. A dummy that one player punches is stunned for everyone.
+- A STUN FIELD or CIRCUIT BREAKER stuns the player who used it too, if they are in it.
+- CIRCUIT BREAKER goes off where it was placed (it followed its user), and stuns
+  training dummies.
+- An ARC MINE stuns the nearest player, and the stun then passes on to their
+  nearest teammate within 4 m. It stunned everyone near it and set off other mines.
+- An explosion no longer stuns a player who is already stunned or down.
+- Reliable messages are sent again after two round trips, 60 ms at most.
+- State changes (doors, scores, stands, checkpoints) are sent until each player
+  confirms them. In Combat they went out once, and a lost one stayed wrong.
+- COMET shots blew up as a METEOR (2.25 m and 40 damage, where a full charge is about
+  1.2 m and 21) for everyone but the player in the server's first slot.
+- Combat explosions hit players where they are now, not where they were earlier.
+- Arena: rounds, goals, overtime and pauses take exactly as long as on the game's own
+  server, and a public match takes nobody new once 1:45 is left.
+- Messages the game's own server passes on and this one dropped are passed on:
+  timed effects on a player, ended stuns, tethers and sockets.
+
+### Removed
+- "Faster player updates (experimental)" in the launcher. `--relay-hold-us` is still
+  accepted and does nothing.
+
+## 0.9.0 (2026-12-27)
+
+### Changed
+- Public arena teams have four players at most, spectators who switch in
+  included. It was five, which allowed a 5v4. Private matches and Combat keep
+  five, and a host who allows 8v8 keeps eight.
+- The seat of a player who leaves or drops out of a public match is kept for them
+  for 60 seconds: nobody can switch onto it, and they get their team back. Not
+  for a kicked player, and the backend can still send someone for the seat.
+
+### Fixed
+- A player who came back before their old connection timed out could find their
+  own team full. The old connection now goes at once.
+- No more 5v4 after a player loses their connection to the backend but keeps
+  playing. The backend gave their seat to someone else a minute later. The
+  server now tells it that such a player is still in the match, so the seat
+  stays theirs. With a backend that doesn't know this yet, the player it lost
+  leaves when someone else is sent for the seat of a full public match.
+
+## 0.8.9 (2026-12-26)
+
+### Fixed
+- PULSAR can be vented in the social lobby. The server gave the lobby's PULSARs
+  names the game doesn't know, so the gun ignored its own vent and overheat.
+- NOVA no longer overheats from a single shot. The server added heat for each of
+  its nine bullets, so one pull filled the meter; native adds 13% a pull.
+
+## 0.8.8 (2026-12-26)
+
+### Added
+- Launcher: "Beta" next to "Auto-update" gets the newest build of the beta branch
+  instead of the newest release. Off by default. Turned off again, the launcher
+  goes back to the newest release.
+
+### Changed
+- The server sends only what changed in a player's, the disc's or a prop's state
+  since it last sent it, as the game's own server does, instead of all of it
+  every time. Replaying recorded matches, that took 59% less traffic in an arena
+  match and 22% to 53% less in Combat. When a packet is lost and a player's game
+  says it could not use the next change, that one goes whole again.
+  `--whole-updates` (or `whole-updates on` while running) sends everything whole
+  as before.
+- The "player left" log line has `told_us`: updates that player's game could not
+  use because a packet to them was lost.
+- The log says when a gun is vented by hand or overheats, and when the payload
+  stops and who was at it, to track down PULSAR not venting and payload stutter.
+- "Faster player updates" is off by default again, and off for every host who
+  had it on: other players' movement and the disc go out with the server frame
+  only, as on the game's own server. It sent about 40% more packets, some of
+  them between frames. The launcher still has it, marked experimental. On the
+  command line, `--drive event` alone no longer does it: `--relay-hold-us` now
+  defaults to 0.
+
+### Fixed
+- Players with a ping over about 60 ms no longer get reliable messages (stuns,
+  grabs, health) two or three times over when nothing was lost. 0.8.7 did that:
+  resends went up more than tenfold for them. A lost message is now sent again
+  as soon as its answer is overdue, still sooner than before 0.8.7.
+- A player whose game or wifi stalls no longer gets everything unanswered again
+  every few milliseconds. Each further resend waits twice as long, up to a
+  quarter of a second.
+
 ## 0.8.7 (2026-12-26)
 
 The rules below now follow the game's own server, read from its code.

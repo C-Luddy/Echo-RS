@@ -498,6 +498,15 @@ fn set_bit(d: &mut [u8], i: usize, v: bool) {
     }
 }
 
+pub fn held(r: &Record) -> bool {
+    bit(r, HELD)
+}
+
+/// Where the object is (m).
+pub fn place(r: &Record) -> [f32; 3] {
+    position(r).map(|v| v as f32)
+}
+
 pub fn entry_of(r: &Record) -> u8 {
     (0..ENTRY_BITS).fold(0, |v, k| v | u8::from(bit(r, ENTRY_BIT + k)) << k)
 }
@@ -798,8 +807,7 @@ impl Entry {
         }
         let Some((mut b, at)) = self.sim else { return };
         b.fly(walls, shape, now.saturating_duration_since(at).as_secs_f32());
-        // Out through a gap in the lobby's collision (a window, a doorway's
-        // barrier the server has no shape for): it would fly on for ever.
+        // Out through a gap in the lobby's collision: it would fly on for ever.
         if walls.is_some_and(|w| !w.contains(b.p)) {
             tracing::debug!(entry = entry_of(&self.record), at = ?b.p, "lobby object left the lobby: back where it started");
             self.go_home(now);
@@ -843,7 +851,6 @@ pub struct Props {
     /// Lobby replicated vars set since the server started (sent on top of
     /// the captured full state), and whether one changed since last sent.
     vars: Vec<(u64, u64)>,
-    vars_changed: bool,
     qc: QuarterCourt,
     /// Who the quarter-court disc was last granted to.
     qc_holder: Option<SocketAddr>,
@@ -861,6 +868,9 @@ pub struct Props {
     /// The shared objects fly in the christmas lobby (`set_room`; none: this
     /// server has only the stock one).
     room: Option<bool>,
+    /// The combat room's barriers that are up: a bit each, in the order of
+    /// `LOBBY_BARRIER_VARS`.
+    barriers: u16,
 }
 
 /// What the objects of one [`Props`] bounce off: its own lobby's surfaces, or
@@ -955,7 +965,7 @@ impl Props {
         let sat = sets.iter().filter(|s| s.id == FURY_SET).flat_map(|s| &s.entries).find(|e| entry_of(&e.record) == super::xmas::SAT);
         let rot = sat.map_or([0.0, 0.0, 0.0, 1.0], |e| rotation(&e.record));
         let xmas = xmas.then(|| Xmas { sat: super::xmas::CubeSat::new(now, rot), sat_taken: false, timers: super::xmas::Timers::new(now), events: Vec::new() });
-        let mut p = Self { sets, pilot: None, flight: None, vars: Vec::new(), vars_changed: false, qc: QuarterCourt::default(), qc_holder: None, fury, fury_ctl, xmas, bullets: Vec::new(), back: Vec::new(), knocked: None, lent: None, room: None };
+        let mut p = Self { sets, pilot: None, flight: None, vars: Vec::new(), qc: QuarterCourt::default(), qc_holder: None, fury, fury_ctl, xmas, bullets: Vec::new(), back: Vec::new(), knocked: None, lent: None, room: None, barriers: (1 << LOBBY_BARRIER_VARS.len()) - 1 };
         if let Some(e) = p.xmas.is_some().then(|| p.entry_mut(super::xmas::SAT_SNOWBALL)).flatten() {
             e.broken = true;
             p.snowball_vars(super::xmas::SAT_SNOWBALL, true);
@@ -990,12 +1000,12 @@ impl Props {
 
     /// What these objects bounce off.
     fn walls(&self) -> Option<&'static Walls> {
-        if self.xmas.is_some() { Some(super::walls::christmas()) } else { super::walls::solid(super::msg::LEVEL_SOCIAL) }
+        Some(super::walls::lobby(self.xmas.is_some(), self.barriers))
     }
 
     fn rooms(&self) -> Rooms {
         let own = self.walls();
-        Rooms { own, shared: if self.room == Some(true) { Some(super::walls::christmas()) } else { own } }
+        Rooms { own, shared: if self.room == Some(true) { Some(super::walls::lobby(true, self.barriers)) } else { own } }
     }
 
     /// Whether everyone here is in the christmas lobby: the objects shared
@@ -1035,7 +1045,7 @@ impl Props {
     /// when they do.
     fn follow_other_room(&mut self) {
         let Some(christmas) = self.room else { return };
-        let other = if christmas { self.walls() } else { Some(super::walls::christmas()) };
+        let other = if christmas { self.walls() } else { Some(super::walls::lobby(true, self.barriers)) };
         let Some(other) = other else { return };
         let own = self.xmas.is_some();
         for s in &mut self.sets {
@@ -1491,13 +1501,14 @@ impl Props {
             Some(e) => e.1 = v,
             None => self.vars.push((h, v)),
         }
-        self.vars_changed = true;
     }
 
     /// The combat room's barriers that are down now (net handles).
     pub fn set_barriers_down(&mut self, down: &[u16]) {
-        for (h, var) in LOBBY_BARRIER_VARS {
+        self.barriers = 0;
+        for (i, (h, var)) in LOBBY_BARRIER_VARS.into_iter().enumerate() {
             let up = !down.contains(&h);
+            self.barriers |= u16::from(up) << i;
             // Untouched barriers stay as the baseline has them (up).
             if up && !self.vars.iter().any(|e| e.0 == var) {
                 continue;
@@ -1560,9 +1571,8 @@ impl Props {
 
     /// The lobby vars this server changed, and whether any changed since
     /// the last call.
-    pub fn vars(&mut self) -> (&[(u64, u64)], bool) {
-        let changed = std::mem::take(&mut self.vars_changed);
-        (&self.vars, changed)
+    pub fn vars(&self) -> &[(u64, u64)] {
+        &self.vars
     }
 
     /// The Fury or a released object is moving.
@@ -1891,7 +1901,7 @@ impl Props {
     /// The objects no client owns, moving or not, one message a set: `(mailbox
     /// key, body)`. As native, however many they are: the christmas lobby's
     /// 36 are over a packet, and go as two (`transport::packetize`).
-    pub fn broadcast(&mut self, frame: u64, stamp: u32) -> Vec<(u64, Vec<u8>)> {
+    pub fn broadcast(&mut self, frame: u64, stamp: u64) -> Vec<(u64, Vec<u8>)> {
         let lent = self.lent.map(|l| l.0);
         self.sets
             .iter()
@@ -1904,8 +1914,7 @@ impl Props {
                 let mut head = [0u8; 16];
                 head[..4].copy_from_slice(&[0xff; 4]);
                 head[4..8].copy_from_slice(&s.id.to_le_bytes());
-                // The high word stays 0, as the clients' own stamps have it.
-                head[8..12].copy_from_slice(&stamp.to_le_bytes());
+                head[8..16].copy_from_slice(&stamp.to_le_bytes());
                 Some((s.key_base + (frame % 180) * 0x11, message_of(&head, &mine)))
             })
             .collect()
@@ -1920,6 +1929,71 @@ mod tests {
     thread_local! {
         /// Leaves `part` out: what the server did before it.
         pub static NO_PART: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Objects native's server flew itself (`tools/prop_flights.py <msgs.csv> <out> <0 stock, 1 christmas>`), flown by
+    /// ours from the same states: second by second, and to where they rest.
+    /// `FLIGHTS=<file,file..> cargo test replay_flights -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn replay_flights() {
+        let (stock, xmas) = (Props::new(), Props::christmas());
+        for f in std::env::var("FLIGHTS").expect("FLIGHTS").split(',') {
+            let text = std::fs::read_to_string(f).expect("file");
+            for seg in text.split("S ").skip(1) {
+                let mut l = seg.lines();
+                let h: Vec<&str> = l.next().expect("head").split(' ').collect();
+                let christmas = h[0] == "1";
+                let set = u32::from_str_radix(h[1], 16).expect("set").swap_bytes();
+                let entry: u8 = h[2].parse().expect("entry");
+                let track: Vec<(f64, Record)> = l
+                    .map(|x| {
+                        let (t, r) = x.split_once(' ').expect("row");
+                        (t.parse().expect("t"), unhex(r).try_into().expect("record"))
+                    })
+                    .collect();
+                let walls = if christmas { &xmas } else { &stock }.rooms().of(set, entry);
+                let shape = body::shape(christmas, set, entry);
+                let off = |b: &Body, r: &Record| len(std::array::from_fn(|k| b.p[k] - position(r)[k] as f32));
+                let fly = |b: &mut Body, dt: f64| (0..(dt * 120.0).round() as u32).for_each(|_| b.fly(walls, shape, 1.0 / 120.0));
+                let (mut near, mut err, mut ours_still, mut native_still) = (0, Vec::new(), 0, 0);
+                for w in track.windows(5).filter(|w| w[4].0 - w[0].0 < 1.2) {
+                    let mut b = body_of(&w[0].1);
+                    fly(&mut b, w[4].0 - w[0].0);
+                    let (o, n) = (len(b.v), len(velocity(&w[4].1).map(|x| x as f32)));
+                    err.push(off(&b, &w[4].1));
+                    near += u32::from(off(&b, &w[4].1) < 0.05);
+                    ours_still += u32::from(o == 0.0 && n > 0.03);
+                    native_still += u32::from(n == 0.0 && o > 0.0);
+                }
+                err.sort_by(f32::total_cmp);
+                let mut b = body_of(&track[0].1);
+                let (mut t, mut rest) = (track[0].0, None);
+                let mut far = None;
+                for (at, r) in &track {
+                    fly(&mut b, at - t);
+                    t = *at;
+                    if off(&b, r) > 0.3 && far.is_none() {
+                        far = Some(t);
+                    }
+                    if !b.moving() && rest.is_none() {
+                        rest = Some(t);
+                    }
+                }
+                let (end, last) = track.last().expect("last");
+                let nrest = track.iter().find(|(_, r)| bit(r, ASLEEP) || velocity(r) == [0.0; 3]).map(|x| x.0);
+                println!(
+                    "{christmas} {set:08x}/{entry} {end:.1}s v0 {:.2} | 1 s on: {near}/{} within 5 cm, median {:.3} worst {:.2}, ours still {ours_still}, native still {native_still} | whole: 0.3 m off at {far:?}, end off {:.2}, rest ours {rest:?} native {nrest:?} asleep {} | depth {:.3}",
+                    len(velocity(&track[0].1).map(|x| x as f32)),
+                    err.len(),
+                    err.get(err.len() / 2).unwrap_or(&0.0),
+                    err.last().unwrap_or(&0.0),
+                    off(&b, last),
+                    bit(last, ASLEEP),
+                    body_of(last).depth(walls, shape),
+                );
+            }
+        }
     }
 
     /// The ship flown and turned against every loose object of its set, as a
@@ -2195,9 +2269,9 @@ mod tests {
         assert!(n[0] > 0.9, "{n:?}");
         let still = position(&r);
         assert!((0..3).all(|k| (still[k] - home[k]).abs() < 1e-3), "{still:?}");
-        assert!(p.vars().0.is_empty());
+        assert!(p.vars().is_empty());
         p.on_event(addr(), FURY_ENGINE_ON, 0);
-        assert_eq!(p.vars(), (&[(VAR_FURY_ENGINE, 1)][..], true));
+        assert_eq!(p.vars(), &[(VAR_FURY_ENGINE, 1)][..]);
         for _ in 0..(8 * 120) {
             now += tick;
             p.step(now);
@@ -2212,7 +2286,7 @@ mod tests {
         assert_eq!(records(&p.broadcast(0, 0)[0].1).iter().filter(|r| entry_of(r) == FURY).count(), 1);
         // Trigger and controller let go: the engine var drops, the ship coasts on.
         p.on_event(addr(), FURY_ENGINE_OFF, 0);
-        assert_eq!(p.vars(), (&[(VAR_FURY_ENGINE, 0)][..], true));
+        assert_eq!(p.vars(), &[(VAR_FURY_ENGINE, 0)][..]);
         set_bit(&mut c, HELD, false);
         p.observe(addr(), &message(&c));
         let speed = |p: &Props| p.flight.as_ref().map_or(0.0, |f| f.vel.iter().map(|x| x * x).sum::<f64>().sqrt());
@@ -2241,11 +2315,10 @@ mod tests {
         let mut p = Props::new();
         let who: SocketAddr = "1.2.3.4:5".parse().expect("addr");
         p.on_grant(who, 7, 0xd33d_44b7, 1, 1);
-        assert_eq!(p.vars(), (&[(0xd279_7da9_9ab3_17a5, 1)][..], true));
+        assert_eq!(p.vars(), &[(0xd279_7da9_9ab3_17a5, 1)][..]);
         p.on_grant(who, 7, 0xd33d_44b7, 1, 1);
-        assert!(!p.vars().1);
         p.on_grant(who, 7, 0xb1c7_5c04, 3, 1);
-        assert_eq!(p.vars().0.len(), 1);
+        assert_eq!(p.vars().len(), 1);
     }
 
     // Every combat-room barrier breaks out of sight, not only the three a capture saw.
@@ -2268,13 +2341,13 @@ mod tests {
         let a: SocketAddr = "1.2.3.4:5".parse().expect("addr");
         let b: SocketAddr = "1.2.3.4:6".parse().expect("addr");
         p.on_grant(a, 0x0002_0001, QC_SET, 0, 1);
-        assert!(p.vars().0.contains(&(VAR_QC_HOLDER, 0x0002_0001)));
+        assert!(p.vars().contains(&(VAR_QC_HOLDER, 0x0002_0001)));
         p.on_grant(b, 5, QC_SET, 0, 1);
-        assert!(p.vars().0.contains(&(VAR_QC_HOLDER, 5)));
+        assert!(p.vars().contains(&(VAR_QC_HOLDER, 5)));
         p.forget(a);
-        assert!(p.vars().0.contains(&(VAR_QC_HOLDER, 5)));
+        assert!(p.vars().contains(&(VAR_QC_HOLDER, 5)));
         p.forget(b);
-        assert!(p.vars().0.contains(&(VAR_QC_HOLDER, 0xffff_ffff)));
+        assert!(p.vars().contains(&(VAR_QC_HOLDER, 0xffff_ffff)));
     }
 
     // Moves of the disc from the native recording (two samples each).
@@ -2353,7 +2426,7 @@ mod tests {
         assert!((g.speed - 12.3).abs() < 0.1, "{}", g.speed);
         // Native reported 7.41 m.
         assert!((g.distance - 7.4).abs() < 0.2, "{}", g.distance);
-        assert!(p.vars().0.contains(&(super::super::msg::VAR_GAME_STATE, LOBBY_ST_GOAL)));
+        assert!(p.vars().contains(&(super::super::msg::VAR_GAME_STATE, LOBBY_ST_GOAL)));
         // Through again during the goal: nothing.
         p.observe(who, &qc_record([-53.543, 1.444, -30.648], false));
         p.observe(who, &qc_record([-53.571, 1.396, -30.916], false));
@@ -2362,7 +2435,7 @@ mod tests {
         assert!(!p.take_round_start());
         p.step(Instant::now() + QC_GOAL_HOLD);
         assert!(p.take_round_start());
-        assert!(p.vars().0.contains(&(super::super::msg::VAR_GAME_STATE, super::super::msg::ST_PLAYING)));
+        assert!(p.vars().contains(&(super::super::msg::VAR_GAME_STATE, super::super::msg::ST_PLAYING)));
     }
 
     #[test]
@@ -2412,18 +2485,54 @@ mod tests {
     fn lobby_reflexes_and_barrier_vars_follow_native() {
         let mut p = Props::new();
         p.set_barriers_down(&[]);
-        assert!(p.vars().0.is_empty());
+        assert!(p.vars().is_empty());
         p.on_event(addr(), 0xfbc0_427a_c211_919e, 0xb7);
-        assert_eq!(p.vars(), (&[(0xab54_4d4b_2113_0c68, 0)][..], true));
+        assert_eq!(p.vars(), &[(0xab54_4d4b_2113_0c68, 0)][..]);
         // The same event on another handle is another area's var.
         p.on_event(addr(), 0xfbc0_427a_c211_919f, 0xa8);
-        assert!(p.vars().0.contains(&(0xec48_aa3f_f874_8bae, 0x3f80_0000)));
+        assert!(p.vars().contains(&(0xec48_aa3f_f874_8bae, 0x3f80_0000)));
         p.set_barriers_down(&[65]);
-        assert!(p.vars().0.contains(&(0x6a2a_ca43_5523_d9d2, 0)));
+        assert!(p.vars().contains(&(0x6a2a_ca43_5523_d9d2, 0)));
         p.set_barriers_down(&[]);
-        let (v, changed) = p.vars();
-        assert!(changed && v.contains(&(0x6a2a_ca43_5523_d9d2, 1)));
+        let v = p.vars();
+        assert!(v.contains(&(0x6a2a_ca43_5523_d9d2, 1)));
         assert!(!v.iter().any(|e| e.0 == 0x7452_cb20_8066_2e3a));
+    }
+
+    /// The panes over the lobby's openings (collision its actors carry), where
+    /// native's discs turn: (48.88 s and 28.54 s of native-match-20261116,
+    /// 276.44 s, the native server's own, of netrec-info-20261118). In both
+    /// lobbies, and the doors to the combat room. One of its barriers, while
+    /// it is up.
+    #[test]
+    fn nothing_thrown_gets_through_a_pane_or_a_barrier_that_is_up() {
+        let crosses = |w: &Walls, at: [f32; 3], v: [f32; 3]| {
+            let mut b = Body { p: std::array::from_fn(|k| at[k] - v[k] * 0.08), v, q: [0.0, 0.0, 0.0, 1.0], w: [0.0; 3] };
+            let way = |p: [f32; 3]| (0..3).map(|k| (p[k] - at[k]) * v[k]).sum::<f32>();
+            (0..60).any(|_| {
+                b.fly(Some(w), body::disc(), 1.0 / 120.0);
+                way(b.p) > 0.45 * v.iter().map(|x| x * x).sum::<f32>().sqrt()
+            })
+        };
+        let panes = [
+            ([-9.22, 7.15, -4.88], [6.7, -3.5, 4.8]),
+            ([-33.25, 1.5, -18.02], [-8.2, -0.4, -3.7]),
+            ([-34.22, 0.75, -16.85], [4.0, 0.3, 4.9]),
+            ([6.25, 1.5, -20.3], [9.0, 0.0, 0.0]),
+            ([20.76, 1.5, 4.57], [4.5, 0.0, -7.8]),
+        ];
+        for christmas in [false, true] {
+            let mut p = Props::season(christmas);
+            for (at, v) in panes {
+                assert!(!crosses(p.walls().unwrap(), at, v), "christmas {christmas}: through the pane at {at:?}");
+            }
+            let (at, v) = ([31.5013, 0.6076, -58.3365], [2.0, 0.0, -7.7]);
+            assert!(!crosses(p.walls().unwrap(), at, v), "up");
+            p.set_barriers_down(&[58]);
+            assert!(crosses(p.walls().unwrap(), at, v), "broken");
+            p.set_barriers_down(&[59]);
+            assert!(!crosses(p.walls().unwrap(), at, v), "back up");
+        }
     }
 
     /// Native's gear stations (netrec-20261208_043130_7844): slot 1 takes
@@ -2434,10 +2543,10 @@ mod tests {
         let mut p = Props::new();
         p.on_event(addr(), STATION_TAKEN_B, 0x5e);
         p.on_event(addr(), STATION_TAKEN_A, 0x5e);
-        let (v, _) = p.vars();
+        let v = p.vars();
         assert!(v.contains(&(0x6993_493e_5b62_fe78, 0)) && v.contains(&(0x09f9_757b_57a9_17d2, 0)), "{v:x?}");
         p.station_freed(16);
-        let (v, _) = p.vars();
+        let v = p.vars();
         assert!(v.contains(&(0x6993_493e_5b62_fe78, 0x3f80_0000)) && v.contains(&(0x09f9_757b_57a9_17d2, 0x3f80_0000)));
         // The recording's other handles, by the table.
         for (h, a, b) in [
@@ -2669,18 +2778,18 @@ mod tests {
         for n in [13u8, 18, 30, 33, 39] {
             let shape = body::shape(true, FURY_SET, n);
             let home = position(&at(&Props::christmas(), FURY_SET, n).record).map(|x| x as f32);
-            for (d, near) in christmas_only(home).into_iter().step_by(4) {
+            // Bouncing on, and slow enough at the surface to stop there.
+            for ((d, near), speed) in christmas_only(home).into_iter().step_by(4).flat_map(|x| [(x, 0.3), (x, 0.045)]) {
                 let mut p = Props::christmas();
                 let mut r = at(&p, FURY_SET, n).record;
                 set_bit(&mut r, ASLEEP, false);
-                // Slow enough at the surface to stop there.
                 set_position(&mut r, [0, 1, 2].map(|k| f64::from(home[k] + d[k] * (near - 0.45))));
-                set_velocity(&mut r, d.map(|x| f64::from(x) * 0.3));
+                set_velocity(&mut r, d.map(|x| f64::from(x) * speed));
                 p.observe(addr(), &message(&r));
                 p.forget(addr());
                 let (mut now, mut last) = (Instant::now(), body_of(&r).p);
-                for _ in 0..250 {
-                    now += Duration::from_millis(11);
+                for _ in 0..if speed < 0.1 { 600 } else { 250 } {
+                    now += Duration::from_millis(33);
                     p.step(now);
                     let b = body_of(&at(&p, FURY_SET, n).record);
                     assert!(!xmas.blocked(last, b.p, 0.0), "{n} through a surface: {b:?}");
@@ -2696,6 +2805,40 @@ mod tests {
         }
         println!("{rested} came to rest");
         assert!(rested > 5, "{rested}");
+    }
+
+    /// Every object of both lobbies set drifting, as native's do for minutes:
+    /// none ends up through a surface or left in one.
+    #[test]
+    fn a_long_drift_never_ends_in_a_wall() {
+        let (mut frames, mut inside, mut stuck) = (0u32, 0u32, Vec::new());
+        for christmas in [false, true] {
+            let mut p = Props::season(christmas);
+            let mut now = Instant::now();
+            for (i, e) in p.sets.iter_mut().flat_map(|s| &mut s.entries).enumerate() {
+                let (s, c) = (i as f32 * 2.4).sin_cos();
+                e.push([c * 1.5, 0.4 * (i % 3) as f32 - 0.4, s * 1.5], now);
+            }
+            let rooms = p.rooms();
+            for tick in 0..(60 * 60) {
+                now += Duration::from_micros(16_667);
+                p.step(now);
+                if tick % 30 != 0 {
+                    continue;
+                }
+                for (id, e) in p.sets.iter().flat_map(|s| s.entries.iter().map(|e| (s.id, e))) {
+                    let n = entry_of(&e.record);
+                    let deep = e.body().depth(rooms.of(id, n), body::shape(christmas, id, n));
+                    frames += 1;
+                    inside += u32::from(deep > 0.02);
+                    if tick >= 3570 && deep > 0.02 {
+                        stuck.push((christmas, id, n, deep));
+                    }
+                }
+            }
+        }
+        println!("{inside} of {frames} looks inside a surface");
+        assert!(stuck.is_empty() && inside * 200 < frames, "{inside} of {frames} inside, at the end {stuck:x?}");
     }
 
     /// Pushed part of the way into any christmas surface in a hand and let go
@@ -2800,7 +2943,7 @@ mod tests {
             p.observe(addr(), &message(&c));
             p.fury_event(addr(), FURY_ENGINE_ON);
             assert!(at(&p, FURY_SET, fury).owner.is_none());
-            assert!(p.vars().0.contains(&(var, 1)));
+            assert!(p.vars().contains(&(var, 1)));
             assert_eq!(p.take_back(), [(FURY_SET, u32::from(fury), 2), (FURY_SET, u32::from(fury), 4)]);
         }
     }
@@ -3016,7 +3159,7 @@ mod tests {
         let of = |b: &[(u64, Vec<u8>)]| records(&b[0].1).iter().map(entry_of).collect::<std::collections::BTreeSet<_>>().len();
         for i in 0..3 {
             let a = p.broadcast(i, 7);
-            assert_eq!(a[0].1[8..16], [7, 0, 0, 0, 0, 0, 0, 0], "a 32-bit stamp");
+            assert_eq!(a[0].1[8..16], [7, 0, 0, 0, 0, 0, 0, 0], "the frame's time");
             assert_eq!((of(&a), a[0].1.len()), (36, 1304));
         }
         let mut disc = shared.entry(0).unwrap().record;
@@ -3099,7 +3242,7 @@ mod tests {
         p.vars();
         let now = Instant::now();
         p.snowball_event(xmas::EV_SNOWBALL_DESTROYED[1], actor, now);
-        assert_eq!((var(&p, gone), p.vars().1), (Some(1), true));
+        assert_eq!(var(&p, gone), Some(1));
         let e = p.entry(n).unwrap();
         assert!(e.owner.is_none() && e.broken && e.sim.is_none());
         assert_eq!((generation_of(&e.record), velocity(&e.record)), (2, [0.0; 3]));
