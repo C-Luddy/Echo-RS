@@ -44,7 +44,7 @@ pub struct User {
     team: u8,
     team_slot: u16,
     platform: u64,
-    combat_body: bool,
+    pub combat_body: bool,
     /// Of the flags of his last pose ([`pose_flags`]) those that are asked about.
     act: u32,
 }
@@ -71,7 +71,7 @@ impl User {
         self.act & STUNNED != 0
     }
 
-    fn blocks(&self) -> bool {
+    pub fn blocks(&self) -> bool {
         self.act & BLOCKS != 0
     }
 }
@@ -229,6 +229,13 @@ pub fn steps() -> Vec<HostStep<Session>> {
         user_fact("isspectator", |s, c| Value::Flag(user(s, c).is_some_and(|u| u.spectates()))),
         user_fact("isremote", |s, c| Value::Flag(user(s, c).is_some())),
         user_fact("islocal", no),
+        user_fact("joining", no),
+        user_fact("ismoderator", |s, c| Value::Flag(user(s, c).is_some_and(|u| u.team == TEAM_MODERATOR))),
+        user_fact("bodytype", |s, c| {
+            Value::Symbol(user(s, c).map_or(Event::NOBODY, |u| if u.combat_body { symbol("combat") } else { symbol("arena") }))
+        }),
+        user_fact("loadoutnumber", |s, c| Value::Int(peer_of(s, c).and_then(|p| p.jersey).unwrap_or(0) as i32)),
+        user_fact("ping", |s, c| Value::Int(peer_of(s, c).and_then(|p| p.t.ping_us()).map_or(0, |us| ((us + 500) / 1000) as i32))),
         user_fact("isbot", |s, c| Value::Flag(user(s, c).is_some_and(|u| u.platform == PLATFORM_BOT))),
         user_fact("teamid", team),
         user_fact("teamidx", team),
@@ -412,6 +419,11 @@ fn user(s: &mut Session, c: &Call) -> Option<User> {
     player_input(s, c, 0)
 }
 
+fn peer_of<'s>(s: &'s mut Session, c: &Call) -> Option<&'s Peer> {
+    let slot = user(s, c)?.slot;
+    s.peers.get(s.slot_addr.get(slot)?.as_ref()?)
+}
+
 fn actor_of(user: Option<User>) -> Value {
     user.map_or(Value::Symbol(Event::NOBODY), |u| u.actor())
 }
@@ -442,8 +454,18 @@ fn side_of(s: &mut Session, c: &Call, k: usize, part: usize) -> Option<u8> {
 }
 
 fn username(s: &mut Session, c: &Call) -> Text {
-    let named = user(s, c).and_then(|u| s.scripts.state.players.names.get(u.slot).copied());
+    name_of(s, id_in(c.input(0)))
+}
+
+/// The name of the player with this user id.
+pub fn name_of(s: &mut Session, id: Option<u32>) -> Text {
+    let named = id.and_then(|id| user_by_id(s, id)).and_then(|u| s.scripts.state.players.names.get(u.slot).copied());
     named.unwrap_or_else(|| Text::new("[INVALID]"))
+}
+
+/// Everybody: players, spectators and bots.
+pub fn user_count(s: &mut Session) -> i32 {
+    users(s).users.iter().flatten().count() as i32
 }
 
 fn in_slot(s: &mut Session, slot: i32) -> Value {
@@ -473,16 +495,19 @@ fn actor_lookup(s: &mut Session, c: &Call) -> Value {
     Value::Flag(c.flag(1) || c.flag(2) && !bot || c.flag(3) && bot)
 }
 
+/// A player's statistic by its name, times in seconds; 0 if there is none like it.
+pub fn stat_value(peer: &Peer, name: u64) -> f32 {
+    if let Some(k) = STAT_NAMES.iter().position(|n| symbol(n) == name) {
+        let per_second = if k == Stat::PossessionTime as usize { frame_hz() as f32 } else { 1.0 };
+        return peer.stats.v.get(k).map_or(0.0, |v| *v as f32) / per_second;
+    }
+    COMBAT_TEAM_STATS.iter().find(|n| symbol(n) == name).map_or(0.0, |n| peer.cstats.get(n).0)
+}
+
 fn match_stat(s: &mut Session, c: &Call) -> Value {
     let name = c.symbol(0);
     let peer = player_input(s, c, 1).and_then(|u| s.peers.get(s.slot_addr.get(u.slot)?.as_ref()?));
-    let Some(peer) = peer else {
-        return Value::Int(0);
-    };
-    if let Some(k) = STAT_NAMES.iter().position(|n| symbol(n) == name) {
-        return Value::Int(peer.stats.v.get(k).map_or(0, |v| *v as i32));
-    }
-    Value::Int(COMBAT_TEAM_STATS.iter().find(|n| symbol(n) == name).map_or(0, |n| peer.cstats.get(n).0 as i32))
+    Value::Int(peer.map_or(0.0, |p| stat_value(p, name)) as i32)
 }
 
 /// How many are in the team, spectators and the like included.
@@ -817,6 +842,10 @@ pub(super) mod tests {
                 ("R15NetCaptureVolumeAlignmentConversionTimeExpression" | "R15NetPayloadDistAlongTrackExpression", _) => "real",
                 ("R15NetCaptureVolumeNumClaimsExpression", _) => "int",
                 ("R15MaxHealthExpression" | "R15MaxShieldExpression", _) | (_, "maxhealth" | "maxshield" | "priority" | "mass" | "output.y" | "loddistance") => "real",
+                ("SinDegreesExpression" | "CosDegreesExpression", _) => "real",
+                ("R15NetConfigIntExpression", "output") => "int",
+                (_, "lastgoaldiscspeed" | "distancethrown" | "goaltime") => "real",
+                (_, "lastgoaltype" | "lastpersontoscoreuserid" | "numberofusers") => "int",
                 (_, "routput" | "realval" | "out_current.x" | "out_current.y" | "output.x" | "output.z") | ("realexpblend" | "R15NetServerTimeModExpression" | "R15CurrentHealthExpression" | "R15CurrentShieldExpression", _) | (_, "currenthealth" | "currentshield" | "headpos.x" | "headpos.z" | "velocity.y") => "real",
                 (_, "teamid" | "teamslot" | "blueteamcount" | "lastscorepoints" | "ioutput" | "useridx" | "intval" | "size" | "sizem1" | "maxsize") => "int",
                 ("R15NetAlignmentExpression" | "R15NetInt" | "R15NetFriendsExpression", _) | (_, "intvalue") => "int",

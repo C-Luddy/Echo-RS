@@ -1237,6 +1237,14 @@ pub struct LastGoal {
     pub points: u32,
     pub scorer: u32,
     pub assister: u32,
+    /// The disc's, in m/s.
+    pub speed: f32,
+    /// From where it was let go to the goal, in metres.
+    pub distance: f32,
+    /// `stats::GOAL_...`
+    pub kind: u16,
+    /// Seconds of play before it, see `goal_time`.
+    pub time: f32,
 }
 
 impl Arena {
@@ -5407,7 +5415,7 @@ impl Session {
             e.generation = (e.generation + 1) % 15;
         }
         self.arena.tracker.reset();
-        self.arena.last_goal = Some(LastGoal { team: scoring_team, points: g.points, scorer, assister });
+        self.arena.last_goal = Some(LastGoal { team: scoring_team, points: g.points, scorer, assister, speed: g.speed, distance: g.distance, kind: g.goal_type, time: self.goal_time() });
         if self.script_points {
             self.tell_scripts_of_goal(blue_scored);
         } else {

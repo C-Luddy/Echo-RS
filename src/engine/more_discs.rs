@@ -231,9 +231,21 @@ impl Session {
         let Some(disc) = self.other_disc(own_if_unset(c, 0)).map(|i| &self.scripts.state.discs.list[i]) else {
             return self.scripts.state.objects.touched(c);
         };
-        let peer = self.slot_addr.get((disc.owner & 0xffff) as usize).copied().flatten().and_then(|a| self.peers.get(&a));
-        let free_for = if disc.held { 0.0 } else { disc.free_since.elapsed().as_secs_f32() };
-        Touched { owner: disc.owner, held: disc.held, team: peer.map_or(TEAM_SPECTATOR, |p| p.team), free_since: Some(disc.free_since), free_for }
+        let team_of = |player: u32| {
+            let addr = self.slot_addr.get((player & 0xffff) as usize).copied().flatten();
+            addr.and_then(|a| self.peers.get(&a)).map_or(TEAM_SPECTATOR, |p| p.team)
+        };
+        let objects = &self.scripts.state.objects;
+        Touched {
+            owner: disc.owner,
+            held: disc.held,
+            team: team_of(disc.owner),
+            free_since: Some(disc.free_since),
+            free_for: if disc.held { 0.0 } else { disc.free_since.elapsed().as_secs_f32() },
+            last_team: team_of(disc.last),
+            // Where it is now: only for the main disc is the place kept where it was let go.
+            held_at: objects.row(disc.actor).and_then(|r| objects.objects.get(r)).map_or([0.0; 3], |o| o.world.at),
+        }
     }
 
     /// The other disc in this player's hand.

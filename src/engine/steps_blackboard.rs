@@ -50,6 +50,12 @@ pub fn steps() -> Vec<HostStep<Session>> {
             Value::None => Value::Symbol(Event::NOBODY),
             value => Value::Symbol(value.symbol()),
         }),
+        HostStep::ask("BlackboardActorExpression", "actorval", OF_VALUE, |s, c| match value(s, c) {
+            Value::None => Value::Symbol(Event::NOBODY),
+            value => Value::Symbol(value.symbol()),
+        }),
+        // Which value the event is about.
+        HostStep::ask("BlackboardDelegateValueNameExpression", "output", &[], |_, c| Value::Symbol(c.sender)),
         HostStep::ask_text("BlackboardStringExpression", "stringval", OF_VALUE, |s, c| entry(s, c).map_or(Text::EMPTY, |e| e.text)),
     ]
 }
@@ -63,7 +69,7 @@ fn edit(s: &mut Session, c: &Call) -> Act {
         return Act::Dropped;
     }
     values.insert(key, Entry { value: c.input(*input), text: Text::new(c.text(9)) });
-    s.tell_scripts(Event { module: c.symbol(1), ..Event::about(*event, object) });
+    s.tell_scripts(Event { module: c.symbol(1), sender: c.symbol(2), ..Event::about(*event, object) });
     Act::Done
 }
 

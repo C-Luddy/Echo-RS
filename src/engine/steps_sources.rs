@@ -56,7 +56,8 @@ fn sources(name: &str, output: &str) -> Option<&'static [u8]> {
         ) => &[USERS],
         ("R15NetActorToUserIdExpression" | "R15NetUserIdToActorExpression" | "R15NetUserPeerExpression", _) => &[USERS],
         ("R15NetUserSlotToUserIdExpression" | "R15NetUserIndexToUserIdExpression" | "R15NetUserIdToUserIndexExpression", _) => &[USERS],
-        ("R15NetTeamSlotToUserIdExpression" | "R15NetPlayerByUserIdExpression" | "R15NetAlignmentExpression", _) => &[USERS],
+        ("R15NetTeamSlotToUserIdExpression" | "R15NetAlignmentExpression", _) => &[USERS],
+        ("R15NetPlayerByUserIdExpression", "arena" | "combat" | "valid") => &[USERS],
 
         ("R15NetBalanceQueryExpression", _) => &[BALANCE],
         ("ComponentEnabledExpression", _) => &[SWITCHES],

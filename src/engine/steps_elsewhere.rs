@@ -16,7 +16,8 @@ const NO_OBJECT: Value = Value::Symbol(symbol("object that only players' games h
 const NO_NAME: Value = Value::Symbol(Event::NOBODY);
 
 pub fn steps() -> Vec<HostStep<Session>> {
-    let mut steps: Vec<HostStep<Session>> = ACTS.iter().map(|step| HostStep::not_here(step, "", &[], Value::None)).collect();
+    let acts = ACTS.iter().chain(steps_left_out::ACTS);
+    let mut steps: Vec<HostStep<Session>> = acts.map(|step| HostStep::not_here(step, "", &[], Value::None)).collect();
     for (rows, answer) in [(NOTHING, Value::None), (NAMES, NO_NAME), (OBJECTS, NO_OBJECT)] {
         steps.extend(rows.iter().flat_map(|(step, outputs, inputs)| outputs.iter().map(move |o| HostStep::not_here(step, o, inputs, answer))));
     }

@@ -4,11 +4,12 @@
 use echo_script::{Act, Call, HostStep, Value};
 
 use super::steps_damage::{broken_or_not, change, life, most_health, most_shield};
+use super::steps_objects::objects::{to_angles, turn};
 use super::steps_objects::{four, numbers, own_if_unset};
 use super::steps_players::{in_seat, player_input, side, team_size};
 use super::*;
 use crate::engine::gear::{Out, ScriptLife, To};
-use crate::engine::replay::{Body, decode_body};
+use crate::engine::replay::{Body, decode_body, decode_pose};
 
 const REMOVE_STUN: u64 = symbol("SR15RemoveStun");
 
@@ -35,7 +36,7 @@ pub fn steps() -> Vec<HostStep<Session>> {
             Act::Done
         }),
         HostStep::act("RemoveTagNode", &["actorname", "componentname", "tag"], |s, c| {
-            let tag = (own_if_unset(c, 0), c.symbol(2));
+            let tag = (c.symbol(2), own_if_unset(c, 0));
             s.scripts.state.expr.tags.remove(&tag);
             Act::Done
         }),
@@ -53,9 +54,59 @@ pub fn steps() -> Vec<HostStep<Session>> {
         HostStep::ask("R15NetTeamExpression", "teamalignment", &["teamid"], side),
         HostStep::ask("R15NetTeamIndexToUserIdExpression", "userid", &["teamid", "teamidx"], in_seat),
     ];
-    rows.extend(numbers!("R15NetPlayerExpression", "headpos", PLAYER, |s: &mut Session, c: &Call| body(s, c).map_or([0.0; 3], |b| b.pos)));
-    rows.extend(numbers!("R15NetPlayerExpression", "velocity", PLAYER, |s: &mut Session, c: &Call| body(s, c).map_or([0.0; 3], |b| b.vel)));
+    rows.push(HostStep::ask("R15NetPlayerExpression", "arena", PLAYER, |s, c| Value::Flag(player_input(s, c, 0).is_some_and(|u| !u.combat_body))));
+    for step in ["R15NetPlayerExpression", "R15NetPlayerByUserIdExpression"] {
+        let who = if step == "R15NetPlayerExpression" { PLAYER } else { &["userid"] };
+        rows.push(HostStep::ask(step, "invulnerable", who, invulnerable));
+    }
+    rows.extend([
+        HostStep::ask(BY_ID, "valid", &["userid"], |s, c| Value::Flag(player_input(s, c, 0).is_some())),
+        HostStep::ask(BY_ID, "stunned", &["userid"], |s, c| Value::Flag(player_input(s, c, 0).is_some_and(|u| u.stunned()))),
+        HostStep::ask(BY_ID, "blocking", &["userid"], |s, c| Value::Flag(player_input(s, c, 0).is_some_and(|u| u.blocks()))),
+        HostStep::act("R15SetPlayerInvulnerableNode", &["actor", "component", "arg1"], |s, c| {
+            let on = c.flag(2);
+            change(s, c, |gear, who| gear.script_protect(who, on), |_, _| Some(Vec::new()))
+        })
+        .price(4),
+        HostStep::act("R15ResetPlayerShieldsNode", DAMAGEABLE, |s, c| {
+            change(s, c, |gear, who| gear.script_set_shield(who, ScriptLife::MAX_SHIELD), |_, _| Some(Vec::new()))
+        })
+        .price(4),
+    ]);
+    player_numbers!(rows, "headpos", head);
+    player_numbers!(rows, "velocity", |s, c| body(s, c).map_or([0.0; 3], |b| b.vel));
+    player_numbers!(rows, "headori", |s, c| body(s, c).map_or([0.0; 3], |b| to_angles(b.ori)));
+    player_numbers!(rows, "bodyup", body_up);
     rows
+}
+
+const BY_ID: &str = "R15NetPlayerByUserIdExpression";
+
+/// The same three numbers of a player by his object and by his user id.
+macro_rules! player_numbers {
+    ($rows:ident, $output:literal, $answer:expr) => {{
+        const ANSWER: fn(&mut Session, &Call) -> [f32; 3] = $answer;
+        $rows.extend(numbers!("R15NetPlayerExpression", $output, &["actor"], |s: &mut Session, c: &Call| ANSWER(s, c)));
+        $rows.extend(numbers!("R15NetPlayerByUserIdExpression", $output, &["userid"], |s: &mut Session, c: &Call| ANSWER(s, c)));
+    }};
+}
+use player_numbers;
+
+fn head(s: &mut Session, c: &Call) -> [f32; 3] {
+    body(s, c).map_or([0.0; 3], |b| b.pos)
+}
+
+fn body_up(s: &mut Session, c: &Call) -> [f32; 3] {
+    let slot = player_input(s, c, 0).map(|u| u.slot);
+    let peer = slot.and_then(|slot| s.peers.get(s.slot_addr.get(slot)?.as_ref()?));
+    let pose = peer.and_then(|p| decode_pose(p.tape_pose.as_deref()?));
+    pose.map_or([0.0; 3], |p| turn(p.body_ori, [0.0, 1.0, 0.0]))
+}
+
+/// By a script. What protects a player otherwise shows in his game.
+fn invulnerable(s: &mut Session, c: &Call) -> Value {
+    let addr = player_input(s, c, 0).and_then(|u| s.slot_addr.get(u.slot).copied().flatten());
+    Value::Flag(addr.is_some_and(|a| s.gear.is_protected(&a)))
 }
 
 /// From the last state the player's own game sent. Its place is the head's.
@@ -122,6 +173,27 @@ mod tests {
 
     fn on(slot: usize, more: &str) -> String {
         format!(r#"{{"actor": {{"s": "{:016x}"}}{more}}}"#, actor(slot))
+    }
+
+    #[test]
+    fn a_protected_player_takes_no_damage_and_shields_come_back() {
+        let (mut s, _, _) = own_map("mpl_own_protected_test");
+        let protect = |on: bool| on_player(&format!(r#", "arg1": {{"b": {on}}}"#));
+        let hit = on_player(r#", "damageamount": {"r": 5.0}"#);
+        run(&mut s, "R15SetPlayerInvulnerableNode", &protect(true));
+        run(&mut s, "R15NetDamageableDealDamageNode", &hit);
+        let whole = life_of(&mut s, 0);
+        let who = on_player("");
+        assert_eq!(answers(&mut s, &[("R15NetPlayerExpression", "invulnerable", &who)]), [Value::Flag(true)]);
+        run(&mut s, "R15SetPlayerInvulnerableNode", &protect(false));
+        run(&mut s, "R15NetDamageableDealDamageNode", &hit);
+        assert_ne!(life_of(&mut s, 0), whole);
+        run(&mut s, "R15ResetPlayerShieldsNode", &who);
+        assert_eq!(life_of(&mut s, 0), whole);
+    }
+
+    fn on_player(more: &str) -> String {
+        on(0, more)
     }
 
     fn life_of(s: &mut Session, slot: usize) -> Vec<Value> {

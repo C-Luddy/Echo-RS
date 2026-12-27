@@ -228,7 +228,8 @@ impl Session {
         let handle = |slot: Option<u16>| slot.and_then(|s| self.player_handle(s)).unwrap_or(u32::MAX);
         let scorer = handle(g.scorer.or(last.map(|l| l.0)).filter(|_| here));
         let assister = handle(g.assister);
-        self.arena.last_goal = Some(LastGoal { team, points: g.points, scorer, assister });
+        let time = self.goal_time();
+        self.arena.last_goal = Some(LastGoal { team, points: g.points, scorer, assister, speed: g.speed, distance: g.distance, kind: g.goal_type, time });
         // Native tells the players itself, also in the lobby, where no script does (recording 2026-11-18).
         self.post_score(team, &g, scorer, assister);
     }

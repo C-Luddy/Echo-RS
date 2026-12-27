@@ -1,6 +1,8 @@
 //! Small questions of scripts: names, whether something is there, and what only a player's own game can know. (See
 //! `scripts` for how these files work.)
 
+use std::collections::BTreeSet;
+
 use echo_script::{Act, Call, HostStep, Value, symbol};
 use echo_server_map::{Field, ServerMap, SetValue, name_hash_after};
 
@@ -21,8 +23,8 @@ const MOST_TAGS: usize = 256;
 pub struct State {
     /// Types of parts a script asked for that this server knows nothing about, named in the log once each.
     unknown_parts: Vec<u64>,
-    /// The tags of objects: those of the level, and what scripts gave and took away since.
-    pub tags: HashSet<(u64, u64)>,
+    /// Each tag with an object that has it: the level's, and what scripts gave and took away since.
+    pub tags: BTreeSet<(u64, u64)>,
     of_level: usize,
     /// Tags a script asked for in vain.
     unknown_tags: Vec<u64>,
@@ -31,9 +33,14 @@ pub struct State {
 impl State {
     pub fn of_file(map: &ServerMap) -> State {
         let rows = [Field::Tags, Field::PlainTags].into_iter().flat_map(|field| map.scripts.values.all(field));
-        let tag = |object: u64, value: &SetValue| if let SetValue::Symbol(tag) = value { Some((object, *tag)) } else { None };
-        let tags: HashSet<_> = rows.flat_map(|(object, tags)| tags.iter().filter_map(move |t| tag(object, t))).collect();
+        let tag = |object: u64, value: &SetValue| if let SetValue::Symbol(tag) = value { Some((*tag, object)) } else { None };
+        let tags: BTreeSet<_> = rows.flat_map(|(object, tags)| tags.iter().filter_map(move |t| tag(object, t))).collect();
         State { of_level: tags.len(), tags, ..State::default() }
+    }
+
+    /// The objects with this tag, in the order of their ids.
+    pub fn tagged(&self, tag: u64) -> impl Iterator<Item = u64> + '_ {
+        self.tags.range((tag, 0)..=(tag, u64::MAX)).map(|t| t.1)
     }
 }
 
@@ -52,7 +59,7 @@ pub fn steps() -> Vec<HostStep<Session>> {
         HostStep::ask("ComponentExistsExpression", "output", &["actor", "component", "type"], has_part),
         HostStep::ask("ActorHasTagExpression", "output", &["actor", "component", "tag"], has_tag),
         HostStep::act("AddTagNode", &["actorname", "componentname", "tag"], |s, c| {
-            let tag = (own_if_unset(c, 0), c.symbol(2));
+            let tag = (c.symbol(2), own_if_unset(c, 0));
             let state = &mut s.scripts.state.expr;
             if state.tags.len() >= state.of_level + MOST_TAGS && !state.tags.contains(&tag) {
                 return Act::Dropped;
@@ -155,7 +162,7 @@ fn blend(x: f32, middle: f32, strength: f32) -> f32 {
 }
 
 /// An input that isn't set is no object here, unlike in the other steps.
-fn is_there(s: &Session, c: &Call) -> bool {
+pub(super) fn is_there(s: &Session, c: &Call) -> bool {
     let actor = match c.symbol(0) {
         0 | Event::NOBODY | LOCAL_PLAYER => return false,
         _ => own_if_unset(c, 0),
@@ -169,7 +176,7 @@ fn has_tag(s: &mut Session, c: &Call) -> Value {
     let player = s.player_slot(object).and_then(|slot| s.slot_addr[slot]);
     let body = player.filter(|_| matches!(tag, ARENA_BODY | COMBAT_BODY)).map(|addr| s.gear.in_combat(&addr) == (tag == COMBAT_BODY));
     let state = &mut s.scripts.state.expr;
-    let has = state.tags.contains(&(object, tag)) || body == Some(true);
+    let has = state.tags.contains(&(tag, object)) || body == Some(true);
     if !has && body.is_none() && object != LOCAL_PLAYER && state.unknown_tags.len() < MOST_NAMED && !state.unknown_tags.contains(&tag) {
         state.unknown_tags.push(tag);
         warn!(script = c.script, tag = format_args!("{tag:016x}"), "a script asks for a tag that neither the map file nor a script gave the object: the answer is no (said once for each tag)");

@@ -53,7 +53,7 @@ pub struct State {
     /// The map's table is made.
     pub on: bool,
     pub objects: Objects,
-    motions: Motions,
+    pub(super) motions: Motions,
     zones: Zones,
     players: [Player; MAX_SLOTS],
     /// The discs and other loose objects that zones notice; none if no zone does.
@@ -121,11 +121,14 @@ pub struct Touched {
     /// Seconds since it was last held; since the scripts began if it never was.
     pub free_for: f32,
     pub free_since: Option<Instant>,
+    /// Its last owner's team, and where it was last held.
+    pub last_team: u8,
+    pub held_at: V3,
 }
 
 impl Default for Touched {
     fn default() -> Self {
-        Touched { owner: u32::MAX, held: false, team: TEAM_SPECTATOR, free_for: 0.0, free_since: None }
+        Touched { owner: u32::MAX, held: false, team: TEAM_SPECTATOR, free_for: 0.0, free_since: None, last_team: TEAM_SPECTATOR, held_at: [0.0; 3] }
     }
 }
 
@@ -372,6 +375,10 @@ pub fn steps() -> Vec<HostStep<Session>> {
             let state = &s.scripts.state.objects;
             Value::Flag(state.row(own_if_unset(c, 0)).is_some_and(|r| state.objects.parent(r).is_some()))
         }),
+        HostStep::ask("R15NetTouchInteractExpression", "lastowneralignment", TOUCHED, |s, c| Value::Int(s.touched(c).last_team.into())),
+        // No hand is the server's own.
+        HostStep::ask("R15NetTouchInteractExpression", "heldbylocal", TOUCHED, |_, _| Value::Flag(false)),
+        HostStep::ask("R15NetTouchInteractExpression", "heldbyremote", TOUCHED, |s, c| Value::Flag(s.touched(c).held)),
         HostStep::ask("R15NetTouchInteractExpression", "timesincelastheld", TOUCHED, |s, c| Value::Real(s.touched(c).free_for)),
         // Only in each player's own game: seen there, or done with his own hands.
         HostStep::act("ShowLevelNode", &["levelname", "show", "recursive"], |_, _| Act::Done),
@@ -485,6 +492,11 @@ impl State {
         self.off(actor) & off::OBJECT != 0
     }
 
+    /// How fast the object of a row flies, in m/s.
+    pub fn speed(&self, row: Option<usize>) -> f32 {
+        row.and_then(|r| self.objects.get(r)).map_or(0.0, |o| objects::dot(o.speed, o.speed).sqrt())
+    }
+
     /// The map's main disc is switched off.
     pub fn disc_is_off(&self) -> bool {
         self.disc.and_then(|row| self.objects.get(row)).is_some_and(|o| o.off & off::OBJECT != 0)
@@ -528,7 +540,7 @@ impl State {
     }
 
     /// A player as he was looked up this frame, anything else where it stands now.
-    fn is_in(&mut self, actor: u64, volume: u64) -> bool {
+    pub(super) fn is_in(&mut self, actor: u64, volume: u64) -> bool {
         let Some(row) = self.row(actor) else { return false };
         if slot_in(actor).is_some() {
             return self.who(volume) >> row & 1 == 1;
@@ -817,7 +829,15 @@ pub fn before(s: &mut Session) {
         let free_since = if held { Some(Instant::now()) } else { disc_touch.free_since.or(began) };
         let free_for = free_since.map_or(0.0, |t| t.elapsed().as_secs_f32());
         *touch_version += u64::from((disc_touch.owner, disc_touch.held, disc_touch.team) != (owner, held, owner_team));
-        *disc_touch = Touched { owner, held, team: owner_team, free_since, free_for: if held { 0.0 } else { free_for } };
+        *disc_touch = Touched {
+            owner,
+            held,
+            team: owner_team,
+            free_since,
+            free_for: if held { 0.0 } else { free_for },
+            last_team: if owner == u32::MAX { disc_touch.last_team } else { owner_team },
+            held_at: if held { body.p } else { disc_touch.held_at },
+        };
         if let Some(o) = objects.get_mut(row) {
             (o.speed, o.spin) = (body.v, body.w);
         }
@@ -869,7 +889,7 @@ pub fn before(s: &mut Session) {
 }
 
 /// Moves on the objects whose motions run; `of`: only this one.
-fn move_on(s: &mut Session, of: Option<u64>) {
+pub(super) fn move_on(s: &mut Session, of: Option<u64>) {
     let scripts = &mut s.scripts;
     let State { objects, motions, zones, walls_changed, told_of_motions, .. } = &mut scripts.state.objects;
     if motions.at_rest() {
@@ -1103,7 +1123,11 @@ fn level_loaded(s: &mut Session, c: &Call) -> Value {
 
 /// Switches a part of an object: by its type, what of the object it is on a server. No part and no type: all of them.
 fn switch_part(s: &mut Session, c: &Call) -> Act {
-    let (actor, part, ty, on) = (own_if_unset(c, 0), c.symbol(1), c.symbol(2), c.flag(3));
+    switch_parts(s, own_if_unset(c, 0), c.symbol(1), c.symbol(2), c.flag(3));
+    Act::Done
+}
+
+pub(super) fn switch_parts(s: &mut Session, actor: u64, part: u64, ty: u64, on: bool) {
     if is_nobody(ty) || PLATFORMS.contains(&ty) {
         switch_motions(s, actor, Some(part).filter(|p| !is_nobody(*p)), on);
     }
@@ -1124,7 +1148,6 @@ fn switch_part(s: &mut Session, c: &Call) -> Act {
     for name in [part, ty].into_iter().filter(|p| !is_nobody(*p)) {
         s.scripts.state.objects.objects.switch_part(actor, name, on);
     }
-    Act::Done
 }
 
 /// Turns something of an object on or off. One that flies stands still while its physics are off, and isn't there while it is off.
@@ -1141,7 +1164,7 @@ pub(super) fn switch_object(s: &mut Session, actor: u64, reason: u8, on: bool) {
     }
 }
 
-fn switch_motions(s: &mut Session, actor: u64, part: Option<u64>, on: bool) {
+pub(super) fn switch_motions(s: &mut Session, actor: u64, part: Option<u64>, on: bool) {
     let parts: Vec<u64> = s.scripts.state.objects.motions.of(actor, part).collect();
     if parts.is_empty() {
         return;

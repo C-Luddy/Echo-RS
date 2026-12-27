@@ -1065,6 +1065,8 @@ pub struct Gear {
     /// lobby OVERCHARGE never started and its tac mod stayed stuck.
     bubbles: HashMap<SocketAddr, Vec<Vec<u8>>>,
     bubble_owner: HashMap<SocketAddr, [u8; 8]>,
+    /// Players a map's script protects from damage.
+    protected: HashSet<SocketAddr>,
     /// The bullet direction for the next `hurt` (a shot's).
     shot_dir: Option<[f32; 3]>,
     /// Each player's health as the server last broadcast it.
@@ -1204,6 +1206,7 @@ impl Gear {
             fields: Vec::new(),
             bubbles: HashMap::new(),
             bubble_owner: HashMap::new(),
+            protected: HashSet::new(),
             shot_dir: None,
             lives: HashMap::new(),
             prop_shots: Vec::new(),
@@ -1755,6 +1758,7 @@ impl Gear {
         self.mag_at.retain(|k, _| mags.get(k).is_some_and(|m| m.thrower != who));
         self.bubble_owner.remove(&who);
         self.lives.remove(&who);
+        self.protected.remove(&who);
         self.held.remove(&who);
         self.drains.retain(|d| d.who != who);
         self.matrices.retain(|m| m.who != who);
@@ -2583,6 +2587,9 @@ impl Gear {
             self.tally.entry(who).or_default().dropped_immune += 1;
             return Vec::new();
         }
+        if self.is_protected(&who) {
+            return Vec::new();
+        }
         let now = self.clock();
         if self.spawning(who, now) {
             self.tally.entry(who).or_default().dropped_spawning += 1;
@@ -3350,6 +3357,20 @@ impl Gear {
             life.regen_at = None;
         }
         vec![out(To::All, HEALTH_BROADCAST, &healed_body(owner, slot, life))]
+    }
+
+    /// A map's script protects a player from damage, or no longer does.
+    pub fn script_protect(&mut self, who: SocketAddr, on: bool) -> Vec<Out> {
+        if on {
+            self.protected.insert(who);
+        } else {
+            self.protected.remove(&who);
+        }
+        Vec::new()
+    }
+
+    pub fn is_protected(&self, who: &SocketAddr) -> bool {
+        self.protected.contains(who)
     }
 
     /// A player as a map's scripts may ask about them.
@@ -6410,6 +6431,9 @@ mod tests {
         let bar = Barrier { space: [0; 8], pool: 1, handle: 1, max: 100.0, respawn: 0.0, pos: [0.0; 3], rot: [0.0, 0.0, 0.0, 1.0], half: [1.0, 1.0, 0.1], off_z: 0.0, pillar: false };
         assert!(bar.crosses([0.0, 0.0, -2.0], [0.0, 0.0, 2.0], 0.15));
         assert!(!bar.crosses([3.0, 0.0, -2.0], [3.0, 0.0, 2.0], 0.15));
+        // A pane of 5 mm, on a long way that begins anywhere.
+        let pane = Barrier { half: [1.6, 0.5, 0.0025], ..bar };
+        assert!((0..1000).all(|k| pane.crosses([0.4, 0.1, -40.0 - k as f32 * 0.0013], [-0.3, 0.2, 35.0], 0.15)));
     }
 
     #[test]

@@ -49,14 +49,17 @@ mod flying;
 mod more_discs;
 mod requests;
 mod script_events;
+mod steps_actors;
 mod steps_bits;
 mod steps_blackboard;
 mod steps_left_out;
 mod steps_lists;
 mod steps_lobby_owner;
 mod steps_maths;
+mod steps_more_match;
 mod steps_more_players;
 mod steps_capture;
+mod steps_core;
 pub(super) mod steps_damage;
 mod steps_elsewhere;
 mod steps_expr;
@@ -265,6 +268,9 @@ impl Host for Session {
                 steps_lobby_owner::steps(),
                 steps_more_players::steps(),
                 steps_values::steps(),
+                steps_more_match::steps(),
+                steps_core::steps(),
+                steps_actors::steps(),
             ]
             .into_iter()
             .flatten()

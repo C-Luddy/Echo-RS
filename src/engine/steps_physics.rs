@@ -64,6 +64,11 @@ const CHANGE_GRABBABLE: &[&str] = &[
     "bodytargets.15",
 ];
 
+/// Whether scripts took the object from the pool.
+pub(super) fn is_pooled(s: &Session, object: u64) -> bool {
+    s.scripts.state.physics.pool.holds(object)
+}
+
 pub fn steps() -> Vec<HostStep<Session>> {
     let mut rows = vec![
         HostStep::act("R15SetFrisbeeVelocityNode", THROW, |s: &mut Session, c| {

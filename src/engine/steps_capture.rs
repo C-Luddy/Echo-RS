@@ -71,6 +71,9 @@ pub fn steps() -> Vec<HostStep<Session>> {
         HostStep::ask("R15NetCaptureVolumeAlignmentConversionTimeExpression", "output", TEAM, |s, c| {
             Value::Real(of_team(s, c).map_or(0.0, |(v, team)| v.point.progress()[team]))
         }),
+        HostStep::ask("R15NetCaptureVolumeContestedExpression", "output", PART, |s, c| {
+            Value::Flag(volume(s, c).is_some_and(|v| v.point.standing().iter().all(|n| *n > 0)))
+        }),
         HostStep::act("R15NetCaptureVolumeLockNode", PART, |s, c| lock(s, c, true)),
         HostStep::act("R15NetCaptureVolumeUnlockNode", PART, |s, c| lock(s, c, false)),
         HostStep::act("R15NetCaptureVolumeResetNode", PART, reset).price(16),

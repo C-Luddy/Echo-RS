@@ -94,6 +94,10 @@ impl State {
         self.kept.is_empty()
     }
 
+    pub fn holds(&self, object: u64) -> bool {
+        self.kept.iter().any(|o| o.id == object)
+    }
+
     pub fn new_frame(&mut self) {
         self.created = 0;
         self.waiting.clear();

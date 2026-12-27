@@ -26,6 +26,8 @@ struct Motion {
     running: bool,
     /// How much of the way is behind it, 0 to 1.
     done: f64,
+    /// `done` when its object was last put there.
+    shown: f64,
     back: bool,
     still_waits: f64,
     /// The script frame up to which it has gone.
@@ -35,7 +37,6 @@ struct Motion {
 impl Motion {
     /// Goes on for `seconds`. Where its object is now and how far it turned, if it moved, and whether that was the end.
     fn go(&mut self, seconds: f64) -> (Option<(V3, f32)>, bool) {
-        let before = self.done;
         if self.still_waits > 0.0 {
             self.still_waits = (self.still_waits - seconds).max(0.0);
         } else {
@@ -51,9 +52,10 @@ impl Motion {
         } else if self.done < 0.0 {
             (self.done, self.back, self.still_waits) = (0.0, false, self.wait);
         }
-        if self.done == before && self.turns == 0.0 {
+        if self.done == self.shown && self.turns == 0.0 {
             return (None, ended);
         }
+        self.shown = self.done;
         let at = std::array::from_fn(|k| self.from[k] + self.way[k] * self.done as f32);
         (Some((at, self.turns * seconds as f32)), ended)
     }
@@ -97,6 +99,7 @@ impl Motions {
                 turns: objects::dot(spin, spin).sqrt(),
                 running: m.on,
                 done: 0.0,
+                shown: 0.0,
                 back: false,
                 still_waits: f64::from(m.wait_ms) / 1000.0,
                 frame: 0,
@@ -114,6 +117,28 @@ impl Motions {
     /// The motions of an object: all, or the one with this name.
     pub fn of(&self, actor: u64, part: Option<u64>) -> impl Iterator<Item = u64> + '_ {
         self.all[self.range(actor)].iter().map(|m| m.part).filter(move |p| part.is_none_or(|part| *p == part))
+    }
+
+    fn named(&mut self, actor: u64, part: Option<u64>) -> impl Iterator<Item = &mut Motion> {
+        let range = self.range(actor);
+        self.all[range].iter_mut().filter(move |m| part.is_none_or(|part| m.part == part))
+    }
+
+    /// In m/s, for the motions of an object: all, or the one with this name.
+    pub fn set_speed(&mut self, actor: u64, part: Option<u64>, speed: f32) {
+        for m in self.named(actor, part) {
+            let length = objects::dot(m.way, m.way).sqrt();
+            if length > 0.0 {
+                m.pace = f64::from(speed / length);
+            }
+        }
+    }
+
+    /// Where on its way it is, 0 to 1. Its object goes there with the motion's next frame.
+    pub fn set_place(&mut self, actor: u64, part: Option<u64>, place: f32) {
+        for m in self.named(actor, part) {
+            m.done = place.into();
+        }
     }
 
     fn range(&self, actor: u64) -> Range<usize> {
@@ -152,7 +177,7 @@ impl Motions {
             }
             let (went, ended) = m.go(frames as f64 / hz as f64);
             if ended {
-                (m.running, m.done, m.still_waits) = (false, 0.0, 0.0);
+                (m.running, m.done, m.shown, m.still_waits) = (false, 0.0, 0.0, 0.0);
             }
             if went.is_some() || ended {
                 let went = went.map(|(at, angle)| (at, about(m.axis, angle)));
@@ -188,6 +213,20 @@ mod tests {
             spin: [0.0; 3],
             on: false,
         }
+    }
+
+    /// Guards a platform that a script moves by its place alone: it stands still by itself and still goes there.
+    #[test]
+    fn a_script_sets_speed_and_place() {
+        let mut m = Motions::new(&[motion(1, 5, 10.0, 1.0)], |_| Some(0));
+        m.switch(1, 5, true, 0);
+        m.set_speed(1, None, 0.0);
+        assert_eq!(play(&mut m, 1.0, -1.0), -1.0);
+        m.set_place(1, Some(5), 0.5);
+        assert_eq!(play(&mut m, 2.0, -1.0), 5.0);
+        m.set_place(1, Some(6), 0.9);
+        m.set_speed(1, Some(5), 2.0);
+        assert!((play(&mut m, 3.0, -1.0) - 7.0).abs() < 0.05);
     }
 
     /// Goes on frame by frame to `until` seconds; where it is then along x.
