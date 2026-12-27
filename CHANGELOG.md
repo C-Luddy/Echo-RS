@@ -3,9 +3,19 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
-## 0.8.10 (2026-12-27)
+## 0.9.0 (2026-12-27)
+
+### Changed
+- Public arena teams have four players at most, spectators who switch in
+  included. It was five, which allowed a 5v4. Private matches and Combat keep
+  five, and a host who allows 8v8 keeps eight.
+- The seat of a player who leaves or drops out of a public match is kept for them
+  for 60 seconds: nobody can switch onto it, and they get their team back. Not
+  for a kicked player, and the backend can still send someone for the seat.
 
 ### Fixed
+- A player who came back before their old connection timed out could find their
+  own team full. The old connection now goes at once.
 - No more 5v4 after a player loses their connection to the backend but keeps
   playing. The backend gave their seat to someone else a minute later. The
   server now tells it that such a player is still in the match, so the seat
