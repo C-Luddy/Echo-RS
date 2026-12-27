@@ -219,6 +219,9 @@ fn a_private_restart_on_a_map_file_takes_the_last_matchs_values_back() {
         }
         let after = until(&mut s, CombatPhase::Waiting);
         let mut old: Vec<_> = after.iter().filter(|(key, value)| before.get(*key).copied().unwrap_or(0) != **value).map(|((_, k), v)| format!("{k:016x} {v:x}")).collect();
+        // The sub-phase is unset only before the first match, afterwards `pre_match`.
+        let sub_phase = format!("9de606e496cee8a3 {:x}", symbol("pre_match"));
+        old.retain(|row| *row != sub_phase);
         old.sort();
         assert!(old.is_empty(), "{level:016x}, still from the last match: {old:#?}");
     }
