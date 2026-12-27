@@ -53,6 +53,7 @@ mod steps_actors;
 mod steps_angles;
 mod steps_bits;
 mod steps_blackboard;
+mod steps_guns;
 mod steps_hold;
 mod steps_left_out;
 mod steps_players_only;
@@ -60,6 +61,7 @@ mod steps_lists;
 mod steps_hits;
 mod steps_lobby_member;
 mod steps_lobby_owner;
+mod steps_magazines;
 mod steps_maths;
 mod steps_more_match;
 mod steps_more_players;
@@ -117,6 +119,8 @@ pub struct State {
     physics: steps_physics::State,
     damage: steps_damage::State,
     weapons: steps_weapons::State,
+    guns: steps_guns::State,
+    magazines: steps_magazines::State,
     objective: steps_objective::State,
     discs: more_discs::State,
     combat: combat_script::State,
@@ -330,6 +334,8 @@ impl Host for Session {
                 steps_physics::steps(),
                 steps_damage::steps(),
                 steps_weapons::steps(),
+                steps_guns::steps(),
+                steps_magazines::steps(),
                 steps_objective::steps(),
                 steps_capture::steps(),
                 steps_heal::steps(),
@@ -435,6 +441,7 @@ impl Session {
             track_movers: steps_track_movers::State::of_file(&file.map().scripts.values),
             aliases: steps_actors::aliases(&file.map().scripts.values),
             turrets: steps_turrets::State::of_file(&file.map().scripts.values, |object| self.breakable(object)),
+            guns: steps_guns::State::of_file(&file.map().scripts.values),
             ..State::default()
         };
         let map = Map::new(rows, seed, Limits::default()).map_err(|p| p.text);
@@ -455,6 +462,7 @@ impl Session {
                 more_discs::start(self);
                 steps_objects::watch_discs(self);
                 steps_places::start(self);
+                steps_guns::start(self);
             }
             Err(problem) => warn!(lobby = %self.info.lobby, "the map's scripts can't start: {}", one_line(&problem)),
         }

@@ -727,10 +727,8 @@ fn lock(s: &mut Session, c: &Call, or: bool) -> Act {
     }
     s.scripts.state.players.locked = lock;
     if lock != s.join_locked && (lock || !crate::engine::draining()) {
-        s.join_locked = lock;
-        let code = if lock { pb::lobby_session_event_message::Code::Locked } else { pb::lobby_session_event_message::Code::Unlocked };
         info!(lobby = %s.info.lobby, locked = lock, "join lock by the map's script");
-        s.fleet_out.push(env(Em::LobbySessionEvent(pb::LobbySessionEventMessage { lobby_session_id: s.info.lobby.to_string(), code: code as i32 })));
+        s.join_lock(lock);
     }
     Act::Done
 }
@@ -1113,6 +1111,9 @@ pub(super) mod tests {
         assert!(told(0).is_empty());
         run(&mut s, "R15NetUnLockLobbyNode", r#"{"lock": {"b": false}}"#);
         assert!(!s.join_locked && !s.scripts.state.players.holds_lock());
+        // The games are told as by the built-in rules.
+        let locks = s.peers[&s.slot_addr[0].unwrap()].t.queued_reliable.iter().map(|m| m.0).filter(|m| [msg::LOCK_ENTRANTS, msg::UNLOCK_ENTRANTS].contains(m)).collect::<Vec<_>>();
+        assert_eq!(locks, [msg::LOCK_ENTRANTS, msg::UNLOCK_ENTRANTS]);
         s.scripts.silent = true;
         run(&mut s, "R15NetLockLobbyNode", r#"{"lock": {"b": true}}"#);
         assert!(!s.join_locked, "only compared, it changes nothing");

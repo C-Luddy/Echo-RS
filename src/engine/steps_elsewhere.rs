@@ -11,8 +11,8 @@ use super::*;
 type Names = &'static [&'static str];
 
 /// For questions after an object of a menu. Not "nobody": steps take that for the script's own object.
-const NO_OBJECT: Value = Value::Symbol(symbol("object that only players' games have"));
-const NO_NAME: Value = Value::Symbol(Event::NOBODY);
+pub const NO_OBJECT: Value = Value::Symbol(symbol("object that only players' games have"));
+pub const NO_NAME: Value = Value::Symbol(Event::NOBODY);
 
 pub fn steps() -> Vec<HostStep<Session>> {
     let acts = ACTS.iter().chain(steps_left_out::ACTS);
@@ -138,10 +138,6 @@ const NAMES: &[(&str, Names, Names)] = &[
     ("R15ItemPreviewBehaviorExpression", &["item"], BEHAVIOR),
     ("R15NetBattlePassExpression", &["seasonnumbersym"], &[]),
     ("R15NetEquippedItemExpression", &["item"], &["itemslot", "loadoutinstance"]),
-    ("R15NetGunOwnerUserIdExpression", &["output"], PART),
-    ("R15NetMagazineGetStateExpression", &["output"], &["magazinecomponent", "selfactor"]),
-    ("R15NetMagazineOwnerExpression", &["output"], PART),
-    ("R15NetMagazineTypeExpression", &["output"], PART),
     ("R15NetRewardItemExpression", &["assignmentcategory", "assignmentsubcategory", "id", "rarity", "type"], &["itemid"]),
     ("R15NetStoreSlotItemExpression", &["rewardid"], &["featured", "rewardidx", "slotidx"]),
     ("R15Page2ElementIdentifierExpression", &["output"], PART),
@@ -210,7 +206,6 @@ const LOBBY_STATES: &[(&str, i32)] = &[
 ];
 
 const OBJECTS: &[(&str, Names, Names)] = &[
-    ("R15NetGunOwnerExpression", &["output"], PART),
     ("R15Layout2buttonFindUIActorExpression", &["output"], LAYOUT),
     ("R15Layout2fingerbuttonspreadFindUIActorExpression", &["output"], LAYOUT),
     ("R15Layout2palmbuttonspreadFindUIActorExpression", &["output"], LAYOUT),

@@ -34,6 +34,8 @@ pub struct Home {
     shape: Option<Shape>,
     /// Untouched for this long it goes home. None: never.
     back_after: Option<Duration>,
+    /// Let go of for this long it is the server's again. None: its last player's game keeps it.
+    server_after: Option<Duration>,
 }
 
 impl Home {
@@ -43,8 +45,13 @@ impl Home {
 
     /// Let go of so long ago that it goes home, though its last player's game still has it.
     fn lost(&self, e: &Entry, now: Instant) -> bool {
-        self.back_after.is_some_and(|after| e.loose.is_some_and(|t| now.saturating_duration_since(t) >= after)) && !e.at_home()
+        let_go_for(e, self.back_after, now) && !e.at_home()
     }
+}
+
+/// A player still has it, but not in his hand, for at least this long.
+fn let_go_for(e: &Entry, time: Option<Duration>, now: Instant) -> bool {
+    time.zip(e.loose).is_some_and(|(time, since)| now.saturating_duration_since(since) >= time)
 }
 
 /// Every loose object of the file, level by level. The payload isn't one: it follows its track (`steps_payload`).
@@ -59,9 +66,9 @@ pub fn homes(map: &ServerMap) -> Vec<Home> {
             if shape.is_none() && !o.hull.is_empty() {
                 tracing::warn!(map = %map.name, object = %o.id, "the hull of this loose object is flat: it rests where it is let go");
             }
-            let back_after = (o.home_after_ms > 0).then(|| Duration::from_millis(o.home_after_ms.into()));
+            let after = |ms: u32| (ms > 0).then(|| Duration::from_millis(ms.into()));
             let actor = o.actor.map_or(u64::MAX, |a| a.actor);
-            all.push(Home { actor, disc: o.disc, seen_by_zones: o.seen_by_zones, level: level.level, record: at_rest(o.object.entry, *at, *turn), shape, back_after });
+            all.push(Home { actor, disc: o.disc, seen_by_zones: o.seen_by_zones, level: level.level, record: at_rest(o.object.entry, *at, *turn), shape, back_after: after(o.home_after_ms), server_after: after(o.server_after_ms) });
         }
     }
     all
@@ -398,7 +405,7 @@ impl Loose {
     /// quiet about an object or has it jitter in a wall, too (`--prop-takeback`).
     pub fn step(&mut self, walls: Surfaces, at: Instant, now: Instant, take_back: bool) {
         self.release(walls, now, |home, e| {
-            home.lost(e, now) || take_back && (e.jammed || e.heard.is_none_or(|t| now.saturating_duration_since(t) > SILENCE))
+            home.lost(e, now) || let_go_for(e, home.server_after, now) || take_back && (e.jammed || e.heard.is_none_or(|t| now.saturating_duration_since(t) > SILENCE))
         });
         for t in self.groups.iter_mut().flat_map(|g| &mut g.things).filter(|t| t.e.owner.is_none() && !t.off) {
             let (home, e) = (&self.homes[t.home], &mut t.e);
@@ -482,7 +489,7 @@ pub mod tests {
     }
 
     fn forty() -> Loose {
-        let home = |entry| Home { actor: u64::MAX, disc: false, seen_by_zones: false, level: LEVEL, record: at_rest(entry, [f64::from(entry), 2.0, 3.0], [0.0, 0.0, 0.0, 1.0]), shape: None, back_after: Some(AWAY) };
+        let home = |entry| Home { actor: u64::MAX, disc: false, seen_by_zones: false, level: LEVEL, record: at_rest(entry, [f64::from(entry), 2.0, 3.0], [0.0, 0.0, 0.0, 1.0]), shape: None, back_after: Some(AWAY), server_after: (entry == 9).then_some(AWAY / 10) };
         Loose::new((0..40).map(home).collect())
     }
 
@@ -514,6 +521,15 @@ pub mod tests {
 
         l.on_grant(me, set, 8, 1, t0);
         assert_eq!(step(&mut l, 3, true).len(), 1, "--prop-takeback: his game is quiet");
+
+        // One with a time of its own is the server's again where it is, not at home.
+        l.on_grant(me, set, 9, 1, t0);
+        set_field(&mut state, ENTRY_BIT, ENTRY_BITS, 9);
+        l.observe(me, set, &state, Surfaces::from(None), t0);
+        assert!(step(&mut l, 0, false).is_empty());
+        assert_eq!(step(&mut l, 1, false).len(), 1);
+        let e = &l.groups[0].things[9].e;
+        assert!(e.owner.is_none() && !e.at_home());
     }
 
     /// Everything nobody has is in every send, as native's; of more than fit the rest follows with the next.

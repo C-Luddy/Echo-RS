@@ -3925,6 +3925,10 @@ impl Session {
             },
             SENSOR_PING if reliable => self.relay_team(from, ty, d),
             _ if reliable && super::gear::handles(ty) => {
+                match ty {
+                    super::gear::FIRE_GUN => self.tell_scripts_of_shot(from),
+                    _ => self.tell_scripts_of_magazine(from, ty, d),
+                }
                 let outs = self.gear.on_message(from, ty, d, Instant::now());
                 for o in outs {
                     self.send_gear(from, o);
@@ -5400,6 +5404,7 @@ impl Session {
             }
         }
         self.gear.set_equipment(from, d);
+        self.tell_scripts_of_gear(from, d);
         let Some(p) = self.peers.get_mut(&from) else { return };
         let first = p.equipment.replace(d.to_vec()).is_none();
         // Native's server marks the player spawned (entrant data, to everyone).

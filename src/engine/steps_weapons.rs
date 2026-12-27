@@ -11,7 +11,7 @@ use echo_server_map::{Field, SetValue};
 use super::steps_players::{self, User, player_input};
 use super::*;
 use crate::engine::balance;
-use crate::engine::gear::Blast;
+use crate::engine::gear::{self, Blast};
 
 /// The most explosions a map's scripts may set numbers for, and the largest number: enough for any level.
 const MOST_BLASTS: usize = 1024;
@@ -154,12 +154,21 @@ fn explode(s: &mut Session, c: &Call) -> Act {
     if s.scripts.silent {
         return Act::Done;
     }
+    let mag = s.scripts.state.magazines.told_of(object);
+    // `gear` sets these off itself, at the same moment: their damage must come once.
+    if mag.is_some_and(|mag| gear::sets_off(mag.item)) {
+        return Act::Done;
+    }
+    let at = match mag {
+        Some(mag) => s.gear.magazine_at(&mag.id),
+        None => Some(s.scripts.state.objects.place(object).at),
+    };
+    let Some(at) = at else { return Act::Done };
     let duds = &mut s.scripts.state.weapons.duds;
     if blast.near_damage <= 0.0 && stun <= 0.0 && duds.len() < 64 && !duds.contains(&(object, part)) {
         duds.push((object, part));
         warn!(script = c.script, object = format_args!("{object:016x}"), "an explosion without a damage goes off and hurts nobody: neither the map file nor a script gave it one, or it heals");
     }
-    let at = s.scripts.state.objects.place(object).at;
     let (messages, hits) = s.gear.script_blast(object, part, at, &blast, stun);
     let Some(anyone) = s.slot_addr.iter().flatten().next().copied() else { return Act::Done };
     for message in messages {
@@ -183,6 +192,28 @@ fn count_hits(s: &mut Session, c: &Call) -> Act {
     Act::Done
 }
 
+/// What the engine raises, in its order, for each piece of a player's gear that isn't as in his message before.
+const CHANGED: [(usize, u64); 3] = [(0, symbol("delegate_WeaponChanged")), (ARM, symbol("delegate_WeaponArmChanged")), (1, symbol("delegate_AbilityChanged"))];
+const GEAR: u64 = symbol("R14NetPlayerEquipment");
+
+impl Session {
+    /// `body`: a player's equipment message, before it takes the place of his last one.
+    pub(in crate::engine::session) fn tell_scripts_of_gear(&mut self, from: SocketAddr, body: &[u8]) {
+        if !self.scripts.on {
+            return;
+        }
+        let Some((p, now)) = self.peers.get(&from).zip(Kit::of(body)) else { return };
+        let Some(slot) = p.slot else { return };
+        let was = p.equipment.as_deref().and_then(Kit::of);
+        let who = player_actor(slot, p.generation.unwrap_or(p.genidx));
+        for (piece, event) in CHANGED {
+            if was.is_none_or(|was| was.0[piece] != now.0[piece]) {
+                self.tell_scripts(Event { module: GEAR, ..Event::about(event, who) });
+            }
+        }
+    }
+}
+
 pub fn settled(s: &Session) -> bool {
     s.scripts.state.weapons.loans.is_empty()
 }
@@ -193,6 +224,11 @@ pub fn after(s: &mut Session) {
     if !s.scripts.state.weapons.loans.is_empty() && s.match_over() {
         give_back(s);
     }
+}
+
+/// The gun a player has chosen.
+pub fn weapon_of(p: &Peer) -> Option<u64> {
+    Some(Kit::of(p.equipment.as_deref()?)?.0[0])
 }
 
 fn piece(ty: u64) -> Option<usize> {
@@ -308,6 +344,26 @@ mod tests {
             run(&mut s, "R15NetActivateExplosionNode", &format!(r#"{{"actor": {{"s": "{:016x}"}}}}"#, 0x52));
         }
         assert_eq!(s.scripts.state.weapons.duds, [(0x52, 0)], "one without numbers is named once");
+    }
+
+    /// Guards the names, the object and that only what changed is told.
+    #[test]
+    fn scripts_hear_which_gear_a_player_changed() {
+        let mut s = match_with(&[(0, TEAM_BLUE)]);
+        let from = s.slot_addr[0].unwrap();
+        let wear = |s: &mut Session, kit| {
+            let mut body = vec![0; Kit::LEN];
+            Kit(kit).write(&mut body);
+            s.on_equipment(from, &body);
+            std::mem::take(&mut s.scripts.heard).iter().map(|e| (e.name, e.object, e.module)).collect::<Vec<_>>()
+        };
+        let told = |name: &str| (symbol(name), actor(0), symbol("R14NetPlayerEquipment"));
+        let first = [symbol("assault"), symbol("heal"), symbol("det"), 1];
+        assert!(wear(&mut s, first).is_empty(), "no script listens");
+        s.scripts.on = true;
+        assert!(wear(&mut s, first).is_empty(), "nothing changed");
+        assert_eq!(wear(&mut s, [symbol("smg"), first[1], first[2], 1]), [told("delegate_WeaponChanged")]);
+        assert_eq!(wear(&mut s, [symbol("smg"), symbol("wraith"), first[2], 0]), [told("delegate_WeaponArmChanged"), told("delegate_AbilityChanged")]);
     }
 
     #[test]

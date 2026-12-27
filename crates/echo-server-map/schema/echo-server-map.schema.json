@@ -395,7 +395,8 @@
         "items": {"type": "object", "required": ["at"], "properties": {"at": {"$ref": "#/$defs/near"}, "rotation": {"$ref": "#/$defs/quat"}}}
        },
        "hull": {"type": "array", "minItems": 4, "maxItems": 64, "items": {"$ref": "#/$defs/near"}},
-       "home_after_ms": {"$ref": "#/$defs/ms"}
+       "home_after_ms": {"$ref": "#/$defs/ms"},
+       "server_after_ms": {"$ref": "#/$defs/ms"}
       }
      }
     }
