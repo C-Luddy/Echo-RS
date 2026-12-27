@@ -403,6 +403,9 @@ struct Peer {
     /// When the player last changed team (the team orbs in the lobby's combat
     /// area): the client sends a new loadout number for it.
     team_changed_at: Option<Instant>,
+    /// The backend lost the player's own connection to it (`on_accept`); they
+    /// play on.
+    backend_lost: bool,
     /// Per-slot generation the client stamps on its own transforms.
     generation: Option<u16>,
     deferred: Vec<(u32, u64, Vec<u8>)>,
@@ -691,6 +694,7 @@ impl Peer {
             loadout_edited_at: None,
             loadout_resaves_left: 0,
             team_changed_at: None,
+            backend_lost: false,
             generation: None,
             deferred: Vec::new(),
             join_tail_in: None,
@@ -3849,14 +3853,20 @@ impl Session {
                 if !accepted && stage != Stage::Handshake {
                     if code == pb::lobby_entrants_reject_message::Code::Disconnected as i32 {
                         info!(%addr, entrant = %eid, "backend lost the player's connection to it; they stay");
+                        if let Some(p) = self.peers.get_mut(&addr) {
+                            p.backend_lost = true;
+                        }
                         continue;
                     }
                     info!(%addr, entrant = %eid, "backend removed the player (kick)");
                     self.kick(id);
+                } else if accepted && let Some(p) = self.peers.get_mut(&addr) {
+                    p.backend_lost = false; // their connection is back
                 }
                 continue;
             }
             if accepted {
+                self.free_refilled_seat(addr);
                 self.assign_team(addr);
                 self.send_join_sequence(addr);
             } else {
@@ -8521,6 +8531,31 @@ impl Session {
         !self.social && self.combat.as_ref().map_or(!self.arena.private, |c| !c.is_private())
     }
 
+    /// A backend that does not know `keeps_dropped` gives the seat of a player
+    /// it lost to someone else after a while, though they play on: that made
+    /// a 5v4. In a full public match the one it lost goes then, from the
+    /// newcomer's team if there is one.
+    fn free_refilled_seat(&mut self, newcomer: SocketAddr) {
+        let (b, o) = self.team_counts();
+        if !self.public_match() || max_per_team() > 5 || b + o < 8 {
+            return;
+        }
+        let Some(want) = self.peers.get(&newcomer).map(|p| p.requested_team) else { return };
+        if matches!(want, Some(TEAM_SPECTATOR | TEAM_MODERATOR)) {
+            return;
+        }
+        let lost = self
+            .peers
+            .iter()
+            .filter(|(_, p)| p.backend_lost && p.stage == Stage::Joined && matches!(p.team, TEAM_BLUE | TEAM_ORANGE))
+            .max_by_key(|(_, p)| (Some(p.team) == want, p.slot))
+            .map(|(a, p)| (*a, p.entrant_id));
+        if let Some((addr, eid)) = lost {
+            info!(%addr, entrant = %eid, %newcomer, blue = b, orange = o, "backend gave a lost player's seat to someone else: they go");
+            self.kick(&eid.to_string());
+        }
+    }
+
     fn public_arena(&self) -> bool {
         self.public_match() && self.combat.is_none()
     }
@@ -10158,6 +10193,66 @@ mod server_mute_tests {
         assert!(!rel.iter().any(|m| m.0 == ENTRANT_DATA));
     }
 
+    /// A player the backend lost plays on. Someone sent for their seat in a
+    /// full public match takes it, so there is no 5v4; until then, once the
+    /// backend has them back, and in a private match, nobody goes.
+    #[test]
+    fn a_lost_players_refilled_seat_makes_no_five_v_four() {
+        let eight: Vec<(u8, u8)> = (0..8).map(|i| (i, if i < 4 { TEAM_BLUE } else { TEAM_ORANGE })).collect();
+        let disconnected = pb::lobby_entrants_reject_message::Code::Disconnected as i32;
+        let newcomer = |s: &mut Session, team: u8| {
+            let addr: SocketAddr = "10.0.9.1:1".parse().unwrap();
+            let eid = Uuid::from_u128(900);
+            let mut p = joined_peer(eid);
+            p.stage = Stage::AwaitingAccept;
+            p.slot = Some(8);
+            p.requested_team = Some(team);
+            s.slot_addr[8] = Some(addr);
+            s.peers.insert(addr, p);
+            s.on_accept(&[eid.to_string()], true, 0);
+        };
+        let lose = |s: &mut Session, a: SocketAddr| {
+            let eid = s.peers[&a].entrant_id.to_string();
+            s.on_accept(std::slice::from_ref(&eid), false, disconnected);
+            assert!(s.peers.contains_key(&a), "they stay");
+            eid
+        };
+
+        let (mut s, a) = arena_with(&eight);
+        lose(&mut s, a[1]);
+        assert_eq!(s.team_counts(), (4, 4));
+        newcomer(&mut s, TEAM_BLUE);
+        assert!(!s.peers.contains_key(&a[1]), "their seat was given away");
+        assert_eq!(s.team_counts(), (4, 4));
+
+        // On the other team by now: still no ninth player.
+        let (mut s, a) = arena_with(&eight);
+        lose(&mut s, a[6]);
+        newcomer(&mut s, TEAM_BLUE);
+        assert!(!s.peers.contains_key(&a[6]));
+        assert_eq!(s.team_counts().0 + s.team_counts().1, 8);
+
+        // Back at the backend, a spectator arriving, seats free, or private.
+        let (mut s, a) = arena_with(&eight);
+        let eid = lose(&mut s, a[1]);
+        s.on_accept(&[eid], true, 0);
+        newcomer(&mut s, TEAM_BLUE);
+        assert!(s.peers.contains_key(&a[1]), "the backend has them again");
+        let (mut s, a) = arena_with(&eight);
+        lose(&mut s, a[1]);
+        newcomer(&mut s, TEAM_SPECTATOR);
+        assert!(s.peers.contains_key(&a[1]), "a spectator takes no seat");
+        let (mut s, a) = arena_with(&eight[1..]);
+        lose(&mut s, a[1]);
+        newcomer(&mut s, TEAM_BLUE);
+        assert!(s.peers.contains_key(&a[1]), "there was a free seat");
+        let (mut s, a) = arena_with(&eight);
+        s.arena.private = true;
+        lose(&mut s, a[1]);
+        newcomer(&mut s, TEAM_BLUE);
+        assert!(s.peers.contains_key(&a[1]), "private");
+    }
+
     /// EchoCombat's map buttons: the lobby shows the new level and "not in
     /// game" at once, the server reloads on it `MAP_LEAVE` later and is in
     /// game again; the players stay, their spawn and replication start over.
@@ -11632,8 +11727,8 @@ mod arena_profile_tests {
 
     #[test]
     fn nakama_url_gets_the_save_loadout_feature() {
-        assert_eq!(crate::upstream::with_features_for_test("ws://h/ws?a=1"), "ws://h/ws?a=1&features=save_loadout,server_mute,resume_match");
-        assert_eq!(crate::upstream::with_features_for_test("ws://h/ws"), "ws://h/ws?features=save_loadout,server_mute,resume_match");
+        assert_eq!(crate::upstream::with_features_for_test("ws://h/ws?a=1"), "ws://h/ws?a=1&features=save_loadout,server_mute,resume_match,keeps_dropped");
+        assert_eq!(crate::upstream::with_features_for_test("ws://h/ws"), "ws://h/ws?features=save_loadout,server_mute,resume_match,keeps_dropped");
         assert_eq!(crate::upstream::with_features_for_test("ws://h/ws?features=x"), "ws://h/ws?features=x");
     }
 }

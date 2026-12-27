@@ -3,6 +3,15 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.8.10 (2026-12-27)
+
+### Fixed
+- No more 5v4 after a player loses their connection to the backend but keeps
+  playing. The backend gave their seat to someone else a minute later. The
+  server now tells it that such a player is still in the match, so the seat
+  stays theirs. With a backend that doesn't know this yet, the player it lost
+  leaves when someone else is sent for the seat of a full public match.
+
 ## 0.8.9 (2026-12-26)
 
 ### Fixed
