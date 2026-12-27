@@ -158,17 +158,38 @@ impl Session {
         let raw = |place: usize| values.get(place).copied().unwrap_or(0);
         let a = &mut self.arena;
         a.state = shown.state.map_or(a.state, raw);
+        let rounds_played = shown.rounds_played.map_or(0, |place| raw(place) as u32);
+        let mut launch_due = rounds_played != a.total_rounds;
+        a.total_rounds = rounds_played;
         if let Some(place) = shown.clock {
             let clock = f32::from_bits(raw(place) as u32);
             // It only goes up when a round is set up.
+            launch_due |= clock > a.clock;
             if clock > a.clock || a.last_goal.is_none() && !plays {
                 a.round_clock = clock;
             }
             a.clock = clock;
         }
+        // Play that stops is followed by a launch after a goal and before a round, not after a pause.
+        if !plays && (self.scripts.state.discs.goal_told_in.take().is_some() || launch_due) {
+            a.play_began = None;
+        }
+        let launched = plays && a.play_began.is_none();
+        if launched {
+            a.play_began = Some(Instant::now());
+        }
         [a.blue, a.red] = shown.score.map(|place| raw(place) as u32);
         [a.blue_rounds, a.red_rounds] = shown.rounds.map_or([0; 2], |rounds| rounds.map(|place| raw(place) as u32));
-        a.total_rounds = shown.rounds_played.map_or(0, |place| raw(place) as u32);
+        if launched {
+            let between_teams = self.disc_home_set() == 2;
+            let a = &mut self.arena;
+            a.joust_open = between_teams;
+            if a.server_disc {
+                // The scripts may have put it anywhere.
+                a.joust_open &= (a.server_disc_pos().2 - a.spawn_place(2).2).abs() <= JOUST_ZONE_MM;
+                a.last_disc = None;
+            }
+        }
         let over = self.script_over();
         if over && self.arena.phase != Phase::Over {
             self.arena.phase = Phase::Over;
@@ -276,6 +297,133 @@ mod tests {
         let times = |name| told.iter().filter(|e| e.name == name).count();
         assert_eq!((times(SCORE_BLUE), times(SCORE_ORANGE)), (1, 0));
         assert_eq!(s.arena.blue, 0, "the points are the script's to give");
+    }
+
+    /// Slot `shooter` has the disc in his hand at `from` (mm along z) and throws it 15 m/s toward `to`, as his game sends it.
+    fn throws(s: &mut Session, shooter: u16, from: i32, to: i32, stamp: &mut u32) {
+        let addr = s.slot_addr[usize::from(shooter)].unwrap();
+        (s.arena.server_disc, s.arena.granted, s.arena.disc_resets) = (false, shooter.into(), 0);
+        let way = (to - from).signum();
+        let carried = (0..4).map(|k| (from + way * 20 * k, 2u8));
+        let flown = (1..=(to - from).abs() / 500).map(|k| (from + way * (60 + 500 * k), 0u8));
+        for (at, hand) in carried.chain(flown) {
+            *stamp += 33_333;
+            let mut state = disc_state(shooter, at, *stamp);
+            state[25] = hand;
+            s.on_mailbox(addr, PHYSICS, 7, &state);
+        }
+    }
+
+    /// Bugs: an own goal gave 2 points from anywhere, without speed or distance, and a goal's time was the round's instead
+    /// of the time since the launch. In the original both rules of a match, its own and a map's, give the same.
+    #[test]
+    fn a_goal_is_shown_alike_by_script_and_built_in() {
+        let ago = |secs| Instant::now().checked_sub(Duration::from_secs(secs)).unwrap();
+        let begin = |mut s: Session| {
+            let mate: SocketAddr = "10.0.5.3:1".parse().unwrap();
+            for (slot, team, addr) in [(0, TEAM_BLUE, "10.0.5.1:1".parse().unwrap()), (1, TEAM_ORANGE, "10.0.5.2:1".parse().unwrap()), (2, TEAM_BLUE, mate)] {
+                let mut p = joined_peer(Uuid::from_u128(slot as u128 + 1));
+                (p.slot, p.team, p.generation) = (Some(slot), team, Some(0));
+                s.slot_addr[slot] = Some(addr);
+                s.peers.insert(addr, p);
+            }
+            s.arena.rules.set(rules::ROW_SELF_GOALING, 1);
+            s.started = ago(1_000);
+            s
+        };
+        let built_in = Session::new(SessionInfo { lobby: Uuid::nil(), mode: MODE_ARENA_PRIVATE, level: LEVEL_ARENA }, 1);
+        let both = [begin(built_in), begin(private_match("arena_script_goal_fields"))].map(|mut s| {
+            let mut stamp = 0;
+            let mut told = Vec::new();
+            // The pass before the shot, the shot, where it goes, seconds from the launch, and whether there is a pause.
+            let shots = [(None, 20_000, 38_000, 20, false), (None, 30_500, 38_000, 7, true), (None, -20_000, -38_000, 0, false), (None, -30_500, -38_000, 3, false), (Some(2), 20_000, 38_000, 9, false)];
+            for (pass, from, to, after, pause) in shots {
+                if s.script_points {
+                    set(&mut s, VAR_GAME_STATE, msg::ST_GOAL[1]);
+                    s.next_script_frame();
+                    s.arena.frozen = None;
+                    set(&mut s, VAR_GAME_STATE, ST_PLAYING);
+                    s.next_script_frame();
+                    assert!(s.arena.play_began.is_some_and(|t| t.elapsed().as_secs() < 1), "launched");
+                } else {
+                    (s.arena.frozen, s.arena.phase, s.arena.goals_armed) = (None, Phase::Playing, true);
+                }
+                s.arena.play_began = Some(ago(after));
+                if pause && s.script_points {
+                    for state in [msg::ST_ROUND_START, ST_PLAYING] {
+                        set(&mut s, VAR_GAME_STATE, state);
+                        s.next_script_frame();
+                    }
+                }
+                s.open_goals();
+                if let Some(mate) = pass {
+                    throws(&mut s, mate, 15_000, 18_000, &mut stamp);
+                }
+                throws(&mut s, 0, from, to, &mut stamp);
+                let mail = &s.peers[&s.slot_addr[1].unwrap()].t.queued_reliable;
+                let rec = mail.iter().rfind(|m| m.0 == POST_SCORE).expect("told").1.clone();
+                let number = |at: usize| f32::from_le_bytes(rec[at..at + 4].try_into().unwrap());
+                assert!((number(24) - after as f32).abs() < 1.0, "{} s after the launch, not {after}", number(24));
+                let stats = [0, 1, 2].map(|slot| {
+                    let stats = &s.peers[&s.slot_addr[slot].unwrap()].stats;
+                    [Stat::Goals, Stat::Points, Stat::Assists, Stat::ShotsOnGoal, Stat::Passes, Stat::Catches].map(|stat| stats.get(stat))
+                });
+                told.push((rec[..14].to_vec(), number(16), number(20), stats));
+            }
+            told
+        });
+        assert_eq!(both[0], both[1]);
+        // Team, points and goal type; the assist.
+        let short: Vec<_> = both[0].iter().map(|(rec, ..)| (rec[0], rec[2], rec[4], rec[10])).collect();
+        assert_eq!(short, [(0, 3, 3, 0xff), (0, 2, 2, 0xff), (1, 3, 10, 0xff), (1, 2, 10, 0xff), (0, 3, 3, 2)]);
+        for ((_, speed, distance, _), far) in both[0].iter().zip([16.0, 5.5, 16.0, 5.5, 16.0]) {
+            assert!((speed - 15.0).abs() < 0.1 && (distance - far).abs() < 0.2, "{speed} m/s, {distance} m");
+        }
+    }
+
+    /// Bug: by a map's scripts no launch was noticed, so nobody ever won a joust.
+    #[test]
+    fn the_first_grab_after_a_script_s_launch_is_a_joust() {
+        let mut s = private_match("arena_script_joust");
+        s.next_script_frame();
+        set(&mut s, VAR_GAME_STATE, ST_PLAYING);
+        s.next_script_frame();
+        let player = s.slot_addr[0].unwrap();
+        grab(&mut s, player, 0, 1, 0, u32::MAX, false);
+        assert_eq!(s.peers[&player].extra.jousts_won, 1);
+    }
+
+    /// Guards clocks that count up, pauses, and scripts that go on after a goal: none of these is a launch.
+    #[test]
+    fn a_launch_is_where_play_begins_after_a_goal_or_before_a_round() {
+        let mut s = private_match("arena_script_launch");
+        let clock = |s: &mut Session, secs: f32| set(s, msg::VAR_GAME_CLOCK, secs.to_bits().into());
+        // Whether play was launched since the last call.
+        let enter = |s: &mut Session, state: u64| {
+            set(s, VAR_GAME_STATE, state);
+            s.next_script_frame();
+            std::mem::take(&mut s.arena.joust_open)
+        };
+        clock(&mut s, 10.0);
+        assert!(!enter(&mut s, ST_ROUND_START));
+        assert!(enter(&mut s, ST_PLAYING));
+        clock(&mut s, 11.0);
+        assert!(!enter(&mut s, ST_PLAYING), "the clock counts up");
+        assert!(!enter(&mut s, ST_ROUND_START));
+        assert!(!enter(&mut s, ST_PLAYING), "a pause");
+        s.tell_scripts_of_goal(true);
+        assert!(!enter(&mut s, ST_PLAYING), "play goes on after a goal");
+        assert!(!enter(&mut s, msg::ST_GOAL[1]));
+        assert!(enter(&mut s, ST_PLAYING));
+        assert!(!enter(&mut s, ST_ROUND_START));
+        clock(&mut s, 600.0);
+        assert!(!enter(&mut s, ST_ROUND_START));
+        assert!(enter(&mut s, ST_PLAYING), "the round began again");
+        assert!(!enter(&mut s, msg::ST_GOAL[1]));
+        s.tell_scripts_of_goal(true);
+        assert!(!enter(&mut s, msg::ST_GOAL[1]));
+        s.put_disc([0.0, 0.0, 30.0]);
+        assert!(!enter(&mut s, ST_PLAYING), "launched beside a goal: no joust");
     }
 
     /// Guards gamemodes the server has never heard of: by a maker's own states and by the game's own step, the disc is locked

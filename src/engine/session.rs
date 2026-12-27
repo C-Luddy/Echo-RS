@@ -2925,9 +2925,14 @@ impl Session {
 
     /// Where the disc begins, by the variable that says so.
     fn disc_home(&self) -> (i32, i32, i32) {
+        self.arena.spawn_place(self.disc_home_set())
+    }
+
+    /// The value of that variable: 2 is between the teams.
+    fn disc_home_set(&self) -> u8 {
         let start = || full_sets(self.map.as_deref(), &self.info).and_then(|b| var_raw(b.first()?, VAR_DISC_SPAWN)).unwrap_or(2);
         let set = self.arena.flag(VAR_DISC_SPAWN).or_else(|| self.scripts.vars.get(VAR_DISC_SPAWN).map(|v| v as u8));
-        self.arena.spawn_place(set.unwrap_or_else(|| start() as u8))
+        set.unwrap_or_else(|| start() as u8)
     }
 
     /// The holder's state says whether the disc is in a hand. The scripts hear of a grab and of a throw by this.
@@ -4896,7 +4901,8 @@ impl Session {
                 // A joust is only won in the middle of the map, soon after a
                 // launch from the centre: a disc grabbed after it drifted
                 // or was knocked into a team's half is no joust.
-                let depth = self.arena.last_disc.map_or(0, |d| d.2);
+                let middle = self.arena.spawn_place(2).2;
+                let depth = self.arena.last_disc.map_or(0, |d| d.2 - middle);
                 let soon = self.arena.play_began.is_some_and(|t| t.elapsed() <= JOUST_WINDOW);
                 let joust = std::mem::take(&mut self.arena.joust_open);
                 if joust && !(depth.abs() <= JOUST_ZONE_MM && soon) {
@@ -4909,7 +4915,7 @@ impl Session {
                 {
                     p.extra.jousts_won += 1;
                     let blue = p.team == TEAM_BLUE;
-                    if matches!(p.team, TEAM_BLUE | TEAM_ORANGE) {
+                    if matches!(p.team, TEAM_BLUE | TEAM_ORANGE) && !self.script_points {
                         self.arena.minor_call(0.0, || super::announcer::joust(blue));
                     }
                 }
