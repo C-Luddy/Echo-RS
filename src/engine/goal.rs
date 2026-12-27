@@ -33,7 +33,7 @@ pub struct Goal {
     pub zone_centre: [f32; 3],
     /// Where the scoring zones after the first begin (metres). None: where the server's own do.
     pub zones_from_m: Option<Vec<f32>>,
-    /// Zones with a centre of their own. If there are any, they count instead of the two above.
+    /// Zones with a centre of their own, by rising number: the first that holds a throw wins. If there are any, they count instead of the two above.
     pub zones: Vec<Zone>,
     pub scored_by: Discs,
 }
@@ -102,13 +102,15 @@ impl Goal {
             let d = [start[0] as f32 - c[0], start[1] as f32 - c[1], start[2] as f32 - c[2]];
             (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
         };
-        match self.zones.iter().find(|zone| mm_to(zone.centre) <= zone.radius).or(self.zones.last()) {
-            Some(zone) => Throw { distance_m: mm_to(zone.centre) / 1000.0, zone: zone.n },
-            None => {
-                let distance_m = mm_to(self.zone_centre) / 1000.0;
-                Throw { distance_m, zone: self.zone(distance_m) }
-            }
+        if let Some(zone) = self.zones.iter().find(|zone| mm_to(zone.centre) < zone.radius) {
+            return Throw { distance_m: mm_to(zone.centre) / 1000.0, zone: zone.n };
         }
+        // The game gives zone 0's points to a throw from outside all of them.
+        if let Some(first) = self.zones.first() {
+            return Throw { distance_m: mm_to(first.centre) / 1000.0, zone: 0 };
+        }
+        let distance_m = mm_to(self.zone_centre) / 1000.0;
+        Throw { distance_m, zone: self.zone(distance_m) }
     }
 
     /// A slam dunk.
@@ -421,10 +423,11 @@ mod tests {
         let own = |zones_from_m| Goal { area: BLUE_GOAL, object: 1, defended_by: None, zone_centre: [0.0; 3], zones_from_m: Some(zones_from_m), zones: Vec::new(), scored_by: Discs::default() };
         assert_eq!([4.9, 5.0, 25.0, 45.0].map(|m| own(vec![5.0, 20.0, 40.0]).zone(m)), [0, 1, 2, 2], "no points beyond the third");
         assert_eq!(own(vec![]).zone(60.0), 0);
-        // Balls with centres of their own, the middle zone not used: beyond both it is the last.
+        // Balls with centres of their own, the middle zone not used. In two at once it is the lower number, even if the
+        // other ball is smaller; beyond all it is zone 0.
         let ball = |n, x: f32, radius| Zone { n, centre: [x, 0.0, 0.0], radius };
-        let apart = Goal { zones: vec![ball(0, 0.0, 5_000.0), ball(2, 20_000.0, 3_000.0)], ..own(vec![5.0]) };
-        assert_eq!([0, 5_000, 10_000, 18_000, 90_000].map(|x| apart.throw_from([x, 0, 0]).zone), [0, 0, 2, 2, 2]);
+        let apart = Goal { zones: vec![ball(0, 0.0, 5_000.0), ball(1, 2_000.0, 1_000.0), ball(2, 20_000.0, 3_000.0)], ..own(vec![5.0]) };
+        assert_eq!([0, 2_000, 10_000, 18_000, 90_000].map(|x| apart.throw_from([x, 0, 0]).zone), [0, 0, 0, 2, 0]);
         assert_eq!((apart.throw_from([18_000, 0, 0]).distance_m, apart.from_inside().zone), (2.0, 0));
         assert_eq!((own(vec![]).scoring_team(Some(TEAM_ORANGE)), own(vec![]).scoring_team(None)), (Some(TEAM_ORANGE), None));
     }
