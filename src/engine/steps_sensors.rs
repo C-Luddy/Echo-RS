@@ -77,7 +77,7 @@ pub fn steps() -> Vec<HostStep<Session>> {
         })
         .price(4),
         HostStep::ask("R15NetTouchInteractObjectiveHoldersExpression", "holderscount", &["actor", "component", "alignment"], |s, c| {
-            let touch = s.scripts.state.objects.touched(c);
+            let touch = s.touched(c);
             let who = s.slot_addr.get((touch.owner & 0xffff) as usize).copied().flatten().filter(|_| touch.held && touch.owner != u32::MAX);
             let side = c.int(2);
             // As in the original, who may not take part in objectives doesn't count.
@@ -243,9 +243,6 @@ mod tests {
         let mut at = |ms: u64| {
             s.scripts.clock = Some(began + Duration::from_millis(ms));
             before(&mut s);
-            let who = s.slot_addr[1].unwrap();
-            let far = s.scripts.state.sensors.sensors.iter().map(|x| (x.seen, x.since.is_some(), radius(&s, x.object, x.part, x.stays, x.since))).collect::<Vec<_>>();
-            eprintln!("TRACE {far:?} {:?} team {:?} immune {} place {:?}", s.gear.body_pos(who), s.gear.teams.get(&who), s.gear.immune(&who, "scan_imm"), s.scripts.state.objects.place(OBJECT).at);
             [0, 1].map(|slot| {
                 let q = format!(r#"{{"actor": {{"s": "{:016x}"}}}}"#, actor(slot));
                 answers(&mut s, &[("R15NetSensorTargetIsDetectedExpression", "output", &q)])[0].flag()
@@ -255,6 +252,16 @@ mod tests {
         assert_eq!(at(1500), [false, true], "the other side's player only");
         assert_eq!(at(2100), [false, false]);
         assert!(settled(&s) && [PING, FOUND, LOST, PING_OVER].iter().all(|e| s.scripts.heard.iter().any(|h| h.name == *e)));
+    }
+
+    #[test]
+    fn a_trigger_is_reported_where_it_was() {
+        let mut s = match_with_values("mpl_values_trigger", json!([row(OBJECT, "R14NetSensor", "eye", json!({"maxradius": {"r": 10.0}}))]));
+        run(&mut s, "R15NetSensorReportTriggerNode", r#"{"pos.x": {"r": 1.0}, "pos.y": {"r": -2.0}, "pos.z": {"r": 3.5}}"#);
+        for who in s.slot_addr.iter().flatten() {
+            let sent: Vec<_> = s.peers[who].t.queued_reliable.iter().filter(|m| m.0 == SENSOR_TRIGGERED).map(|m| m.1.clone()).collect();
+            assert_eq!(sent, [[1.0f32, -2.0, 3.5].map(f32::to_le_bytes).concat()]);
+        }
     }
 
     #[test]

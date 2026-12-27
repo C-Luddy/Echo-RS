@@ -154,7 +154,7 @@ pub struct Scripts {
     frames: u64,
     /// When this frame's scripts put the rest off to the next. It never ends a match: a busy PC is no fault of the map.
     until: Option<Instant>,
-    late_said: bool,
+    late: Late,
     /// The time that this server frame's states are stamped with.
     pub(super) stamp: Option<Instant>,
     /// The time in a test that moves it on itself.
@@ -195,6 +195,44 @@ struct Times {
     frames: u32,
     all: Duration,
     longest: Duration,
+}
+
+/// The frames whose time wasn't enough for all scripts, since the last line in the log. The rest is said when the match ends.
+#[derive(Default)]
+struct Late {
+    lobby: Uuid,
+    frames: u32,
+    longest: Duration,
+    /// The one that was cut off in the longest of them.
+    script: String,
+    said: Option<Instant>,
+}
+
+impl Late {
+    fn note(&mut self, lobby: Uuid, script: &str, took: Duration, now: Instant) {
+        (self.lobby, self.frames) = (lobby, self.frames + 1);
+        if took >= self.longest {
+            (self.longest, self.script) = (took, crate::engine::map_file::one_line(script));
+        }
+        if self.said.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(60)) {
+            self.say();
+            self.said = Some(now);
+        }
+    }
+
+    fn say(&mut self) {
+        if self.frames > 0 {
+            let ms = self.longest.as_secs_f32() * 1e3;
+            warn!(lobby = %self.lobby, script = self.script, frames = self.frames, longest_ms = format_args!("{ms:.1}"), "no time for all of the map's scripts in one frame: this one was cut off, the rest runs in the next");
+            (self.frames, self.longest) = (0, Duration::ZERO);
+        }
+    }
+}
+
+impl Drop for Late {
+    fn drop(&mut self) {
+        self.say();
+    }
 }
 
 /// What a game type is, as the game itself answers it (`R15NetGameTypeExpression`): several of these at once, and none
@@ -294,11 +332,7 @@ impl Host for Session {
 
     fn out_of_time(&mut self) -> bool {
         self.scripts.gate.sweep(&mut self.fleet_out);
-        let out = self.scripts.until.is_some_and(|t| self.scripts.now() >= t);
-        if out && !std::mem::replace(&mut self.scripts.late_said, true) {
-            warn!(lobby = %self.info.lobby, "no time for all of the map's scripts in one frame: the rest runs in the next (said once)");
-        }
-        out
+        self.scripts.until.is_some_and(|t| self.scripts.now() >= t)
     }
 
     fn extra_work(&mut self) -> u32 {
@@ -319,7 +353,8 @@ pub fn list_steps() -> String {
         let inputs: Vec<_> = s.inputs.iter().copied().chain(any).collect();
         format!("{}\t{}\t{}\t{}\n", env!("CARGO_PKG_VERSION"), s.name, s.output, inputs.join(","))
     };
-    Session::steps().iter().map(line).collect()
+    let own = echo_script::OWN_STEPS.iter().map(|(name, output, inputs)| format!("{}\t{name}\t{output}\t{}\n", env!("CARGO_PKG_VERSION"), inputs.join(",")));
+    Session::steps().iter().map(line).chain(own).collect()
 }
 
 const PLAYER: u64 = 0x504c_4159_0000_0000;
@@ -526,6 +561,7 @@ impl Session {
                 let last = std::mem::replace(&mut self.scripts.frames, due);
                 steps_objects::move_and_carry(self, (due - last).max(1));
                 end = map.frame((due * 1_000_000 / hz) as i64, self);
+                self.note_late(&map, now);
                 if end.is_none() {
                     self.scripts.map = Some(map);
                     self.follow_combat_script();
@@ -565,6 +601,7 @@ impl Session {
             }
             self.scripts.frames += 1;
             end = map.frame((self.scripts.frames * 1_000_000 / hz) as i64, self);
+            self.note_late(&map, now);
         }
         for event in self.scripts.heard.drain(..) {
             map.event(event);
@@ -604,6 +641,13 @@ impl Session {
         } else if std::mem::take(&mut self.scripts.state.players.ends) {
             // Not from the step itself: what scripts sent before could have used up a player's share, and the event is lost.
             self.end_for_spectators(Instant::now());
+        }
+    }
+
+    fn note_late(&mut self, map: &Map<Session>, began: Instant) {
+        if let Some(script) = map.cut_off() {
+            let now = self.scripts.now();
+            self.scripts.late.note(self.info.lobby, script, now.saturating_duration_since(began), now);
         }
     }
 

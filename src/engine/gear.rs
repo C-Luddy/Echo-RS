@@ -618,6 +618,11 @@ struct Life {
     /// When health last went down, and when regeneration last sent.
     lost_at: Option<Instant>,
     regen_at: Option<Instant>,
+    /// The last hit and the last death, whatever came after them.
+    hit_at: Option<Instant>,
+    fell_at: Option<Instant>,
+    /// From the respawn until the player's game says that it is complete.
+    respawning: bool,
     /// Respawned at, and where the body was then (see `SPAWN_MOVED`).
     respawned: Option<(Instant, Option<[f32; 3]>)>,
     /// Who landed the last hit: their player handle (`gen << 16 | slot`),
@@ -636,6 +641,12 @@ pub struct ScriptLife {
     pub dead: bool,
     /// Who landed the last hit (`gen << 16 | slot`), or all bits set.
     pub shooter: u32,
+    /// The gun of the last hit, or 0.
+    pub gun: u64,
+    pub respawning: bool,
+    /// Seconds since then.
+    pub since_hit: Option<f32>,
+    pub since_death: Option<f32>,
 }
 
 impl ScriptLife {
@@ -2593,6 +2604,7 @@ impl Gear {
         // Native: the respawn broadcast keeps the killing hit's record.
         life.lost_at = None;
         life.regen_at = None;
+        life.respawning = true;
         let life = *life;
         self.mark_respawned(who, self.clock());
         self.tell(who, Told::Respawned);
@@ -2669,12 +2681,14 @@ impl Gear {
         life.hurt = Some((kind, pos, cause, dir));
         life.by = killer;
         life.lost_at = Some(now);
+        life.hit_at = Some(now);
         life.regen_at = None;
         let mut v = Vec::new();
         if life.core <= 0.0 {
             life.health = 0.0;
             life.dead = true;
             life.died_at = Some(now);
+            life.fell_at = Some(now);
             tracing::info!(victim = %who, victim_slot = format_args!("{slot:#x}"), killer = ?by, killer_slot = format_args!("{killer:#x}"), cause = %hex8(cause), "player killed");
             // Shots pass their body part as the kind (explosions 4, ordnance 2).
             self.credits.push(Credit::Kill { by: by.filter(|a| *a != who), victim: who, head: kind == PART_HEAD && by.is_some() });
@@ -2918,7 +2932,12 @@ impl Gear {
             // answered: `script_respawn` is the answer.
             PLAYER_RESPAWN if self.held.contains(&from) && !self.alive(from) => Vec::new(),
             PLAYER_RESPAWN if d.len() >= 8 => self.respawn(from, d),
-            PLAYER_RESPAWN_COMPLETE => vec![out(To::Others, ty, d)],
+            PLAYER_RESPAWN_COMPLETE => {
+                if let Some(life) = self.lives.get_mut(&from) {
+                    life.respawning = false;
+                }
+                vec![out(To::Others, ty, d)]
+            }
             DEPOSIT_MAGAZINE if d.len() == 16 => {
                 debug!(%from, mag = %hex8(arr8(d, 8)), "ordnance put back");
                 self.mags.remove(&arr8(d, 8));
@@ -3426,12 +3445,16 @@ impl Gear {
 
     /// A player as a map's scripts may ask about them.
     pub fn script_life(&self, who: &SocketAddr) -> ScriptLife {
-        let life = self.lives.get(who).copied().unwrap_or_default();
+        let (life, now) = (self.lives.get(who).copied().unwrap_or_default(), self.clock());
         ScriptLife {
             health: if life.dead { 0.0 } else { life.core },
             shield: if life.dead { 0.0 } else { life.health },
             dead: life.dead,
             shooter: if life.hurt.is_some() { life.by } else { u32::MAX },
+            gun: life.hurt.map_or(0, |h| u64::from_le_bytes(h.2)),
+            respawning: life.respawning,
+            since_hit: life.hit_at.map(|t| now.saturating_duration_since(t).as_secs_f32()),
+            since_death: life.fell_at.map(|t| now.saturating_duration_since(t).as_secs_f32()),
         }
     }
 
@@ -3946,7 +3969,7 @@ impl Gear {
             let owner = self.bubble_owner.get(&who).copied().unwrap_or(DAMAGEABLE);
             let at = self.bodies.get(&who).map(|b| b.1);
             if let Some(life) = self.lives.get_mut(&who) {
-                *life = Life { respawned: Some((now, at)), hurt: life.hurt, ..Life::default() };
+                *life = Life { respawned: Some((now, at)), hurt: life.hurt, hit_at: life.hit_at, fell_at: life.fell_at, respawning: true, ..Life::default() };
                 debug!(%who, "dead player brought back by the server");
                 if self.in_match {
                     let b = [DAMAGEABLE.as_slice(), &slot.to_le_bytes(), &[0; 4]].concat();

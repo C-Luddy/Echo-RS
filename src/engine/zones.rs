@@ -289,6 +289,18 @@ impl Zones {
         }
     }
 
+    /// Gives the components of an object with these zones that `which` picks another size. The object stands at `object`.
+    pub fn scale(&mut self, zones: Range<usize>, which: impl Fn(u64) -> bool, size: V3, object: &Place) {
+        for z in zones {
+            let Some(zone) = self.zones.get_mut(z) else { return };
+            let picked = self.whole.get(usize::from(zone.whole)).is_some_and(|w| which(w.component));
+            if picked && zone.hung.size != size {
+                zone.hung.size = size;
+                self.put(z, object);
+            }
+        }
+    }
+
     /// Moves zone `z` with its object, which stands at `object` now. Where the file has a position of its own for the
     /// zone there, it takes that one's size.
     pub fn put(&mut self, z: usize, object: &Place) {
@@ -402,6 +414,18 @@ mod tests {
             players: true,
             discs: false,
         }
+    }
+
+    #[test]
+    fn a_zone_grows_and_shrinks_back_where_it_stands() {
+        let mut zones = Zones::new([zone([5.0, 0.0, 0.0], [1.0; 3])].iter(), 1).expect("a good zone");
+        let object = Place::default();
+        zones.hang(0, &object);
+        let mut holds = |size: V3| {
+            zones.scale(0..1, |_| true, size, &object);
+            (zones.holds(0, [7.0, 0.0, 0.0]), zones.holds(0, [5.0, 1.5, 0.0]))
+        };
+        assert_eq!([holds([3.0; 3]), holds([3.0, 1.0, 1.0]), holds([1.0; 3])], [(true, true), (true, false), (false, false)]);
     }
 
     /// Guards the slices: for hundreds of zones, moved and switched ones among them, they answer what testing every zone

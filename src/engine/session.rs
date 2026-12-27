@@ -3238,6 +3238,17 @@ impl Session {
         self.gear.point_token(from, Instant::now());
     }
 
+    /// Who may hurt whom (splash, shots, stun fields) follows the teams.
+    fn tell_gear_who_plays(&mut self) {
+        self.gear.teams.clear();
+        self.gear.teams.extend(self.peers.iter().map(|(a, p)| (*a, p.team)));
+        self.take_script_sides();
+        self.gear.slots.clear();
+        self.gear.slots.extend(self.peers.iter().filter_map(|(a, p)| p.slot.map(|s| (*a, s as u32))));
+        self.gear.gens.clear();
+        self.gear.gens.extend(self.peers.iter().map(|(a, p)| (*a, p.generation.unwrap_or(p.genidx))));
+    }
+
     /// Whether `from` is a player whose packets proved its session keys.
     pub fn has_peer(&self, from: SocketAddr) -> bool {
         self.peers.contains_key(&from)
@@ -6335,13 +6346,7 @@ impl Session {
             self.compact_team_slots();
             self.publish_owner_state();
         }
-        // Who may hurt whom (splash, shots, stun fields) follows the teams.
-        self.gear.teams.clear();
-        self.gear.teams.extend(self.peers.iter().map(|(a, p)| (*a, p.team)));
-        self.gear.slots.clear();
-        self.gear.slots.extend(self.peers.iter().filter_map(|(a, p)| p.slot.map(|s| (*a, s as u32))));
-        self.gear.gens.clear();
-        self.gear.gens.extend(self.peers.iter().map(|(a, p)| (*a, p.generation.unwrap_or(p.genidx))));
+        self.tell_gear_who_plays();
 
         let mut sf = [0u8; 16];
         sf[..8].copy_from_slice(&frame.to_le_bytes());
@@ -7261,7 +7266,7 @@ impl Session {
                 let now = Instant::now();
                 let dt = if frozen { 0.0 } else { now.saturating_duration_since(self.arena.sim_at).as_secs_f32() };
                 self.arena.sim_at = now;
-                b.fly(super::walls::doors::for_objects(self.gear.map_walls.as_deref(), self.info.level), super::body::disc(), dt);
+                b.fly(super::walls::doors::for_disc(self.gear.map_walls.as_deref(), self.info.level), super::body::disc(), dt);
                 let p = b.p;
                 let at = ((p[0] * 1000.0).round() as i32, (p[1] * 1000.0).round() as i32, (p[2] * 1000.0).round() as i32);
                 let before = self.arena.parked.replace(at);
@@ -7455,7 +7460,7 @@ impl Session {
             self.arena.flight_fill = None;
             return;
         }
-        let walls = super::walls::doors::for_objects(self.gear.map_walls.as_deref(), self.info.level);
+        let walls = super::walls::doors::for_disc(self.gear.map_walls.as_deref(), self.info.level);
         let Some(f) = self.arena.flight_fill.as_mut() else { return };
         // On from the last prediction (steps of at most `body::MAX_STEP`).
         while f.ahead < gap {

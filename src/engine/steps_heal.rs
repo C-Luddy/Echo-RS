@@ -324,6 +324,34 @@ mod tests {
         assert!(!s.peers[&who].t.queued_reliable.iter().any(|m| [HEAL_BUBBLE_PARAMS, HEAL_BUBBLE_ACTIVATE].contains(&m.0)));
     }
 
+    /// Two bubbles of 40 over 4 seconds at one place: both heal, or only one of them if a script wants that.
+    #[test]
+    fn one_bubble_heals_a_player_if_a_script_wants_that() {
+        for (alone, healed) in [(false, 20.0), (true, 10.0)] {
+            let fields = || json!({"healamount": {"r": 40.0}, "duration": {"r": 4.0}, "radius": {"r": 5.0}});
+            let mut s = match_with_values("mpl_values_two_bubbles", json!([
+                row(OBJECT, "R14NetHealBubble", "bubble", fields()),
+                row(OBJECT, "R14NetHealBubble", "other", fields()),
+            ]));
+            let who = s.slot_addr[0].unwrap();
+            s.gear.put_body(who, [1.0, 0.0, 0.0]);
+            s.gear.hurt(who, 60.0, crate::engine::gear::HURT_EXPLOSION, [0.0; 3], [0; 8], s.slot_addr[1]);
+            let life = |s: &Session| {
+                let life = s.gear.script_life(&who);
+                life.health + life.shield
+            };
+            let (hurt, began) = (life(&s), Instant::now());
+            s.scripts.clock = Some(began);
+            step(&mut s, "R15NetHealBubbleSetUniqueHealingOnlyNode", &on(&format!(r#", "arg1": {{"b": {alone}}}"#)));
+            for name in ["bubble", "other"] {
+                step(&mut s, "R15NetHealBubbleActivateNode", &format!(r#"{{"actor": {{"s": "{OBJECT:016x}"}}, "component": {{"s": "{:016x}"}}}}"#, symbol(name)));
+            }
+            s.scripts.clock = Some(began + Duration::from_secs(1));
+            before(&mut s);
+            assert_eq!((life(&s) - hurt).round(), healed);
+        }
+    }
+
     /// 40 over 4 seconds for the blue player inside, nothing for the orange one beside him, and it stops at its limit.
     #[test]
     fn a_bubble_heals_its_side_over_its_time() {

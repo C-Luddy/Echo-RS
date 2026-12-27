@@ -188,7 +188,7 @@ pub fn before(s: &mut Session) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::steps_players::tests::{actor, answers, match_with, run};
+    use super::super::steps_players::tests::{actor, answers, match_with, play, program, run};
     use super::*;
 
     /// The names as the game itself has them, by their hashes.
@@ -228,6 +228,18 @@ mod tests {
         assert_eq!(all(&s), full - 30.0);
         s.gear.script_heal(who, 10.0, None);
         assert_eq!(all(&s), full - 25.0);
+    }
+
+    /// Guards the way of a modifier's number into the script's variable, by which the script takes it off again.
+    #[test]
+    fn a_script_keeps_the_number_of_its_modifier() {
+        let mut s = match_with(&[(0, TEAM_BLUE)]);
+        let step = "R15NetPropertyModifierAddNode";
+        let add = |id: u32, next: &str| format!(r#"{{"id": "{id}", "do": "{step}", "in": {{"outscriptvarname": {{"s": "00000000000000ab"}}}}, "next": [{next}]}}"#);
+        let steps = [add(1, "1"), add(2, "")].join(", ");
+        let map = play(&mut s, &program(r#"{"name": "number", "type": "int", "hash": "00000000000000ab"}"#, &steps, "", vec![step]));
+        assert_eq!(map.variable(0, "number"), Value::Int(2));
+        assert_eq!(s.scripts.state.modifiers.all.iter().map(|m| m.id).collect::<Vec<_>>(), [1, 2]);
     }
 
     #[test]

@@ -41,7 +41,9 @@ pub struct User {
     pub slot: usize,
     /// His place among the users, by slot.
     index: usize,
-    team: u8,
+    pub team: u8,
+    /// Another side a script gave him: bit 0 blue, bit 1 orange.
+    sides: Option<u8>,
     team_slot: u16,
     platform: u64,
     pub combat_body: bool,
@@ -64,7 +66,8 @@ impl User {
 
     /// Blue 0, orange 1: this server moves the players when teams change ends, never the teams' sides.
     fn alignment(&self) -> Option<u8> {
-        matches!(self.team, TEAM_BLUE | TEAM_ORANGE).then_some(self.team)
+        let sides = self.sides.map(|sides| sides.trailing_zeros() as u8);
+        sides.or(matches!(self.team, TEAM_BLUE | TEAM_ORANGE).then_some(self.team))
     }
 
     pub fn stunned(&self) -> bool {
@@ -78,7 +81,7 @@ impl User {
 
 pub struct State {
     /// The scripts' frame the users were read in. Only maps that ask have them read.
-    read_in: u64,
+    pub read_in: u64,
     users: [Option<User>; MAX_SLOTS],
     /// The slot of the user at each place, and of the one in each seat of each team.
     by_index: [u8; MAX_SLOTS],
@@ -390,6 +393,11 @@ fn users(s: &mut Session) -> &State {
         s.read_users();
     }
     &s.scripts.state.players
+}
+
+/// The id of the user in a slot.
+pub fn user_in(s: &mut Session, slot: usize) -> Option<u32> {
+    users(s).users.get(slot).copied().flatten().map(|u| u.id)
 }
 
 pub fn user_by_id(s: &mut Session, id: u32) -> Option<User> {
@@ -731,6 +739,7 @@ impl Session {
                 slot,
                 index,
                 team: p.team,
+                sides: self.scripts.state.more_players.sides_of(id, p.team),
                 team_slot: p.team_slot,
                 platform: p.xpid.map_or(0, |x| x[0]),
                 combat_body: self.combat.is_some() || self.gear.stun_allowed(*addr, &[]),
@@ -814,6 +823,7 @@ pub(super) mod tests {
             s.slot_addr[slot] = Some(a);
             s.peers.insert(a, p);
         }
+        s.tell_gear_who_plays();
         s
     }
 
@@ -821,7 +831,7 @@ pub(super) mod tests {
         player_actor(slot, 0)
     }
 
-    fn play(s: &mut Session, program: &str) -> Map<Session> {
+    pub fn play(s: &mut Session, program: &str) -> Map<Session> {
         let program = Program::<Session>::load(program, &Limits::default()).unwrap_or_else(|p| panic!("{p:?}\n{program}"));
         assert_eq!(program.missing_steps(), &[] as &[String]);
         let mut map = Map::new(vec![Row::new(Arc::new(program), 7, 8)], 1, Limits::default()).unwrap();
@@ -867,7 +877,7 @@ pub(super) mod tests {
         play(s, &program("", &format!(r#"{{"id": "1", "do": "{step}", "in": {inputs}, "next": []}}"#), "", vec![step]));
     }
 
-    fn program(vars: &str, steps: &str, values: &str, mut needs: Vec<&str>) -> String {
+    pub fn program(vars: &str, steps: &str, values: &str, mut needs: Vec<&str>) -> String {
         needs.sort();
         needs.dedup();
         format!(

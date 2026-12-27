@@ -135,6 +135,7 @@ impl Default for Touched {
 const PLACE_OF: &[&str] = &["actor", "component", "space"];
 const SET_POSITION: &[&str] = &["actor", "space", "transform", "position", "position.x", "position.y", "position.z"];
 const SET_SCALE: &[&str] = &["actor", "space", "transform", "nonuniform", "scale", "nuscale", "nuscale.x", "nuscale.y", "nuscale.z"];
+const ZONE_SCALE: &[&str] = &["actor", "component", "nonuniform", "scale", "nuscale", "nuscale.x", "nuscale.y", "nuscale.z"];
 const IN_VOLUME: &[&str] = &[
     "actor",
     "volume",
@@ -296,6 +297,14 @@ pub fn steps() -> Vec<HostStep<Session>> {
         HostStep::act("TransformSetRotationNode", SET_TURN, set_rotation),
         HostStep::act("TransformSetScaleNode", SET_SCALE, set_scale),
         HostStep::act("TeleportNode", TELEPORT, teleport),
+        HostStep::act("EventSetScaleNode", ZONE_SCALE, |s, c| {
+            let size = if c.flag(2) { vector(c, 4) } else { [c.real(3); 3] };
+            let part = c.symbol(1);
+            if size.iter().all(|x| x.is_finite()) {
+                s.scripts.state.objects.scale_zones(own_if_unset(c, 0), |name| is_nobody(part) || is_nobody(name) || name == part, size);
+            }
+            Act::Done
+        }),
         HostStep::act("TransformSetParentNode", HANG, hang),
         HostStep::act("TransformDetachFromParentNode", &["actor", "actor.nodeid", "component", "ignorephysics"], let_go),
         HostStep::ask("DistanceExpression", "output", DISTANCE, distance),
@@ -408,6 +417,15 @@ pub fn steps() -> Vec<HostStep<Session>> {
     }));
     rows.extend(numbers!("TransformExpression", "scale", PLACE_OF, |s: &mut Session, c: &Call| s.asked_place(c).size));
     rows.extend(numbers!("TransformExpression", "rotation", PLACE_OF, |s: &mut Session, c: &Call| s.asked_place(c).turn, 0 "x", 1 "y", 2 "z", 3 "w"));
+    rows.extend(numbers!(
+        "ForwardToEulerOrientationExpression",
+        "output",
+        &["forward", "forward.x", "forward.y", "forward.z"],
+        |_: &mut Session, c: &Call| objects::angles_towards(vector(c, 0))
+    ));
+    rows.extend(numbers!("R15NetPhysicsExpression", "output", &["actor", "component"], |s: &mut Session, c: &Call| {
+        s.scripts.state.objects.place(own_if_unset(c, 0)).at
+    }));
     rows.extend(numbers!("RotationToEulerExpression", "euler", TURN, |_: &mut Session, c: &Call| objects::to_angles(rotation(c, 0))));
     rows.extend(numbers!(
         "BuildRotationExpression",
@@ -611,6 +629,12 @@ impl State {
     fn set_zone_radius(&mut self, actor: u64, part: u64, radius: f32) {
         if let Some(o) = self.row(actor).and_then(|row| self.objects.get(row)) {
             self.zones.set_radius(o.zones(), |name| is_nobody(part) || name == part, [PLAYER_ENTERED, PLAYER_LEFT], radius);
+        }
+    }
+
+    fn scale_zones(&mut self, actor: u64, which: impl Fn(u64) -> bool, size: V3) {
+        if let Some(o) = self.row(actor).and_then(|row| self.objects.get(row)) {
+            self.zones.scale(o.zones(), which, size, &o.world);
         }
     }
 
@@ -1919,8 +1943,23 @@ pub mod tests {
         close(ask(s, "rotation", "RotationFromAngleAxisExpression", "rotation", "angle r 90, axis v [0;2;0]"), &[0.0, half, 0.0, half]);
         close(ask(s, "rotation", "BuildRotationExpression", "rotation", "forward v [1;0;0], up v [0;1;0]"), &[0.0, half, 0.0, half]);
         close(ask(s, "real3", "RotationToEulerExpression", "euler", "rotation v [0;0.70710678;0;0.70710678]"), &[0.0, 90.0, 0.0]);
+        close(ask(s, "real3", "ForwardToEulerOrientationExpression", "output", "forward v [1;0;0]"), &[0.0, 90.0, 0.0]);
+        close(ask(s, "real3", "ForwardToEulerOrientationExpression", "output", "forward v [0;0;1]"), &[0.0, 180.0, 0.0]);
         let (step, turned) = ("in v [0;0;0;1], target v [0;0.70710678;0;0.70710678], step r 30", 15f32.to_radians());
         close(ask(s, "rotation", "RotationStepToTargetExpression", "result", step), &[0.0, turned.sin(), 0.0, turned.cos()]);
+    }
+
+    #[test]
+    fn the_disc_passes_through_what_a_script_excepts() {
+        let s = &mut yard(&[]);
+        put_moving_walls(s, 1, [0.0; 3]);
+        let pair = format!("actornodeid s {:016x}, otheractornodeid s {DISC}", 0xb000);
+        let hit = |s: &Session| crate::engine::walls::doors::for_disc(s.gear.map_walls.as_deref(), s.info.level).first_hit([0.0; 3], [8.0, 0.0, 0.0]).map(|h| h.0);
+        assert_eq!(hit(s), Some(0.625));
+        run(s, "AddCollisionExclusionNode", &pair);
+        assert_eq!(hit(s), None);
+        run(s, "RemoveCollisionExclusionNode", &pair);
+        assert_eq!(hit(s), Some(0.625));
     }
 
     /// The disc as an object: placed, thrown, held and given back by scripts.
@@ -1935,10 +1974,23 @@ pub mod tests {
         close(ask(s, "real3", "PhysicsExpression", "linearvelocity", &format!("{disc}, space i 2")), &[0.0, 0.0, 12.0]);
         close(ask(s, "real3", "PhysicsExpression", "angularvelocity", &format!("{disc}, space i 2")), &[0.0, 5.0, 0.0]);
 
+        // Sent somewhere while it flies, and put there at once: it flies on as before.
+        run(s, "TransformSetPositionNode", &format!("{disc}, space i 2, position v [1;2;20]"));
+        run(s, "PhysicsWarpInPlaceNode", &disc);
+        before(s);
+        close(ask(s, "real3", "PhysicsExpression", "linearvelocity", &format!("{disc}, space i 2")), &[0.0, 0.0, 12.0]);
+        assert!((s.disc_body().p[2] - 20.0).abs() < 1.0, "{:?}", s.disc_body().p);
+        close(ask(s, "real3", "R15NetPhysicsExpression", "output", &format!("actor s {ORANGE_PLATE}")), &[10.0, -1.0, 0.0]);
+
         // Player 2 has grabbed it.
         (s.arena.server_disc, s.arena.parked, s.arena.sim, s.arena.disc_owner) = (false, None, None, 2);
         let touch = &mut s.scripts.state.objects.disc_touch;
-        (touch.held, touch.owner) = (true, 2);
+        (touch.held, touch.owner, touch.team) = (true, 2, TEAM_ORANGE);
+        let holders = |s: &mut Session| [-1, 0, 1].map(|side| ask(s, "int", "R15NetTouchInteractObjectiveHoldersExpression", "holderscount", &format!("{disc}, alignment i {side}")).int());
+        assert_eq!(holders(s), [1, 0, 1]);
+        let kept_out = echo_script::symbol("Disable Objectives");
+        run(s, "R15NetAddModifierTagNode", &format!("actor s {:016x}, modifiername s {kept_out:016x}, duration r 9", actor(2)));
+        assert_eq!(holders(s), [0; 3], "he may not take part in objectives");
         let holder = format!("playeractor s {:016x}", actor(2));
         let held = Value::Symbol(u64::from_str_radix(DISC, 16).unwrap());
         assert_eq!(ask(s, "symbol", "R15HeldObjectActorNodeIdExpression", "actornodeid", &holder), held);

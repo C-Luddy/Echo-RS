@@ -102,6 +102,15 @@ pub fn to_angles(q: Turn) -> V3 {
     [up.asin(), about_y, about_z].map(f32::to_degrees)
 }
 
+/// The angles of the shortest turn from +z to `forward`. Straight along +z the game answers for the way back.
+pub fn angles_towards(forward: V3) -> V3 {
+    let Some(way) = unit(forward) else { return [0.0; 3] };
+    let turned = way[2].abs() < 1.0;
+    let axis = unit(cross([0.0, 0.0, 1.0], way)).filter(|_| turned).unwrap_or([0.0, 1.0, 0.0]);
+    let angle = if turned { way[2].acos() } else { std::f32::consts::PI };
+    to_angles(about(axis, angle))
+}
+
 /// The turn that points +z along `forward` with +y as near to `up` as it gets.
 pub fn looking(forward: V3, up: V3) -> Turn {
     let Some(z) = unit(forward) else { return NO_TURN };

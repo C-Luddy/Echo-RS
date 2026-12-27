@@ -8,6 +8,7 @@ use echo_script::{Act, Call, HostStep, Value, symbol};
 use echo_server_map::{ServerMap, SetValue};
 
 use super::steps_objects::{four, numbers, own_if_unset};
+use super::steps_players::user_in;
 use super::*;
 
 /// Lists of a match and values in all of them together, at most.
@@ -90,6 +91,7 @@ pub fn steps() -> Vec<HostStep<Session>> {
         })
         .price(64),
         HostStep::act("ClearListNode", LIST, clear).price(2),
+        HostStep::act("R15NetGetHumanOnlyUsersNode", &["actor", "componentname"], list_users).price(16),
         HostStep::ask("ListExpression", "size", LIST, |s, c| Value::Int(size(s, c))),
         HostStep::ask("ListExpression", "sizem1", LIST, |s, c| Value::Int((size(s, c) - 1).max(0))),
         HostStep::ask("ListExpression", "maxsize", LIST, |s, c| Value::Int(list(s, c).and_then(|l| l.most).map_or(-1, |n| n as i32))),
@@ -172,7 +174,26 @@ fn changed(s: &mut Session, c: &Call, event: u64) -> Act {
 }
 
 fn add(s: &mut Session, c: &Call) -> Act {
-    let Some((kind, value)) = value(c) else { return Act::Done };
+    value(c).map_or(Act::Done, |(kind, value)| push(s, c, kind, value))
+}
+
+/// The list holds all users' ids afterwards. Everybody here is a human: this server has no bots.
+fn list_users(s: &mut Session, c: &Call) -> Act {
+    let kind = list(s, c).map_or(INT, |l| l.kind);
+    clear(s, c);
+    for slot in 0..MAX_SLOTS {
+        let Some(id) = user_in(s, slot) else { continue };
+        let value = match kind {
+            INT => Value::Int(id as i32),
+            SYMBOL => Value::Symbol(id.into()),
+            _ => return Act::Done,
+        };
+        push(s, c, kind, value);
+    }
+    Act::Done
+}
+
+fn push(s: &mut Session, c: &Call, kind: u64, value: Value) -> Act {
     let state = &mut s.scripts.state.lists;
     let key = key(state, c);
     if state.values >= MOST || (state.lists.len() >= MOST && !state.lists.contains_key(&key)) {
@@ -254,6 +275,17 @@ mod tests {
         assert_eq!(all(&mut s), [9, 0, 0, 0]);
         run(&mut s, "ClearListNode", "{}");
         assert_eq!((sizes(&mut s)[0], s.scripts.state.lists.values), (Value::Int(0), 0));
+    }
+
+    /// Guards that the ids are ones the questions about users take, and that a second fill doesn't add to the first.
+    #[test]
+    fn a_list_is_filled_with_the_users() {
+        let mut s = match_with(&[(0, 0), (3, 1)]);
+        for _ in 0..2 {
+            run(&mut s, "R15NetGetHumanOnlyUsersNode", "{}");
+        }
+        let second = r#"{"index": {"i": 1}}"#;
+        assert_eq!(answers(&mut s, &[("ListExpression", "size", "{}"), ("ListItemAtIndexExpression", "intval", second)]), [Value::Int(2), Value::Int(3)]);
     }
 
     /// Guards what the level put into a list, and its greatest length.

@@ -11,6 +11,12 @@ use crate::program::{
 };
 use crate::value::{Text, TextId, Type, Value, real_of, symbol_of};
 
+mod states;
+mod switches;
+
+pub(crate) use states::{CHANGING, CURRENT, NO_STACK, STACK, Stack};
+pub(crate) use switches::{SCRIPT, Switch, Switched};
+
 pub(crate) const NOBODY: u16 = u16::MAX;
 const NO_START: u16 = u16::MAX;
 /// Most faults a script's memory of them can hold.
@@ -95,6 +101,8 @@ struct Body {
     /// The thread that waits for it here, or who waits in another script.
     owner: u16,
     reply: Option<Reply>,
+    /// Of a state's function: the number of its stack among the map's.
+    stack: u32,
     /// The script's turn it began in.
     turn: u32,
 }
@@ -105,6 +113,7 @@ const NO_BODY: Body = Body {
     first: NOBODY,
     owner: NOBODY,
     reply: None,
+    stack: NO_STACK,
     turn: 0,
 };
 
@@ -138,6 +147,8 @@ pub(crate) struct Rest {
 pub(crate) struct Reply {
     pub script: u32,
     thread: u16,
+    /// Which life of that script. One that ended waits for nobody any more.
+    life: u32,
 }
 
 /// A function another script called has ended. With the script and body that hold its outputs, unless it never ran.
@@ -154,6 +165,8 @@ pub(crate) struct CallOut {
     pub to: Place,
     pub args: [Value; PARAMS],
     pub reply: Option<Reply>,
+    /// Instead of a function of the file: that of a state, by its stack and first step.
+    pub state: Option<(u32, u32)>,
 }
 
 /// Which places are taken. Finds the lowest free one, and the next taken one, 64 at a time.
@@ -226,8 +239,16 @@ pub(crate) struct Script {
     from_players: Vec<Event>,
     from_server: Vec<Event>,
     pub calls_out: Vec<CallOut>,
+    /// The number of its first stack of states among the map's.
+    pub first_stack: u32,
+    /// Threads its states have begun, which run after the others.
+    fired: Vec<u16>,
     seed: u64,
     started: bool,
+    /// Another script has set it running and nobody has stopped it.
+    runs: bool,
+    /// How often all its threads were ended.
+    life: u32,
     /// The frame `work` belongs to.
     frame: u32,
     /// Nothing happens in here before this time unless somebody calls. 0: look again next frame.
@@ -265,6 +286,7 @@ impl Script {
             + (p.starts.len() + p.counters) * size_of::<u32>()
             + p.calls_out * size_of::<CallOut>()
             + p.names() * INDEX_BYTES
+            + p.stacks.iter().map(Stack::bytes).sum::<usize>()
             + if p.events().next().is_none() {
                 0
             } else {
@@ -293,8 +315,12 @@ impl Script {
             from_players: Vec::new(),
             from_server: Vec::new(),
             calls_out: Vec::new(),
+            first_stack: 0,
+            fired: Vec::with_capacity(p.stacks.len()),
             seed: seed.max(1),
             started: false,
+            runs: false,
+            life: 0,
             frame: 0,
             wake: 0,
             turn: Turn::default(),
@@ -533,7 +559,7 @@ impl Script {
         self.bodies.get_mut(usize::from(b))
     }
 
-    /// Begins a function for another script. False if it can't: nobody shall wait for its end then.
+    /// Begins a function for another script, or one of its state of `stack`. None if it can't: nobody shall wait for its end then.
     pub fn called<H>(
         &mut self,
         p: &Program<H>,
@@ -541,13 +567,12 @@ impl Script {
         step: u32,
         reply: Option<Reply>,
         (inputs, texts): &Parcel,
-    ) -> bool {
+        stack: u32,
+    ) -> Option<u16> {
         if step == NOWHERE || self.stopped {
-            return false;
+            return None;
         }
-        let Some(b) = self.rooms.take(p.seats) else {
-            return false;
-        };
+        let b = self.rooms.take(p.seats)?;
         let Some(first) = self.arm(
             now,
             Thread {
@@ -558,7 +583,7 @@ impl Script {
             p.threads,
         ) else {
             self.rooms.give(b);
-            return false;
+            return None;
         };
         self.owed = self
             .owed
@@ -569,12 +594,13 @@ impl Script {
             first,
             owner: NOBODY,
             reply,
+            stack,
             turn: self.turn.number,
         };
         self.begin_function(p, b, body, inputs, |_, k| {
             texts.get(k).copied().unwrap_or(Text::EMPTY)
         });
-        true
+        Some(first)
     }
 
     /// What an ended function leaves for the script that called it. Its room is free after that.
@@ -589,7 +615,8 @@ impl Script {
 
     /// The function this thread called in another script has ended.
     pub fn answered<H>(&mut self, p: &Program<H>, reply: Reply, outputs: Option<&Parcel>) {
-        let Some(thread) = self.thread_mut(reply.thread) else {
+        let life = self.life;
+        let Some(thread) = self.thread_mut(reply.thread).filter(|_| reply.life == life) else {
             return;
         };
         thread.count = 2;
@@ -641,6 +668,8 @@ pub(crate) struct Shared {
     pub late: bool,
     /// It was used up in the middle of handing out an event, which is finished first.
     pub late_after: bool,
+    /// The script whose turn it was then.
+    pub cut_off: u32,
     pub sent: Vec<Event>,
     pub answers: Vec<Answer>,
     /// For the log, and how many there were since the match began.
@@ -658,6 +687,12 @@ pub(crate) struct Shared {
     pub functions: Places,
     /// The first script with a function, for calls that name no object.
     pub any_function: Index<u64, Place>,
+    /// The stacks of states of all scripts.
+    pub stacks: Vec<Stack>,
+    /// Their numbers, by object and component. Under another key, the scripts themselves.
+    pub state_stacks: Places,
+    /// Scripts to start and stop when the frame is over.
+    pub switched: Vec<Switched>,
 }
 
 /// Lists by key, made once.
@@ -785,6 +820,7 @@ impl Shared {
             looks: 0,
             late: false,
             late_after: false,
+            cut_off: 0,
             sent: Vec::new(),
             answers: Vec::new(),
             news: Vec::new(),
@@ -795,6 +831,9 @@ impl Shared {
             variables,
             functions,
             any_function,
+            stacks: Vec::new(),
+            state_stacks: Places::new(Vec::new()),
+            switched: Vec::new(),
         }
     }
 
@@ -911,10 +950,10 @@ impl<H: Host> Frame<'_, H> {
         self.delivering = true;
         if !self.script.started {
             self.script.started = true;
-            self.arm_starts(On::Init);
+            self.script.arm_starts(self.program, self.shared.now, On::Init);
             // As in the game, those have run once and may have ended before the others begin.
             self.run_threads();
-            self.arm_starts(On::Start);
+            self.script.arm_starts(self.program, self.shared.now, On::Start);
         }
         if !self.script.from_server.is_empty() {
             let mut events = std::mem::take(&mut self.script.from_server);
@@ -936,6 +975,7 @@ impl<H: Host> Frame<'_, H> {
             ..Turn::default()
         };
         self.run_threads();
+        self.run_states();
         if self.over() {
             self.script.wake = 0;
             self.script.turn.moved = true;
@@ -960,21 +1000,6 @@ impl<H: Host> Frame<'_, H> {
             self.script.rest = rest.unwrap_or_default();
         }
         self.script.turn.last = rest;
-    }
-
-    fn arm_starts(&mut self, on: On) {
-        for (k, start) in self.program.starts.iter().enumerate() {
-            if start.on == on {
-                let thread = Thread {
-                    step: start.step,
-                    start: k as u16,
-                    init: on == On::Init,
-                    ..IDLE
-                };
-                self.script
-                    .arm(self.shared.now, thread, self.program.threads);
-            }
-        }
     }
 
     fn run_threads(&mut self) {
@@ -1182,6 +1207,9 @@ impl<H: Host> Frame<'_, H> {
             }
             if body.alive == 0 {
                 self.script.wake = 0;
+                if body.stack != NO_STACK {
+                    self.shared.state_function_ended(body.stack);
+                }
                 if body.owner == NOBODY {
                     match body.reply.take() {
                         // It keeps its room until the outputs are fetched, after this script's turn.
@@ -1220,7 +1248,9 @@ impl<H: Host> Frame<'_, H> {
         self.look_from(t, thread.cause);
         let since = self.shared.now - thread.arrived;
         let asks_for_inputs = match step.what {
-            Do::RandomDelay(..) | Do::CallElsewhere { .. } => thread.count == 0,
+            Do::RandomDelay(..) | Do::CallElsewhere { .. } | Do::State(..) | Do::Script(..) => {
+                thread.count == 0
+            }
             Do::While(_) | Do::Call { .. } => ended.is_none(),
             _ => true,
         };
@@ -1553,6 +1583,8 @@ impl<H: Host> Frame<'_, H> {
                     }
                 }
             }
+            Do::State(way, inputs) => return self.change_state(t, &thread, *way, *inputs, exit(0)),
+            Do::Script(what, inputs) => return self.switch_script(t, &thread, *what, *inputs, exit(0)),
             Do::Skip => exit(0),
             Do::End => Look::Go(NOWHERE),
         })
@@ -1587,6 +1619,7 @@ impl<H: Host> Frame<'_, H> {
                 &mut self.shared.late
             };
             *late = true;
+            self.shared.cut_off = self.script.id;
         }
     }
 
@@ -1693,6 +1726,7 @@ impl<H: Host> Frame<'_, H> {
             first,
             owner: t,
             reply: None,
+            stack: NO_STACK,
             turn: self.script.turn.number,
         };
         if let Some(from) = inputs {
@@ -1845,9 +1879,15 @@ impl<H: Host> Frame<'_, H> {
         let reply = wait.then_some(Reply {
             script: self.script.id,
             thread: t,
+            life: self.script.life,
         });
         self.script.turn.moved = true;
-        self.script.calls_out.push(CallOut { to, args, reply });
+        self.script.calls_out.push(CallOut {
+            to,
+            args,
+            reply,
+            state: None,
+        });
         if !wait {
             return Some(next);
         }
