@@ -64,10 +64,10 @@ Measured on v0.8.7, before `beta` sent only changes, and not measured again on v
 | Memory, combat with 8 players | 17 MB | 73 MB by its file |
 
 A map's scripts take about 45 µs a frame on average in arena and Dyson; the longest frame took 0.8 ms.
-On v0.9.0 a full arena with 8 players cost 73.8 ms of processor time for each second of play by the built-in rules and 83.4 ms by a file, against 76.8 ms before; 71 MB of memory by a file.
+On v0.9.2 a full arena with 8 players costs 43.6 ms of processor time for each second of play by the built-in rules and 53.0 ms by a file, against 45.2 ms before; 70 MB of memory by a file instead of 7.
 
 ## Not tested yet
-- Combat and lobby by a file in Echo VR itself, a beta server, Quest, Linux, servers that run for days.
+- Combat and lobby by a file in Echo VR itself, a beta server, Quest, servers that run for days.
 - The real list. Downloads were tried against a made-up one on the same PC.
 - A server with real players' accounts. **Copy your `accounts` folder before you try this branch.**
 
