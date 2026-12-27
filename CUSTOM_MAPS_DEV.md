@@ -1,8 +1,8 @@
 # Custom maps for Echo-RS: in development
 
 > **Still in development and testing. Don't use this branch for a public server yet.**
-> So far only test clients have played on it. Nobody has joined a custom map on it with Echo VR itself, and it has not run on a beta server.
-> It has everything of `beta` up to `f199d9c` (v0.9.0). It began on `1d287c1` (v0.8.7).
+> Tested in the real game: a show map and the arena, before `beta`'s v0.9.1 and v0.9.2 were merged. Everything else, and this state, was played by test clients only. It has not run on a beta server.
+> It has everything of `beta` up to `705c876` (v0.9.2). It began on `1d287c1` (v0.8.7).
 
 Echo-RS knows the objects, goals and walls of the game's own levels. This branch lets it host any map: it reads them from one small file for each map, `<level>.server.json`, which the map's editor (EchoConstruct) writes. The map's own game mode can be in that file too, as a script that the server runs.
 
@@ -54,11 +54,11 @@ Nothing here is made for one map or one mode. The arena, combat and lobby files 
 - Two changes of one account at the same instant are saved in the right order.
 - On Windows the server opens its UDP game ports for itself alone.
 
-How often and how the server sends its messages is `beta`'s: only what changed goes out (v0.8.8), for custom maps too.
+How often and how the server sends its messages is `beta`'s (v0.9.2), for custom maps too: a variable goes out when it changes and again until the player has confirmed it.
 So is the size of teams: four at most in a public arena (v0.9.0). A map's `team_size` can only make it smaller.
 
 ## What we measured
-Measured on v0.8.7, before `beta` sent only changes; not measured again since. With test clients on one PC (Ryzen, 4.3 GHz), 60 full servers at once:
+Measured on v0.8.7, before `beta` sent only changes, and not measured again on v0.9.2. With test clients on one PC (Ryzen, 4.3 GHz), 60 full servers at once:
 
 | | Before | This branch |
 |---|---|---|
@@ -68,14 +68,16 @@ Measured on v0.8.7, before `beta` sent only changes; not measured again since. W
 | Memory, combat with 8 players | 17 MB | 73 MB by its file |
 
 A map's scripts take about 45 µs a frame on average in arena and Dyson; the longest frame took 0.8 ms.
-The whole test suite with both new crates, on v0.9.0: 756 passed, 0 failed, 18 ignored.
+On v0.9.0 a full arena with 8 players cost 73.8 ms of processor time for each second of play by the built-in rules and 83.4 ms by a file, against 76.8 ms before; 71 MB of memory by a file.
 
 ## Not tested yet
-- Echo VR itself, a beta server, Quest, Linux, servers that run for days.
+- Combat and lobby by a file in Echo VR itself, a beta server, Quest, Linux, servers that run for days.
 - The real list. Downloads were tried against a made-up one on the same PC.
 - A server with real players' accounts. **Copy your `accounts` folder before you try this branch.**
 
 ## Known limits
+- Of the 1,664 kinds of steps in the game's own scripts, 9 are missing, 262 are built without a test of their own, and 541 can't be exported by the editor.
+- 16 of the engine's events don't reach scripts yet. Turrets that nobody holds don't shoot.
 - Two teams at most. No computer players. No new weapons or ways to move, because those are in the game itself.
 - Private combat on the game's own levels keeps the built-in rules while EchoCombat is on.
 - Changed variables are hardly limited: a map that changes 900 of them in every frame cost each player about 720 KB a second on v0.8.7.
