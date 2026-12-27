@@ -7,7 +7,8 @@ use crate::host::{Event, Host};
 use crate::limits::{Limits, price};
 use crate::program::{Kind, PARAMS, Problem, ProblemKind, Program, plain};
 use crate::run::{
-    Answer, CallOut, Cause, Desk, Frame, Index, Listeners, NOBODY, Place, Places, Script, Shared,
+    Answer, CHANGING, CURRENT, CallOut, Cause, Desk, Frame, Index, Listeners, NOBODY, NO_STACK, Place, Places, SCRIPT, STACK,
+    Script, Shared, Stack,
 };
 use crate::value::{Text, Value};
 
@@ -74,11 +75,14 @@ struct Names {
     variables: Vec<((u64, u64, u64), Place)>,
     functions: Vec<((u64, u64, u64), Place)>,
     any_function: Vec<(u64, Place)>,
+    /// By object, [`STACK`] and component: the numbers of the stacks of states. With [`SCRIPT`]: the scripts.
+    stacks: Vec<((u64, u64, u64), Place)>,
 }
 
 impl Names {
     fn add<H>(&mut self, script: &Script, program: &Program<H>) {
         let (id, actor, module) = (script.id, script.actor, script.module);
+        self.stacks.push(((actor, SCRIPT, module), (id, 0)));
         for (event, listener) in program.events() {
             match &listener.senders {
                 None => self.listeners.push(((event, None), id)),
@@ -98,6 +102,12 @@ impl Names {
             for hash in function.hashes.into_iter().filter(|h| *h != 0) {
                 self.functions.push(((actor, hash, module), (id, k)));
                 self.any_function.push((hash, (id, k)));
+            }
+        }
+        for (stack, k) in program.stacks.iter().zip(script.first_stack..) {
+            self.stacks.push(((actor, STACK, stack.name), (k, 0)));
+            for (what, variable) in [(CURRENT, stack.current), (CHANGING, stack.changing)] {
+                self.variables.push(((actor, what, stack.name), (id, variable)));
             }
         }
     }
@@ -189,6 +199,7 @@ impl<H: Host> Map<H> {
         let mut names = Names::default();
         let mut desks: Vec<Desk> = Vec::new();
         let mut desk_of = HashMap::new();
+        let mut stacks = Vec::new();
         for (row, id) in rows.into_iter().zip(0u32..) {
             // Seeds in a row would make the first random numbers look alike.
             let own_seed = seed
@@ -200,6 +211,8 @@ impl<H: Host> Map<H> {
                 script.assign(variable, value, text);
             }
             script.know_itself();
+            script.first_stack = stacks.len() as u32;
+            stacks.extend(row.program.stacks.iter().map(|stack| Stack::new(id, stack)));
             names.add(&script, &row.program);
             scripts.push(script);
             let desk = *desk_of.entry(Arc::as_ptr(&row.program)).or_insert_with(|| {
@@ -211,15 +224,17 @@ impl<H: Host> Map<H> {
         let listeners = Listeners::new(names.listeners);
         let variables = Places::new(names.variables);
         let count = scripts.len() as u32;
+        let mut shared = Shared::new(
+            most_values,
+            scripts.len(),
+            listeners,
+            variables,
+            Places::new(names.functions),
+            Index::first(names.any_function),
+        );
+        (shared.stacks, shared.state_stacks) = (stacks, Places::new(names.stacks));
         Ok(Map {
-            shared: Shared::new(
-                most_values,
-                scripts.len(),
-                listeners,
-                variables,
-                Places::new(names.functions),
-                Index::first(names.any_function),
-            ),
+            shared,
             programs,
             scripts,
             desks,
@@ -313,7 +328,18 @@ impl<H: Host> Map<H> {
         }
         self.shared.wake(id as usize);
         let step = program.functions.get(k as usize).map(|f| f.step);
-        step.is_some_and(|step| script.called(program, self.shared.now, step, None, &inputs))
+        step.is_some_and(|step| {
+            let now = self.shared.now;
+            script
+                .called(program, now, step, None, &inputs, NO_STACK)
+                .is_some()
+        })
+    }
+
+    /// The script that was running when the last frame's time was used up.
+    pub fn cut_off(&self) -> Option<&str> {
+        let program = self.shared.late.then(|| self.programs.get(self.shared.cut_off as usize));
+        program.flatten().map(|(program, _)| program.name())
     }
 
     /// Runs all scripts once. `now_us` counts microseconds from the start of the session. Some: the match is over
@@ -381,12 +407,14 @@ impl<H: Host> Map<H> {
                     self.shared.tell(format!("a script is stopped: {}", script.fault_text));
                 }
                 script.let_go(&mut self.shared.answers);
+                self.shared.let_go_of_states(script.id);
             }
             let scripts = &self.scripts;
             let runs = |id: &u32| scripts.get(*id as usize).is_some_and(|s| !s.stopped);
             self.shared.listeners.retain(runs);
         }
         self.answer_callers();
+        self.switch_scripts();
         let mut all_sent = std::mem::take(&mut self.shared.sent);
         for sent in all_sent.drain(..) {
             host.sent(&sent);
@@ -515,6 +543,51 @@ impl<H: Host> Map<H> {
         }
     }
 
+    /// Starts and stops the scripts that others asked for.
+    fn switch_scripts(&mut self) {
+        let mut done = 0;
+        // Stopping one can stop those it runs.
+        while let Some(switched) = self.shared.switched.get(done).copied() {
+            done += 1;
+            let id = switched.script as usize;
+            if let Some(from) = switched.heir_of {
+                self.hand_over_objects(from as usize, id);
+            }
+            let (Some(script), Some((program, _))) = (self.scripts.get_mut(id), self.programs.get(id)) else {
+                continue;
+            };
+            if switched.runs {
+                script.begin_run(program, self.shared.now);
+            } else {
+                script.end_run(program, &mut self.shared);
+            }
+            self.shared.wake(id);
+        }
+        self.shared.switched.clear();
+        self.answer_callers();
+    }
+
+    /// A sub script gets the objects its caller has in variables of the same names.
+    fn hand_over_objects(&mut self, from: usize, to: usize) {
+        let (Some((giver, _)), Some((taker, _))) = (self.programs.get(from), self.programs.get(to)) else {
+            return;
+        };
+        let Ok([source, script]) = self.scripts.get_disjoint_mut([from, to]) else {
+            return;
+        };
+        let named = |p: &Program<H>| -> Vec<(u64, usize)> {
+            let variables = p.variables.iter().enumerate();
+            variables.filter(|(_, v)| v.names_object && v.hash != 0).map(|(k, v)| (v.hash, k)).collect()
+        };
+        let given: HashMap<u64, usize> = named(giver).into_iter().collect();
+        for (hash, k) in named(taker) {
+            let object = given.get(&hash).map(|k| source.value(*k));
+            if let Some(object) = object.filter(|o| o.somebody().is_some()) {
+                script.assign(k, object, Text::EMPTY);
+            }
+        }
+    }
+
     fn deliver_calls(&mut self) {
         let mut callers = std::mem::take(&mut self.callers);
         for from in callers.drain(..) {
@@ -527,6 +600,9 @@ impl<H: Host> Map<H> {
                     // No thread was free for it: the caller goes on.
                     let answer = |to| Answer { to, from: None };
                     self.shared.answers.extend(call.reply.map(answer));
+                    if let Some((stack, _)) = call.state {
+                        self.shared.state_function_ended(stack);
+                    }
                 }
             }
             if let Some(caller) = self.scripts.get_mut(from) {
@@ -549,8 +625,16 @@ impl<H: Host> Map<H> {
         ) else {
             return false;
         };
-        let step = program.functions.get(function as usize).map(|f| f.step);
-        step.is_some_and(|step| script.called(program, self.shared.now, step, call.reply, &inputs))
+        let (stack, step) = match call.state {
+            Some((stack, step)) => (stack, Some(step)),
+            None => (NO_STACK, program.functions.get(function as usize).map(|f| f.step)),
+        };
+        step.is_some_and(|step| {
+            let now = self.shared.now;
+            script
+                .called(program, now, step, call.reply, &inputs, stack)
+                .is_some()
+        })
     }
 
     fn spend(&mut self, work: u32) {

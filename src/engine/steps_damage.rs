@@ -134,7 +134,17 @@ pub fn most_shield(s: &mut Session, c: &Call) -> f32 {
 pub fn life(s: &mut Session, c: &Call) -> Option<ScriptLife> {
     if let Some(wall) = breakable(s, c) {
         let (health, _) = s.gear.barrier_life(wall)?;
-        return Some(ScriptLife { health, shield: 0.0, dead: health <= 0.0, shooter: s.breakable_hit_by(wall), hit: Default::default() });
+        return Some(ScriptLife {
+            health,
+            shield: 0.0,
+            dead: health <= 0.0,
+            shooter: s.breakable_hit_by(wall),
+            gun: 0,
+            respawning: false,
+            since_hit: None,
+            since_death: None,
+            hit: Default::default(),
+        });
     }
     let slot = player_input(s, c, 0)?.slot;
     if s.scripts.state.damage.read_in != s.scripts.frames {
@@ -482,7 +492,7 @@ pub mod tests {
     fn a_script_that_heals_leaves_the_regeneration_flag_alone() {
         let mut s = match_with(&[(0, TEAM_BLUE)]);
         let who = s.slot_addr[0].unwrap();
-        s.gear.hurt(who, 170.0, 4, [0.0; 3], [1; 8], None);
+        s.gear.hurt(who, 170.0, crate::engine::gear::HURT_EXPLOSION, [0.0; 3], [1; 8], None);
         let flag = |out: Vec<Out>| out[0].body[20] & 8 != 0;
         assert!(!flag(s.gear.script_set_health(who, 50.0)), "hurt just now");
         s.gear.due(Instant::now() + Duration::from_secs(30));
@@ -510,7 +520,7 @@ pub mod tests {
         let addr = s.slot_addr[0].unwrap();
         s.scripts.on = true;
         // One damage: the shield holds it off, but there is no health under it.
-        assert!(!s.gear.hurt(addr, 1.0, 0, [0.0; 3], [0; 8], None).is_empty());
+        assert!(!s.gear.hurt(addr, 1.0, crate::engine::gear::Harm::Shot(0), [0.0; 3], [0; 8], None).is_empty());
         s.scripts.state.damage.read_in = 0;
         assert_eq!(q(&mut s, 0)[..3], [Value::Real(0.0), Value::Real(0.0), Value::Flag(true)], "the next hit kills");
         before(&mut s);
@@ -529,7 +539,7 @@ pub mod tests {
         assert_eq!(q(&mut s, 0)[..3], [Value::Real(5.0), Value::Real(0.0), Value::Flag(false)], "alive again");
         before(&mut s);
         assert_eq!(heard(&mut s), [], "without a respawn");
-        s.gear.hurt(addr, 9.0, 0, [0.0; 3], [0; 8], None);
+        s.gear.hurt(addr, 9.0, crate::engine::gear::Harm::Shot(0), [0.0; 3], [0; 8], None);
         let respawn = |hold: bool| format!(r#"{{"actorname": {{"s": "{:016x}"}}, "hold": {{"b": {hold}}}}}"#, actor(0));
         run(&mut s, "R15DamageableRespawnNode", &respawn(true));
         let ask = [0; 16];

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use echo_server_map::ServerMap;
 
 use super::*;
+use crate::engine::walls::doors::Filter;
 
 /// The mailbox keys of the lobby's third set; the disc's own (`msg::key_world_physics`) are below.
 const FIRST_KEY: u64 = 0x4396;
@@ -90,6 +91,7 @@ struct Thing {
     still: Option<(Instant, [f32; 3], [f32; 3])>,
     /// Switched off by a script.
     off: bool,
+    filter: Filter,
     e: Entry,
 }
 
@@ -134,7 +136,7 @@ impl Loose {
         let mut groups: Vec<Group> = Vec::new();
         let (mut discs, mut names) = (Vec::new(), Vec::new());
         for (home, h) in homes.iter().enumerate() {
-            let thing = Thing { home, disc: h.disc.then_some(discs.len()), still: None, off: false, e: Entry::new(h.record, None) };
+            let thing = Thing { home, disc: h.disc.then_some(discs.len()), still: None, off: false, filter: Filter::default(), e: Entry::new(h.record, None) };
             match groups.last_mut().filter(|g| g.level == h.level) {
                 Some(g) => g.things.push(thing),
                 None => groups.push(Group { level: h.level, things: vec![thing], turn: 0 }),
@@ -187,6 +189,11 @@ impl Loose {
 
     pub fn body_at(&self, (g, t): Place) -> Body {
         self.groups[g].things[t].e.body()
+    }
+
+    /// Which walls it goes through from now on.
+    pub fn set_filter(&mut self, (g, t): Place, filter: Filter) {
+        self.groups[g].things[t].filter = filter;
     }
 
     pub fn held(&self, (g, t): Place) -> bool {
@@ -332,6 +339,7 @@ impl Loose {
     /// A state that the object's owner sent. Whether he has it in a hand counts for the way home.
     pub fn observe(&mut self, from: SocketAddr, set: u32, record: &Record, walls: Surfaces, now: Instant) {
         let Some((home, e)) = self.thing(set, entry_of(record).into()).filter(|(_, e)| e.owner == Some(from)) else { return };
+        let walls = walls.of(home.actor);
         e.loose = if bit(record, HELD) { None } else { e.loose.or(Some(now)) };
         e.record = *record;
         (e.heard, e.touched) = (Some(now), now);
@@ -385,7 +393,7 @@ impl Loose {
                 continue;
             }
             // One without a shape never flies: `settle` laid it down.
-            e.fly(walls, home.shape().unwrap_or(body::disc()), at);
+            e.fly(walls.of(home.actor).met_by(t.filter), home.shape().unwrap_or(body::disc()), at);
             let untouched = now.saturating_duration_since(e.touched);
             if e.sim.is_none() && home.back_after.is_some_and(|after| untouched >= after) && !e.at_home() {
                 e.go_home(now);
@@ -511,6 +519,7 @@ pub mod tests {
 
 /// The server's again: out of a wall it was pushed into, and at rest if it can't fly.
 fn settle(e: &mut Entry, home: &Home, walls: Surfaces, now: Instant) {
+    let walls = walls.of(home.actor);
     match home.shape() {
         Some(shape) => e.free(walls, shape, now),
         None => {

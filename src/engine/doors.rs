@@ -67,6 +67,36 @@ impl Frame {
     }
 }
 
+/// What kinds of body something is, a bit for each, and which kinds it has nothing to do with. With the highest bit it is
+/// the other way round: it meets only those.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Filter {
+    pub types: u32,
+    pub excluded: u32,
+}
+
+impl Filter {
+    const ONLY: u32 = 1 << 31;
+
+    fn ignores(self, other: Filter) -> bool {
+        let named = self.excluded & other.types & !Self::ONLY != 0;
+        named == (self.excluded & Self::ONLY == 0)
+    }
+
+    /// The two go through each other: either may say so.
+    pub fn passes(self, other: Filter) -> bool {
+        self.ignores(other) || other.ignores(self)
+    }
+}
+
+/// The smallest and largest corner of the box around these points. None: there are none.
+pub fn box_around(points: impl Iterator<Item = V3>) -> Option<(V3, V3)> {
+    points.fold(None, |bounds: Option<(V3, V3)>, p| {
+        let (lo, hi) = bounds.unwrap_or((p, p));
+        Some((std::array::from_fn(|k| lo[k].min(p[k])), std::array::from_fn(|k| hi[k].max(p[k]))))
+    })
+}
+
 /// One body of an object.
 #[derive(Clone)]
 pub struct Door {
@@ -75,6 +105,7 @@ pub struct Door {
     pub on: bool,
     /// The disc and loose objects fly through it.
     objects_pass: bool,
+    filter: Filter,
     walls: Arc<Walls>,
     /// From where the file has it to where it stands now, and back.
     out: Frame,
@@ -97,6 +128,10 @@ struct Drift {
 
 /// Anything faster was put there, and pushes nothing.
 const DRIFT_MAX: f32 = 100.0;
+/// The main disc among the pairs of objects that pass through each other, whatever the map calls it.
+pub const MAIN_DISC: u64 = 0;
+/// Most such pairs.
+const MOST_APART: usize = 256;
 /// How close to a wall's surface a point is on it.
 const ON_IT: f32 = 0.03;
 
@@ -112,7 +147,7 @@ impl Door {
         let owner = body.object.as_ref()?;
         let walls = Walls::of_bodies([body].into_iter(), [].into_iter());
         let (lo, hi) = (walls.lo, walls.hi);
-        Some(Door { actor: owner.object.actor, on: owner.on, objects_pass: body.objects_pass, walls: Arc::new(walls), out: Frame::SAME, back: Frame::SAME, lo, hi, drift: None })
+        Some(Door { actor: owner.object.actor, on: owner.on, objects_pass: body.objects_pass, filter: Filter::default(), walls: Arc::new(walls), out: Frame::SAME, back: Frame::SAME, lo, hi, drift: None })
     }
 
     /// Puts it somewhere else: `out` leads there from where the file has it, `back` the other way. With a `back` that
@@ -144,6 +179,11 @@ impl Door {
         self.put(out, back);
         let moved = (before.out != out).then_some(before);
         self.drift = moved.filter(|d| [self.lo, self.hi].iter().all(|p| body::len(d.speed(&back, *p)) < DRIFT_MAX));
+    }
+
+    /// Whether it is in the way of something with this filter, or of a shot (None).
+    fn stops(&self, body: Option<Filter>) -> bool {
+        body.is_none_or(|body| !self.objects_pass && !self.filter.passes(body))
     }
 
     /// Something in the box from `lo` to `hi` may touch it.
@@ -197,6 +237,10 @@ pub struct MapWalls {
     level: Arc<Walls>,
     /// By object: those of one object stand side by side.
     pub doors: Vec<Door>,
+    /// Pairs of objects that a script has pass through each other, both ways round and in order.
+    apart: Vec<(u64, u64)>,
+    /// The main disc's.
+    disc: Filter,
 }
 
 impl MapWalls {
@@ -206,7 +250,42 @@ impl MapWalls {
         let mut doors: Vec<Door> = collision.bodies.iter().filter_map(Door::new).collect();
         doors.sort_by_key(|d| d.actor);
         let standing = doors.iter().map(|d| d.walls.triangles()).sum();
-        MapWalls { looks: LOOKS.map(Looks::new), of_scripts: false, had: LOOKS[Who::Scripts as usize], told: false, standing, drifting: false, level, doors }
+        MapWalls { looks: LOOKS.map(Looks::new), of_scripts: false, had: LOOKS[Who::Scripts as usize], told: false, standing, drifting: false, level, doors, apart: Vec::new(), disc: Filter::default() }
+    }
+
+    /// Whether two objects pass through each other. False: there are too many such pairs.
+    pub fn keep_apart(&mut self, a: u64, b: u64, apart: bool) -> bool {
+        for pair in [(a, b), (b, a)] {
+            match (self.apart.binary_search(&pair), apart) {
+                (Err(k), true) if self.apart.len() < 2 * MOST_APART => self.apart.insert(k, pair),
+                (Err(_), true) => return false,
+                (Ok(k), false) => drop(self.apart.remove(k)),
+                _ => {}
+            }
+        }
+        true
+    }
+
+    /// What an object's walls, or the main disc, go through from now on.
+    pub fn set_filter(&mut self, actor: u64, is_disc: bool, filter: Filter) {
+        if is_disc {
+            self.disc = filter;
+        }
+        self.look(self.doors.len());
+        self.doors.iter_mut().filter(|d| d.actor == actor).for_each(|d| d.filter = filter);
+    }
+
+    /// The filters are those of the map file. A door they already let the disc through needs no other reason to.
+    pub fn know_who_passes(&mut self) {
+        let disc = self.disc;
+        self.doors.iter_mut().for_each(|d| d.objects_pass &= !d.filter.passes(disc));
+    }
+
+    /// The box around all walls of an object, where they stand now.
+    pub fn box_of(&self, actor: u64) -> Option<(V3, V3)> {
+        let doors = || self.doors.iter().filter(move |d| d.actor == actor);
+        self.look(self.doors.len() + doors().map(|d| d.walls.triangles()).sum::<usize>());
+        box_around(doors().flat_map(|d| d.walls.corners().map(|p| d.out.point(p))))
     }
 
     /// Memory it takes.
@@ -299,7 +378,8 @@ impl MapWalls {
     }
 
     fn surfaces(&self, objects: bool) -> Surfaces<'_> {
-        Surfaces { level: Some(&self.level), doors: &self.doors, drifting: self.drifting, objects, looks: Some(self.looks_of(objects)) }
+        let filter = objects.then_some(self.disc);
+        Surfaces { level: Some(&self.level), doors: &self.doors, apart: &self.apart, passes: &[], drifting: self.drifting, objects: filter, looks: Some(self.looks_of(objects)) }
     }
 }
 
@@ -308,9 +388,12 @@ impl MapWalls {
 pub struct Surfaces<'a> {
     level: Option<&'a Walls>,
     doors: &'a [Door],
+    /// See [`MapWalls::keep_apart`], and those of the pairs that concern who flies here.
+    apart: &'a [(u64, u64)],
+    passes: &'a [(u64, u64)],
     drifting: bool,
-    /// For the disc and loose objects.
-    objects: bool,
+    /// For the disc and loose objects: what they go through. None: for shots.
+    objects: Option<Filter>,
     /// The count of who searches, on a map from a file.
     looks: Option<&'a Looks>,
 }
@@ -337,7 +420,28 @@ pub fn for_objects(map: Option<&MapWalls>, level: u64) -> Surfaces<'_> {
     map.map_or_else(|| super::solid(level).into(), |m| m.surfaces(true))
 }
 
+/// What the main disc bounces off.
+pub fn for_disc(map: Option<&MapWalls>, level: u64) -> Surfaces<'_> {
+    for_objects(map, level).of(MAIN_DISC)
+}
+
+fn lets_through(objects: Option<Filter>, passes: &[(u64, u64)], door: &Door) -> bool {
+    !door.stops(objects) || passes.iter().any(|p| p.1 == door.actor)
+}
+
 impl<'a> Surfaces<'a> {
+    /// As this object meets them: without the walls of those it passes through.
+    pub fn of(self, actor: u64) -> Self {
+        let from = self.apart.partition_point(|p| p.0 < actor);
+        let to = self.apart.partition_point(|p| p.0 <= actor);
+        Surfaces { passes: self.apart.get(from..to).unwrap_or(&[]), ..self }
+    }
+
+    /// The same for something else than the main disc.
+    pub fn met_by(self, filter: Filter) -> Self {
+        Surfaces { objects: self.objects.map(|_| filter), ..self }
+    }
+
     /// Every search goes through here: it gets what may still be looked at, and leaves the rest for the next.
     fn search<T>(&self, how: impl FnOnce(&mut u32) -> T) -> T {
         self.work(MOST_LOOKS, how)
@@ -371,14 +475,15 @@ impl<'a> Surfaces<'a> {
     }
 
     fn doors_near(&self, lo: V3, hi: V3, looks: &mut u32) -> impl Iterator<Item = &'a Door> + use<'a> {
-        let objects = self.objects;
+        let (objects, passes) = (self.objects, self.passes);
         let doors = if take(looks, self.doors.len() as u32) { self.doors } else { &[] };
-        doors.iter().filter(move |d| d.near(lo, hi) && !(objects && d.objects_pass))
+        doors.iter().filter(move |d| d.near(lo, hi) && !lets_through(objects, passes, d))
     }
 
     fn drifters(&self) -> impl Iterator<Item = (&'a Door, &'a Drift)> + use<'a> {
-        let (objects, doors) = (self.objects, if self.drifting { self.doors } else { &[] });
-        doors.iter().filter(move |d| d.on && !(objects && d.objects_pass)).filter_map(|d| Some((d, d.drift.as_ref()?)))
+        let (objects, passes) = (self.objects, self.passes);
+        let doors = if self.drifting { self.doors } else { &[] };
+        doors.iter().filter(move |d| d.on && !lets_through(objects, passes, d)).filter_map(|d| Some((d, d.drift.as_ref()?)))
     }
 
     /// How fast the wall goes whose surface something at `p` is `deep` in.
@@ -418,7 +523,7 @@ impl<'a> Surfaces<'a> {
         let length = body::len(way);
         let to = std::array::from_fn(|k| b[k] + way[k] / length.max(1e-6) * reach);
         // The wall it was caught by may lie between, so only what stands counts.
-        let level = self.level.is_some_and(|w| self.search(|looks| w.blocks(a, to, 0.0, self.objects, looks)));
+        let level = self.level.is_some_and(|w| self.search(|looks| w.blocks(a, to, 0.0, self.objects.is_some(), looks)));
         !level && !self.used_up()
     }
 
@@ -440,7 +545,7 @@ impl<'a> Surfaces<'a> {
         let (lo, hi) = (std::array::from_fn(|k| a[k].min(b[k])), std::array::from_fn(|k| a[k].max(b[k])));
         let length = (0..3).map(|k| (b[k] - a[k]).powi(2)).sum::<f32>().sqrt();
         self.search(|looks| {
-            self.level.is_some_and(|w| w.blocks(a, b, skip, self.objects, looks))
+            self.level.is_some_and(|w| w.blocks(a, b, skip, self.objects.is_some(), looks))
                 || length > skip + skip
                     && self.doors_near(lo, hi, looks).any(|door| {
                         let (a, b) = (door.back.point(a), door.back.point(b));
@@ -453,7 +558,7 @@ impl<'a> Surfaces<'a> {
     pub fn first_hit(&self, a: V3, d: V3) -> Option<(f32, V3)> {
         let (lo, hi) = (std::array::from_fn(|k| a[k].min(a[k] + d[k])), std::array::from_fn(|k| a[k].max(a[k] + d[k])));
         self.search(|looks| {
-            let mut best = self.level.and_then(|w| w.first_triangle(a, d, self.objects, looks)).and_then(|(t, tri)| Some((t, normal(&tri, d)?)));
+            let mut best = self.level.and_then(|w| w.first_triangle(a, d, self.objects.is_some(), looks)).and_then(|(t, tri)| Some((t, normal(&tri, d)?)));
             for door in self.doors_near(lo, hi, looks) {
                 if let Some((t, tri)) = door.walls.first_triangle(door.back.point(a), door.back.along(d), false, looks)
                     && best.is_none_or(|(first, _)| t < first)
@@ -470,7 +575,7 @@ impl<'a> Surfaces<'a> {
     pub fn around(&self, p: V3, r: f32) -> Option<Vec<Tri>> {
         let most = if self.counted() { MOST_NEAR } else { usize::MAX };
         self.search(|looks| {
-            let mut near: Vec<Tri> = self.level.map(|w| w.near(p, r, self.objects, most, looks).into_iter().map(|i| w.tris[i as usize]).collect()).unwrap_or_default();
+            let mut near: Vec<Tri> = self.level.map(|w| w.near(p, r, self.objects.is_some(), most, looks).into_iter().map(|i| w.tris[i as usize]).collect()).unwrap_or_default();
             for door in self.doors_near(p.map(|x| x - r), p.map(|x| x + r), looks) {
                 // At least as far as `r` reaches in the door's own space, however it is stretched.
                 let grown = door.back.rows.iter().flatten().map(|x| x * x).sum::<f32>().sqrt();
@@ -717,6 +822,12 @@ pub mod tests {
         let hit = |map: &MapWalls, y: f32| for_objects(Some(map), 0).first_hit([0.0, y, 0.0], [40.0, 0.0, 0.0]);
         assert!(shot(&map));
         assert_eq!(hit(&map, 0.0), Some((0.125, [-1.0, 0.0, 0.0])));
+        let of = |map: &MapWalls, actor: u64| for_objects(Some(map), 0).of(actor).first_hit([0.0; 3], [40.0, 0.0, 0.0]).unwrap().0;
+        let door = map.doors[0].actor;
+        assert!(map.keep_apart(door, MAIN_DISC, true));
+        assert_eq!([of(&map, MAIN_DISC), of(&map, 5)], [0.5, 0.125], "only the disc passes through the door");
+        assert!(map.keep_apart(MAIN_DISC, door, false));
+        assert_eq!(of(&map, MAIN_DISC), 0.125);
         map.doors[0].on = false;
         assert!(!shot(&map));
         assert_eq!(hit(&map, 0.0), Some((0.5, [-1.0, 0.0, 0.0])), "the wall behind it");

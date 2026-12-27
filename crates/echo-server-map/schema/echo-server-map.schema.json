@@ -365,7 +365,8 @@
      "repeat": {"enum": ["once", "back_and_forth", "again"]},
      "wait_ms": {"$ref": "#/$defs/ms"},
      "spin": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number", "minimum": -36000, "maximum": 36000}},
-     "on": {"type": "boolean"}
+     "on": {"type": "boolean"},
+     "says": {"$ref": "#/$defs/hash"}
     }
    }
   },

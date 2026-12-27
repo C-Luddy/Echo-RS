@@ -19,6 +19,8 @@ struct Motion {
     /// Parts of the way a second.
     pace: f64,
     repeat: Repeat,
+    /// Its own event for the end of a way that isn't repeated.
+    says: Option<u64>,
     wait: f64,
     axis: V3,
     /// Radians a second about `axis`.
@@ -35,29 +37,30 @@ struct Motion {
 }
 
 impl Motion {
-    /// Goes on for `seconds`. Where its object is now and how far it turned, if it moved, and whether that was the end.
-    fn go(&mut self, seconds: f64) -> (Option<(V3, f32)>, bool) {
+    /// Goes on for `seconds`. Where its object is now and how far it turned, if it moved, whether that was the end, and
+    /// where it turned round.
+    fn go(&mut self, seconds: f64) -> (Option<(V3, f32)>, bool, Option<Turned>) {
         if self.still_waits > 0.0 {
             self.still_waits = (self.still_waits - seconds).max(0.0);
         } else {
             self.done += if self.back { -seconds } else { seconds } * self.pace;
         }
-        let mut ended = false;
+        let (mut ended, mut turned) = (false, None);
         if self.done > 1.0 {
             match self.repeat {
                 Repeat::Once => (self.done, ended) = (1.0, true),
-                Repeat::BackAndForth => (self.done, self.back) = (1.0, true),
+                Repeat::BackAndForth => (self.done, self.back, turned) = (1.0, true, Some(Turned::AtTheEnd)),
                 Repeat::Again => (self.done, self.still_waits) = (0.0, self.wait),
             }
         } else if self.done < 0.0 {
-            (self.done, self.back, self.still_waits) = (0.0, false, self.wait);
+            (self.done, self.back, self.still_waits, turned) = (0.0, false, self.wait, Some(Turned::AtTheStart));
         }
         if self.done == self.shown && self.turns == 0.0 {
-            return (None, ended);
+            return (None, ended, turned);
         }
         self.shown = self.done;
         let at = std::array::from_fn(|k| self.from[k] + self.way[k] * self.done as f32);
-        (Some((at, self.turns * seconds as f32)), ended)
+        (Some((at, self.turns * seconds as f32)), ended, turned)
     }
 }
 
@@ -77,6 +80,16 @@ pub struct Step {
     /// Where it is now, and how it turned.
     pub went: Option<(V3, objects::Turn)>,
     pub ended: bool,
+    /// The motion's own event for its end.
+    pub says: Option<u64>,
+    pub turned: Option<Turned>,
+}
+
+/// Where a motion that goes back and forth has just turned round.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Turned {
+    AtTheStart,
+    AtTheEnd,
 }
 
 impl Motions {
@@ -94,6 +107,7 @@ impl Motions {
                 way: way.map(|x| x as f32),
                 pace: m.speed_mps / way.iter().map(|x| x * x).sum::<f64>().sqrt(),
                 repeat: m.repeat,
+                says: m.says,
                 wait: f64::from(m.wait_ms) / 1000.0,
                 axis: spin,
                 turns: objects::dot(spin, spin).sqrt(),
@@ -141,6 +155,21 @@ impl Motions {
         }
     }
 
+    /// Which way it goes from now on.
+    pub fn set_back(&mut self, actor: u64, part: Option<u64>, back: bool) {
+        for m in self.named(actor, part) {
+            m.back = back;
+        }
+    }
+
+    /// The point of a motion's way that is nearest to `to`, and how much of the way is behind it there.
+    pub fn nearest(&self, actor: u64, part: Option<u64>, to: V3) -> Option<(f32, V3)> {
+        let m = self.all[self.range(actor)].iter().find(|m| part.is_none_or(|part| m.part == part))?;
+        let length = objects::dot(m.way, m.way);
+        let t = if length > 0.0 { (objects::dot(objects::sub(to, m.from), m.way) / length).clamp(0.0, 1.0) } else { 0.0 };
+        Some((t, objects::add(m.from, m.way.map(|x| t * x))))
+    }
+
     fn range(&self, actor: u64) -> Range<usize> {
         let from = self.all.partition_point(|m| m.actor < actor);
         from..from + self.all[from..].iter().take_while(|m| m.actor == actor).count()
@@ -175,13 +204,13 @@ impl Motions {
             if frames == 0 || is_off(m.row.into()) {
                 return true;
             }
-            let (went, ended) = m.go(frames as f64 / hz as f64);
+            let (went, ended, turned) = m.go(frames as f64 / hz as f64);
             if ended {
                 (m.running, m.done, m.shown, m.still_waits) = (false, 0.0, 0.0, 0.0);
             }
-            if went.is_some() || ended {
+            if went.is_some() || ended || turned.is_some() {
                 let went = went.map(|(at, angle)| (at, about(m.axis, angle)));
-                tell(Step { row: m.row.into(), actor: m.actor, part: m.part, went, ended });
+                tell(Step { row: m.row.into(), actor: m.actor, part: m.part, went, ended, says: m.says.filter(|_| ended), turned });
             }
             !ended
         });
@@ -197,6 +226,14 @@ impl Step {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_nearest_point_stays_on_the_way() {
+        let motions = Motions::new(&[motion(7, 1, 10.0, 1.0)], |_| Some(0));
+        let near = |x: f32| motions.nearest(7, None, [x, 3.0, 0.0]);
+        assert_eq!([near(5.0), near(99.0)], [Some((0.5, [5.0, 0.0, 0.0])), Some((1.0, [10.0, 0.0, 0.0]))]);
+        assert_eq!(motions.nearest(8, None, [0.0; 3]), None);
+    }
+
     use super::*;
     use echo_server_map::MapObject;
 
@@ -212,6 +249,7 @@ mod tests {
             wait_ms: 0,
             spin: [0.0; 3],
             on: false,
+            says: None,
         }
     }
 

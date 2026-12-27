@@ -648,6 +648,7 @@ fn a_step_that_searches_long_is_paid_for_and_timed() {
         game.server.patience = Some(5);
         assert_eq!(game.play(1), None);
         assert_eq!(game.server.asked, 6, "the time is up at the sixth");
+        assert!(game.map.cut_off().is_some());
         assert_eq!(game.map.fault(0), None);
     }
 }
@@ -1599,6 +1600,7 @@ fn a_step_cut_off_while_it_asks_is_done_later_and_once() {
         for frame in 0..30 {
             game.server.patience = (frame == cut).then_some(questions);
             assert_eq!(game.frame(), None);
+            assert!(frame == cut || game.map.cut_off().is_none());
             if frame == cut {
                 by_then = game.server.said.len();
             }

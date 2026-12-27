@@ -102,6 +102,21 @@ pub fn to_angles(q: Turn) -> V3 {
     [up.asin(), about_y, about_z].map(f32::to_degrees)
 }
 
+/// The shortest turn from +z to `forward` as the game gives it: in radians, and about y first, then x, then z.
+/// Straight along +z it answers for the way back.
+pub fn angles_towards(forward: V3) -> V3 {
+    let Some(mut way) = unit(forward) else { return [0.0; 3] };
+    if way[2] == 1.0 {
+        way = way.map(|x| -x);
+    }
+    let across = cross([0.0, 0.0, 1.0], way);
+    // The game's limit. A direction this near to +z, but not on it, is 53 degrees off there too.
+    let axis = if dot(across, across) <= 4.768_371_6e-7 { [0.0, 1.0, 0.0] } else { across };
+    let twice_w = (2.0 + 2.0 * way[2].max(-0.99999)).sqrt();
+    let [x, y, z] = to_angles([axis[0] / twice_w, axis[1] / twice_w, axis[2] / twice_w, twice_w / 2.0]).map(f32::to_radians);
+    [y, x, z]
+}
+
 /// The turn that points +z along `forward` with +y as near to `up` as it gets.
 pub fn looking(forward: V3, up: V3) -> Turn {
     let Some(z) = unit(forward) else { return NO_TURN };
@@ -236,6 +251,8 @@ pub mod off {
     pub const PHYSICS: u8 = 1 << 2;
     /// Its physics part is on, yet its speed doesn't move it.
     pub const INTEGRATION: u8 = 1 << 3;
+    /// Its body is fixed in place by a script.
+    pub const FIXED: u8 = 1 << 4;
 }
 
 #[derive(Clone, Debug)]
@@ -262,6 +279,8 @@ pub struct Object {
     /// Its zones: the first, and how many. The same for its walls.
     pub zones: (u16, u16),
     pub walls: (u16, u16),
+    /// Its walls have a size of their own, about this point of the object.
+    pub walls_size: Option<(f32, V3)>,
 }
 
 impl Object {
@@ -282,7 +301,15 @@ impl Object {
             hung_by: NO_ROW,
             zones: (0, 0),
             walls: (0, 0),
+            walls_size: None,
         }
+    }
+
+    /// Where its walls stand: with the object, but for a size of their own.
+    pub fn walls_place(&self) -> Place {
+        let Some((size, about)) = self.walls_size else { return self.world };
+        let at = sub(self.world.outward(about), turn(self.world.turn, about.map(|x| x * size)));
+        Place { at, turn: self.world.turn, size: [size; 3] }
     }
 
     pub fn zones(&self) -> std::ops::Range<usize> {

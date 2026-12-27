@@ -54,6 +54,8 @@ pub struct State {
     pub hold_vars: Vec<u64>,
     /// The arena's rules script waits for "ready", and has heard this match's own rules since.
     pub knows_rules: bool,
+    /// The next time it waits, it is for another match.
+    pub had_rules_screen: bool,
     /// The disc's lock held in the last frame, and its `loose_after`.
     pub disc_was: (bool, bool),
     /// Those the log said nothing is known about.

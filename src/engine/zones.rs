@@ -16,7 +16,7 @@ use std::ops::Range;
 
 use echo_server_map::Shape;
 
-use super::objects::{Place, V3, dot, sub, turn, turn_back};
+use super::objects::{Place, V3, cross, dot, sub, turn, turn_back};
 
 const SLICES: usize = 128;
 /// Two places this near (m) are the same position of a zone.
@@ -64,6 +64,50 @@ impl Form {
                 dot(away, away) <= radius * radius
             }
         }
+    }
+
+    /// Whether the line from `from` to `from + way` meets it.
+    fn meets(&self, from: V3, way: V3) -> bool {
+        match *self {
+            Form::Box { at, turn, half } => {
+                let (from, way) = (turn_back(turn, sub(from, at)), turn_back(turn, way));
+                let (mut first, mut last) = (0.0f32, 1.0f32);
+                (0..3).all(|k| {
+                    if way[k] == 0.0 {
+                        return from[k].abs() <= half[k];
+                    }
+                    let (a, b) = ((-half[k] - from[k]) / way[k], (half[k] - from[k]) / way[k]);
+                    (first, last) = (first.max(a.min(b)), last.min(a.max(b)));
+                    first <= last
+                })
+            }
+            Form::Ball { at, radius } => {
+                let out = sub(at, from);
+                let length = dot(way, way);
+                let t = if length > 0.0 { (dot(out, way) / length).clamp(0.0, 1.0) } else { 0.0 };
+                let miss = sub(out, way.map(|x| t * x));
+                dot(miss, miss) <= radius * radius
+            }
+        }
+    }
+
+    /// How much of this box the upright box from `low` to `high` takes up, as the game counts it: by the upright box
+    /// around this one. None: they don't touch, or this is a ball.
+    fn share(&self, low: V3, high: V3) -> Option<f32> {
+        const WORLD: [V3; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let Form::Box { at, turn: q, half } = *self else { return None };
+        let axes = WORLD.map(|axis| turn(q, axis));
+        let far = |way: V3| (0..3).map(|k| dot(axes[k], way).abs() * half[k]).sum::<f32>();
+        let far_of_other = |way: V3| (0..3).map(|k| way[k].abs() * (high[k] - low[k]) / 2.0).sum::<f32>();
+        let away: V3 = std::array::from_fn(|k| at[k] - (low[k] + high[k]) / 2.0);
+        let apart = |way: V3| dot(away, way).abs() > far(way) + far_of_other(way);
+        let edges_apart = || WORLD.iter().any(|a| axes.iter().any(|b| apart(cross(*a, *b))));
+        if WORLD.into_iter().chain(axes).any(apart) || edges_apart() {
+            return None;
+        }
+        let common = |k: usize| (at[k] + far(WORLD[k])).min(high[k]) - (at[k] - far(WORLD[k])).max(low[k]);
+        let volume = 8.0 * half.iter().product::<f32>();
+        Some(if volume * volume <= f32::MIN_POSITIVE { 0.5 } else { (0..3).map(common).product::<f32>() / volume })
     }
 
     /// From where to where it reaches along `axis`.
@@ -289,6 +333,18 @@ impl Zones {
         }
     }
 
+    /// Gives the components of an object with these zones that `which` picks another size. The object stands at `object`.
+    pub fn scale(&mut self, zones: Range<usize>, which: impl Fn(u64) -> bool, size: V3, object: &Place) {
+        for z in zones {
+            let Some(zone) = self.zones.get_mut(z) else { return };
+            let picked = self.whole.get(usize::from(zone.whole)).is_some_and(|w| which(w.component));
+            if picked && zone.hung.size != size {
+                zone.hung.size = size;
+                self.put(z, object);
+            }
+        }
+    }
+
     /// Moves zone `z` with its object, which stands at `object` now. Where the file has a position of its own for the
     /// zone there, it takes that one's size.
     pub fn put(&mut self, z: usize, object: &Place) {
@@ -303,13 +359,58 @@ impl Zones {
         if let Some(position) = position {
             zone.form = position.at(&place);
         }
-        if !zone.roams {
-            zone.roams = true;
-            for slices in [(zone.players, &mut self.for_players), (zone.discs, &mut self.for_discs)].into_iter().filter_map(|(noticed, s)| noticed.then_some(s)) {
-                slices.roaming.push(z as u16);
+        self.roam(z);
+    }
+
+    /// Zone `z` has changed its place or size: the slices don't know it any more.
+    fn roam(&mut self, z: usize) {
+        self.changed = true;
+        let Some(zone) = self.zones.get_mut(z).filter(|zone| !zone.roams) else { return };
+        zone.roams = true;
+        for slices in [(zone.players, &mut self.for_players), (zone.discs, &mut self.for_discs)].into_iter().filter_map(|(noticed, s)| noticed.then_some(s)) {
+            slices.roaming.push(z as u16);
+        }
+    }
+
+    /// Gives the balls among these zones another radius: those of the component `which` picks that say one of `events`.
+    pub fn set_radius(&mut self, zones: Range<usize>, which: impl Fn(u64) -> bool, events: [u64; 2], to: f32) {
+        self.work = self.work.saturating_add(zones.len() as u32);
+        for z in zones {
+            let Some(zone) = self.zones.get_mut(z) else { return };
+            let says = |w: &Whole| [w.enter, w.leave].iter().flatten().any(|e| events.contains(e));
+            if !self.whole.get(usize::from(zone.whole)).is_some_and(|w| which(w.component) && says(w)) {
+                continue;
+            }
+            let mut is_ball = false;
+            for form in zone.positions.iter_mut().chain([&mut zone.form]) {
+                if let Form::Ball { radius, .. } = form {
+                    (*radius, is_ball) = (to, true);
+                }
+            }
+            if is_ball {
+                self.roam(z);
             }
         }
-        self.changed = true;
+    }
+
+    /// Changes where those components of an object with these zones hang on it that `which` picks. The object stands at
+    /// `object`.
+    pub fn shift(&mut self, zones: Range<usize>, which: impl Fn(u64) -> bool, change: impl Fn(&mut Place), object: &Place) {
+        for z in zones {
+            let Some(zone) = self.zones.get_mut(z) else { return };
+            if self.whole.get(usize::from(zone.whole)).is_some_and(|w| which(w.component)) {
+                change(&mut zone.hung);
+                self.put(z, object);
+            }
+        }
+    }
+
+    pub fn meets(&self, z: usize, from: V3, way: V3) -> bool {
+        self.zones.get(z).is_some_and(|zone| zone.form.meets(from, way))
+    }
+
+    pub fn share(&self, z: usize, low: V3, high: V3) -> Option<f32> {
+        self.zones.get(z)?.form.share(low, high)
     }
 
     /// Whether `p` is in zone `z` now.
@@ -360,6 +461,20 @@ impl Zones {
 
 #[cfg(test)]
 mod tests {
+    /// Guards a glance that ends before the zone, and the share of a zone that a body fills.
+    #[test]
+    fn a_zone_is_seen_filled_and_moved() {
+        let mut zones = Zones::new([zone([5.0, 0.0, 0.0], [1.0; 3])].iter(), 1).expect("a good zone");
+        let looks = |zones: &Zones, way: V3| zones.meets(0, [0.0; 3], way);
+        assert_eq!([[9.0, 0.0, 0.0], [3.0, 0.0, 0.0], [9.0, 9.0, 0.0]].map(|way| looks(&zones, way)), [true, false, false]);
+        assert_eq!(zones.share(0, [5.0, -1.0, -1.0], [9.0, 1.0, 1.0]), Some(0.5));
+        assert_eq!(zones.share(0, [7.0, -1.0, -1.0], [9.0, 1.0, 1.0]), None);
+        let object = Place::default();
+        zones.hang(0, &object);
+        zones.shift(0..1, |_| true, |place| place.at = [0.0, 8.0, 0.0], &object);
+        assert!(looks(&zones, [0.0, 9.0, 0.0]) && !looks(&zones, [9.0, 0.0, 0.0]));
+    }
+
     use echo_server_map::Cuboid;
 
     use super::*;
@@ -377,6 +492,18 @@ mod tests {
             players: true,
             discs: false,
         }
+    }
+
+    #[test]
+    fn a_zone_grows_and_shrinks_back_where_it_stands() {
+        let mut zones = Zones::new([zone([5.0, 0.0, 0.0], [1.0; 3])].iter(), 1).expect("a good zone");
+        let object = Place::default();
+        zones.hang(0, &object);
+        let mut holds = |size: V3| {
+            zones.scale(0..1, |_| true, size, &object);
+            (zones.holds(0, [7.0, 0.0, 0.0]), zones.holds(0, [5.0, 1.5, 0.0]))
+        };
+        assert_eq!([holds([3.0; 3]), holds([3.0, 1.0, 1.0]), holds([1.0; 3])], [(true, true), (true, false), (false, false)]);
     }
 
     /// Guards the slices: for hundreds of zones, moved and switched ones among them, they answer what testing every zone

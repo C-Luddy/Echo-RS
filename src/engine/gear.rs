@@ -60,6 +60,8 @@ pub const ABILITY_ACTIVATE: u64 = h("SR15NetAbilityActivate");
 pub const ABILITY_COOLDOWN: u64 = h("SR15NetAbilityCooldown");
 pub const HEAL_BUBBLE_PARAMS: u64 = h("SR15NetHealBubbleParamUpdate");
 pub const HEAL_BUBBLE_ACTIVATE: u64 = h("SR15NetGameActivateHealBubbleMsg");
+pub const PROPERTY_MODIFIERS_ADD: u64 = h("SR15NetPropertyModifiersAdd");
+pub const SENSOR_TRIGGERED: u64 = h("SR15NetGameplaySensorTriggered");
 pub const SPAWN_MAGAZINE: u64 = h("SR15NetGameSpawnMagazine");
 pub const MAGAZINE_STATE: u64 = h("SR15NetGameSetMagazineState");
 pub const DESTROY_MAGAZINE: u64 = h("SR15NetGameDestroyMagazine");
@@ -145,11 +147,18 @@ const MARK_SCOUT: [u8; 8] = [0xe7, 0xda, 0xbe, 0xe8, 0x48, 0x77, 0x82, 0x03];
 /// `GameFireGun` byte 0: the weapon that fired (COMET 0x1e, METEOR 0x2d).
 const GUN_SCOUT: u8 = 0x1e;
 const GUN_ROCKET: u8 = 0x2d;
-/// `DamageableHealthBroadcast` damage kinds (u32 at 20): explosions 4, ordnance 2.
-const HURT_EXPLOSION: u32 = 4;
+/// What hurts a player, with the body part the health broadcast names (u32 at 20). The part doesn't tell a shot from a
+/// blast: native's explosions say 4, as a shot in the torso does, and ordnance 2, as one in an arm.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Harm {
+    Shot(u32),
+    Blast(u32),
+}
+
+pub(super) const HURT_EXPLOSION: Harm = Harm::Blast(4);
 /// A shot's body part for the head (`multiplier`'s markers).
 const PART_HEAD: u32 = 5;
-const HURT_ORDNANCE: u32 = 2;
+const HURT_ORDNANCE: Harm = Harm::Blast(2);
 /// DETONATOR damage (native: 65 on a dummy, killed a player at 27).
 const DET_DAMAGE: f32 = 65.0;
 /// Native's reach, to a body part's surface. Its smallest hit on a player is
@@ -616,6 +625,11 @@ struct Life {
     /// When health last went down, and when regeneration last sent.
     lost_at: Option<Instant>,
     regen_at: Option<Instant>,
+    /// The last hit and the last death, whatever came after them.
+    hit_at: Option<Instant>,
+    fell_at: Option<Instant>,
+    /// From the respawn until the player's game says that it is complete.
+    respawning: bool,
     /// Respawned at, and where the body was then (see `SPAWN_MOVED`).
     respawned: Option<(Instant, Option<[f32; 3]>)>,
     /// Who landed the last hit: their player handle (`gen << 16 | slot`),
@@ -634,6 +648,12 @@ pub struct ScriptLife {
     pub dead: bool,
     /// Who landed the last hit (`gen << 16 | slot`), or all bits set.
     pub shooter: u32,
+    /// The gun of the last hit, or 0.
+    pub gun: u64,
+    pub respawning: bool,
+    /// Seconds since then.
+    pub since_hit: Option<f32>,
+    pub since_death: Option<f32>,
     pub hit: LastHit,
 }
 
@@ -663,7 +683,7 @@ impl Life {
 
 impl Default for Life {
     fn default() -> Self {
-        Self { health: FULL_HEALTH, core: FULL_CORE, hurt: None, dead: false, died_at: None, lost_at: None, regen_at: None, respawned: None, by: u32::MAX }
+        Self { health: FULL_HEALTH, core: FULL_CORE, hurt: None, dead: false, died_at: None, lost_at: None, regen_at: None, hit_at: None, fell_at: None, respawning: false, respawned: None, by: u32::MAX }
     }
 }
 
@@ -1009,7 +1029,27 @@ const MOST_TOLD: usize = 256;
 /// of them get through the scripts' gate.
 const SCRIPT_TURNS_A_SECOND: u16 = 128;
 
+/// What a map's scripts changed about a player.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Changes {
+    /// Factor for the damage he does.
+    pub damage: f32,
+    /// The share of the damage to him that is taken off.
+    pub resistance: f32,
+    /// Factor for his healing.
+    pub heal: f32,
+    /// As `immune` names it.
+    pub immune: [Option<&'static str>; 5],
+}
+
+impl Default for Changes {
+    fn default() -> Changes {
+        Changes { damage: 1.0, resistance: 0.0, heal: 1.0, immune: [None; 5] }
+    }
+}
+
 pub struct Gear {
+    pub changes: HashMap<SocketAddr, Changes>,
     /// Damage and kills since the session last took them (match stats).
     pub credits: Vec<Credit>,
     /// For a map's scripts, since they last ran.
@@ -1234,6 +1274,7 @@ impl Gear {
             drone_rays: HashMap::new(),
             drains: Vec::new(),
             matrices: Vec::new(),
+            changes: HashMap::new(),
             oc_heals: Vec::new(),
             oc_linked: HashMap::new(),
             mines: Vec::new(),
@@ -1587,6 +1628,9 @@ impl Gear {
     /// (shots), `exp_imm` (explosions, ordnance), `stun_imm`; and
     /// `disable_objectives` keeps its user off the objective.
     pub fn immune(&self, who: &SocketAddr, what: &str) -> bool {
+        if self.changes.get(who).is_some_and(|c| c.immune.contains(&Some(what))) {
+            return true;
+        }
         if !self.phased(who) {
             return false;
         }
@@ -1667,7 +1711,23 @@ impl Gear {
         self.bodies.get(&who).is_some_and(|(_, p)| in_brawler_room(*p))
     }
 
-    /// The player's last body position, if known.
+    /// The space every message of the level's own objects begins with.
+    pub fn space(&self) -> [u8; 8] {
+        self.space
+    }
+
+    /// How messages name a player's body.
+    pub fn net_id(&self, who: &SocketAddr) -> [u8; 8] {
+        self.id_of(who, self.slot_of(who) as u16)
+    }
+
+    #[cfg(test)]
+    pub fn put_body(&mut self, who: SocketAddr, at: [f32; 3]) {
+        let slot = self.slot_of(&who) as u16;
+        self.bodies.insert(who, (slot, at));
+        self.inside.push(who);
+    }
+
     pub fn body_pos(&self, who: SocketAddr) -> Option<[f32; 3]> {
         self.bodies.get(&who).map(|(_, p)| *p)
     }
@@ -1782,6 +1842,7 @@ impl Gear {
         self.held.remove(&who);
         self.drains.retain(|d| d.who != who);
         self.matrices.retain(|m| m.who != who);
+        self.changes.remove(&who);
         self.oc_heals.retain(|h| h.who != who);
         self.oc_linked.retain(|t, u| *t != who && *u != who);
         self.mines.retain(|m| m.thrower != who);
@@ -2570,6 +2631,7 @@ impl Gear {
         // Native: the respawn broadcast keeps the killing hit's record.
         life.lost_at = None;
         life.regen_at = None;
+        life.respawning = true;
         let life = *life;
         self.mark_respawned(who, self.clock());
         self.tell(who, Told::Respawned);
@@ -2591,13 +2653,16 @@ impl Gear {
         }
     }
 
-    pub(super) fn hurt(&mut self, who: SocketAddr, amount: f32, kind: u32, pos: [f32; 3], cause: [u8; 8], by: Option<SocketAddr>) -> Vec<Out> {
+    pub(super) fn hurt(&mut self, who: SocketAddr, amount: f32, harm: Harm, pos: [f32; 3], cause: [u8; 8], by: Option<SocketAddr>) -> Vec<Out> {
         let dir = self.shot_dir.take().unwrap_or([0.0; 3]);
         // The id is the same for every player; a client's own messages only confirm it.
         let owner = self.bubble_owner.get(&who).copied().unwrap_or(DAMAGEABLE);
         let slot = self.slot_of(&who);
         let killer = by.map_or(slot, |a| self.slot_of(&a));
-        let blast = matches!(kind, HURT_EXPLOSION | HURT_ORDNANCE);
+        let (blast, part) = match harm {
+            Harm::Shot(part) => (false, part),
+            Harm::Blast(part) => (true, part),
+        };
         let team_shot = self.team_shots && !blast && self.teams.get(&who).is_some_and(|t| *t <= 1);
         if !team_shot && !self.may_hurt(by, who) {
             self.tally.entry(who).or_default().dropped_team += 1;
@@ -2615,6 +2680,13 @@ impl Gear {
             self.tally.entry(who).or_default().dropped_spawning += 1;
             return Vec::new();
         }
+        // Native's `CalculateTotalDamage`, on the server: for shots, blasts and a script's damage alike.
+        let amount = if self.changes.is_empty() {
+            amount
+        } else {
+            let dealt = by.and_then(|a| self.changes.get(&a)).map_or(1.0, |c| c.damage);
+            amount * dealt * (1.0 - self.changes.get(&who).map_or(0.0, |c| c.resistance)).max(0.0)
+        };
         let amount = self.after_overcharge(who, amount, now);
         let cheat = self.cheats_death(who, now);
         let life = self.lives.entry(who).or_default();
@@ -2636,18 +2708,19 @@ impl Gear {
         let landed = off_shield + off_core;
         let shield_gone = off_shield > 0.0 && life.health <= 0.0;
         let died = life.core <= 0.0;
-        life.hurt = Some((kind, pos, cause, dir));
+        life.hurt = Some((part, pos, cause, dir));
         life.by = killer;
         life.lost_at = Some(now);
+        life.hit_at = Some(now);
         life.regen_at = None;
         let mut v = Vec::new();
         if life.core <= 0.0 {
             life.health = 0.0;
             life.dead = true;
             life.died_at = Some(now);
+            life.fell_at = Some(now);
             tracing::info!(victim = %who, victim_slot = format_args!("{slot:#x}"), killer = ?by, killer_slot = format_args!("{killer:#x}"), cause = %hex8(cause), "player killed");
-            // Shots pass their body part as the kind (explosions 4, ordnance 2).
-            self.credits.push(Credit::Kill { by: by.filter(|a| *a != who), victim: who, head: kind == PART_HEAD && by.is_some() });
+            self.credits.push(Credit::Kill { by: by.filter(|a| *a != who), victim: who, head: harm == Harm::Shot(PART_HEAD) && by.is_some() });
             // `[id][cause][victim slot][killer slot]` (Gauss match).
             v.push(out(To::All, PLAYER_KILLED, &[owner.as_slice(), &cause, &slot.to_le_bytes(), &killer.to_le_bytes()].concat()));
         }
@@ -2888,7 +2961,12 @@ impl Gear {
             // answered: `script_respawn` is the answer.
             PLAYER_RESPAWN if self.held.contains(&from) && !self.alive(from) => Vec::new(),
             PLAYER_RESPAWN if d.len() >= 8 => self.respawn(from, d),
-            PLAYER_RESPAWN_COMPLETE => vec![out(To::Others, ty, d)],
+            PLAYER_RESPAWN_COMPLETE => {
+                if let Some(life) = self.lives.get_mut(&from) {
+                    life.respawning = false;
+                }
+                vec![out(To::Others, ty, d)]
+            }
             DEPOSIT_MAGAZINE if d.len() == 16 => {
                 debug!(%from, mag = %hex8(arr8(d, 8)), "ordnance put back");
                 self.mags.remove(&arr8(d, 8));
@@ -2964,7 +3042,7 @@ impl Gear {
                         Some(victim) => {
                             debug!(%from, %victim, amount, part, "shot hit a player");
                             self.shot_dir = Some(f3(d, 8));
-                            v.extend(self.hurt(victim, amount, part as u32, at, arr8(d, 0), Some(from)));
+                            v.extend(self.hurt(victim, amount, Harm::Shot(part as u32), at, arr8(d, 0), Some(from)));
                         }
                         None => debug!(%from, target = %hex8(target), "shot hit a player not in the area"),
                     }
@@ -3334,6 +3412,7 @@ impl Gear {
         if life.dead || life.full() {
             return None;
         }
+        let amount = amount * self.changes.get(&who).map_or(1.0, |c| c.heal);
         // The health under the shield comes back first, then the shield.
         let to_core = amount.min(FULL_CORE - life.core).max(0.0);
         let to_shield = (amount - to_core).min(FULL_HEALTH - life.health).max(0.0);
@@ -3395,13 +3474,17 @@ impl Gear {
 
     /// A player as a map's scripts may ask about them.
     pub fn script_life(&self, who: &SocketAddr) -> ScriptLife {
-        let life = self.lives.get(who).copied().unwrap_or_default();
+        let (life, now) = (self.lives.get(who).copied().unwrap_or_default(), self.clock());
         ScriptLife {
             health: if life.dead { 0.0 } else { life.core },
             shield: if life.dead { 0.0 } else { life.health },
             dead: life.dead,
             shooter: if life.hurt.is_some() { life.by } else { u32::MAX },
             hit: life.hurt.map_or(LastHit::default(), |(part, at, _, along)| LastHit { part, at, along }),
+            gun: life.hurt.map_or(0, |h| u64::from_le_bytes(h.2)),
+            respawning: life.respawning,
+            since_hit: life.hit_at.map(|t| now.saturating_duration_since(t).as_secs_f32()),
+            since_death: life.fell_at.map(|t| now.saturating_duration_since(t).as_secs_f32()),
         }
     }
 
@@ -3916,7 +3999,7 @@ impl Gear {
             let owner = self.bubble_owner.get(&who).copied().unwrap_or(DAMAGEABLE);
             let at = self.bodies.get(&who).map(|b| b.1);
             if let Some(life) = self.lives.get_mut(&who) {
-                *life = Life { respawned: Some((now, at)), hurt: life.hurt, ..Life::default() };
+                *life = Life { respawned: Some((now, at)), hurt: life.hurt, hit_at: life.hit_at, fell_at: life.fell_at, respawning: true, ..Life::default() };
                 debug!(%who, "dead player brought back by the server");
                 if self.in_match {
                     let b = [DAMAGEABLE.as_slice(), &slot.to_le_bytes(), &[0; 4]].concat();
@@ -3958,7 +4041,7 @@ impl Gear {
                 continue;
             }
             let frames = if life.regen_at.is_some() { (now.saturating_duration_since(since).as_secs_f64() / dt.as_secs_f64()).round().max(1.0) as u32 } else { 1 };
-            let gain = REGEN_PER_SEC * dt.as_secs_f32() * frames as f32;
+            let gain = REGEN_PER_SEC * dt.as_secs_f32() * frames as f32 * self.changes.get(who).map_or(1.0, |c| c.heal);
             // Native: the health under the shield fills alongside the shield.
             life.core = (life.core + gain).min(FULL_CORE);
             life.health = (life.health + gain).min(FULL_HEALTH);
@@ -5690,7 +5773,7 @@ mod tests {
         let (mut g, me, them, t0) = two_in_the_area();
         g.teams.insert(me, 0);
         g.teams.insert(them, 0);
-        let v = g.hurt(them, 60.0, 4, [0.0; 3], [1; 8], None);
+        let v = g.hurt(them, 60.0, HURT_EXPLOSION, [0.0; 3], [1; 8], None);
         assert_eq!(v.len(), 1);
         let from = g.lives[&them].lost_at.expect("hurt").max(t0) + REGEN_DELAY;
         g.on_message(me, HEAL_BUBBLE_ACTIVATE, &unhex("8ec21d00d315993fd1eb3d3fa8a2fdb10000000000000000"), from);
@@ -5714,7 +5797,7 @@ mod tests {
         let (mut g, me, them, t0) = two_in_the_area();
         g.teams.insert(me, 0);
         g.teams.insert(them, 0);
-        g.hurt(them, 100.0, 4, [0.0; 3], [1; 8], None);
+        g.hurt(them, 100.0, HURT_EXPLOSION, [0.0; 3], [1; 8], None);
         let use_it = unhex("8ec21d00d315993fd1eb3d3fa8a2fdb10000000000000000");
         g.on_message(me, HEAL_BUBBLE_ACTIVATE, &use_it, t0);
         g.on_message(them, HEAL_BUBBLE_ACTIVATE, &use_it, t0 + Duration::from_millis(5));
@@ -6430,11 +6513,11 @@ mod tests {
         assert_eq!(split_hit(20.89, 7.0, 84.0), (20.89, 7.0), "native Dyson 113.69: shield 20.89, head hit");
         assert_eq!(split_hit(0.0, 7.0, 4.0), (0.0, 4.0));
         let (mut g, me, them, _) = two_in_the_area();
-        let v = g.hurt(them, 120.0, PART_HEAD, [0.0; 3], [1; 8], Some(me));
+        let v = g.hurt(them, 120.0, Harm::Shot(PART_HEAD), [0.0; 3], [1; 8], Some(me));
         assert!(v.iter().all(|o| o.ty != PLAYER_KILLED), "a charged COMET head hit does not kill");
         let hb = v.iter().find(|o| o.ty == HEALTH_BROADCAST).expect("hurt");
         assert_eq!(&hb.body[12..20], [0f32.to_le_bytes(), 7f32.to_le_bytes()].concat().as_slice());
-        let v = g.hurt(them, 30.0, PART_HEAD, [0.0; 3], [1; 8], Some(me));
+        let v = g.hurt(them, 30.0, Harm::Shot(PART_HEAD), [0.0; 3], [1; 8], Some(me));
         assert!(v.iter().any(|o| o.ty == PLAYER_KILLED), "the next one does");
     }
 
@@ -6603,7 +6686,7 @@ mod tests {
         // broadcast each frame, 112 in 1.5 s.
         let first = g.due(t + Duration::from_millis(11_510));
         let hb = &first.iter().find(|(_, o)| o.ty == HEALTH_BROADCAST).expect("regen").1;
-        assert_eq!(&hb.body[20..24], &(HURT_EXPLOSION + 8).to_le_bytes());
+        assert_eq!(&hb.body[20..24], &12u32.to_le_bytes());
         assert_eq!(&hb.body[28..32], &[0; 4]);
         assert_eq!(&hb.body[56..64], &MARK_ROCKET);
         let mut last = Vec::new();
@@ -6613,7 +6696,7 @@ mod tests {
             if last.iter().any(|(_, o)| o.ty == HEALTH_BROADCAST) {
                 ticks += 1;
             }
-            if last.iter().any(|(_, o)| o.ty == HEALTH_BROADCAST && o.body[20..24] == HURT_EXPLOSION.to_le_bytes()) {
+            if last.iter().any(|(_, o)| o.ty == HEALTH_BROADCAST && o.body[20..24] == 4u32.to_le_bytes()) {
                 break;
             }
         }
@@ -6621,7 +6704,7 @@ mod tests {
         // The end: the hit's own record at full.
         let hb = &last.iter().find(|(_, o)| o.ty == HEALTH_BROADCAST).expect("full").1;
         assert_eq!(&hb.body[12..16], &112f32.to_le_bytes());
-        assert_eq!(&hb.body[20..24], &HURT_EXPLOSION.to_le_bytes());
+        assert_eq!(&hb.body[20..24], &4u32.to_le_bytes());
         assert!(g.due(t + Duration::from_secs(30)).iter().all(|(_, o)| o.ty != HEALTH_BROADCAST), "stops at full");
     }
 

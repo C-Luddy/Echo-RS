@@ -63,6 +63,8 @@ pub struct State {
     pub disc_touch: Touched,
     /// Counts what the disc's holder, owner and his team were.
     pub touch_version: u64,
+    /// Objects that come loose when what they hang on is switched off.
+    pub loose: Vec<u64>,
     /// Which levels are switched on, by name.
     levels: Vec<(u64, bool)>,
     /// For each wall of an object where the object stood when the map was loaded: from there and to there.
@@ -94,6 +96,12 @@ struct Said {
 /// What every ordinary zone says, before its own event.
 const ENTERED: u64 = symbol("delegate_OnEnter");
 const LEFT: u64 = symbol("delegate_OnExit");
+/// A motion came to its end, or turned round.
+const ONE_WAY_END: u64 = symbol("delegate_OneWayEnd");
+const BOUNCE_BEGIN: u64 = symbol("delegate_BounceBegin");
+const BOUNCE_END: u64 = symbol("delegate_BounceEnd");
+const ENABLED: u64 = symbol("delegate_onactorenabled");
+const TELEPORTED: u64 = symbol("delegate_onactorteleported");
 /// What a zone made for players says. Only such an event tells who it was.
 const PLAYER_ENTERED: u64 = symbol("delegate_PlayerEntered");
 const PLAYER_LEFT: u64 = symbol("delegate_PlayerExited");
@@ -135,6 +143,7 @@ impl Default for Touched {
 const PLACE_OF: &[&str] = &["actor", "component", "space"];
 const SET_POSITION: &[&str] = &["actor", "space", "transform", "position", "position.x", "position.y", "position.z"];
 const SET_SCALE: &[&str] = &["actor", "space", "transform", "nonuniform", "scale", "nuscale", "nuscale.x", "nuscale.y", "nuscale.z"];
+const ZONE_SCALE: &[&str] = &["actor", "component", "nonuniform", "scale", "nuscale", "nuscale.x", "nuscale.y", "nuscale.z"];
 const IN_VOLUME: &[&str] = &[
     "actor",
     "volume",
@@ -296,6 +305,14 @@ pub fn steps() -> Vec<HostStep<Session>> {
         HostStep::act("TransformSetRotationNode", SET_TURN, set_rotation),
         HostStep::act("TransformSetScaleNode", SET_SCALE, set_scale),
         HostStep::act("TeleportNode", TELEPORT, teleport),
+        HostStep::act("EventSetScaleNode", ZONE_SCALE, |s, c| {
+            let size = if c.flag(2) { vector(c, 4) } else { [c.real(3); 3] };
+            let part = c.symbol(1);
+            if size.iter().all(|x| x.is_finite()) {
+                s.scripts.state.objects.scale_zones(own_if_unset(c, 0), |name| is_nobody(part) || is_nobody(name) || name == part, size);
+            }
+            Act::Done
+        }),
         HostStep::act("TransformSetParentNode", HANG, hang),
         HostStep::act("TransformDetachFromParentNode", &["actor", "actor.nodeid", "component", "ignorephysics"], let_go),
         HostStep::ask("DistanceExpression", "output", DISTANCE, distance),
@@ -328,6 +345,13 @@ pub fn steps() -> Vec<HostStep<Session>> {
         }),
         HostStep::act("EnableComponentNode", SWITCH, switch_part),
         HostStep::act("EnableScriptActorComponentNode", SWITCH, switch_part),
+        HostStep::act("R15NetRemoteVolumeQuerySetRadiusNode", &["actor", "component", "arg1"], |s, c| {
+            let radius = c.real(2);
+            if !radius.is_nan() {
+                s.scripts.state.objects.set_zone_radius(own_if_unset(c, 0), c.symbol(1), radius.clamp(0.0, 10_000.0));
+            }
+            Act::Done
+        }),
         HostStep::act("EnablePlatformNode", SWITCH, switch_part),
         HostStep::act("R15ENABLEPLATFORMNODE", SWITCH, switch_part),
         HostStep::act("R15ENABLEBUTTONINTERACTNODE", SWITCH, switch_part),
@@ -401,6 +425,15 @@ pub fn steps() -> Vec<HostStep<Session>> {
     }));
     rows.extend(numbers!("TransformExpression", "scale", PLACE_OF, |s: &mut Session, c: &Call| s.asked_place(c).size));
     rows.extend(numbers!("TransformExpression", "rotation", PLACE_OF, |s: &mut Session, c: &Call| s.asked_place(c).turn, 0 "x", 1 "y", 2 "z", 3 "w"));
+    rows.extend(numbers!(
+        "ForwardToEulerOrientationExpression",
+        "output",
+        &["forward", "forward.x", "forward.y", "forward.z"],
+        |_: &mut Session, c: &Call| objects::angles_towards(vector(c, 0))
+    ));
+    rows.extend(numbers!("R15NetPhysicsExpression", "output", &["actor", "component"], |s: &mut Session, c: &Call| {
+        s.scripts.state.objects.place(own_if_unset(c, 0)).at
+    }));
     rows.extend(numbers!("RotationToEulerExpression", "euler", TURN, |_: &mut Session, c: &Call| objects::to_angles(rotation(c, 0))));
     rows.extend(numbers!(
         "BuildRotationExpression",
@@ -440,7 +473,7 @@ pub fn vector(c: &Call, k: usize) -> V3 {
     }
 }
 
-fn rotation(c: &Call, k: usize) -> Turn {
+pub fn rotation(c: &Call, k: usize) -> Turn {
     objects::whole_turn(match c.input(k) {
         Value::Vector(q) => q,
         _ => std::array::from_fn(|i| c.real(k + 1 + i)),
@@ -573,6 +606,30 @@ impl State {
         objects.put(row, place, under_parent, |row, o| carry(zones, walls_changed, row, o));
     }
 
+    /// Hangs an object on another where it is now. False: it would hang on itself, or too many on one another.
+    pub(super) fn hang_on(&mut self, row: usize, parent: usize, script: usize) -> bool {
+        let State { objects, zones, walls_changed, .. } = self;
+        objects.hang(row, parent, None, Some(script), |row, o| carry(zones, walls_changed, row, o))
+    }
+
+    /// Gives an object's walls a size of their own, `about` a point of it.
+    pub(super) fn size_walls(&mut self, actor: u64, size: f32, about: V3) {
+        if let Some(row) = self.row(actor)
+            && let Some(o) = self.objects.get_mut(row)
+        {
+            o.walls_size = Some((size, about));
+            note_walls(&mut self.walls_changed, row, o);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn wall_for_tests(&mut self, actor: u64) {
+        let row = self.row_or_new(actor).unwrap();
+        let o = self.objects.get_mut(row).unwrap();
+        o.walls = (0, 1);
+        self.wall_starts = vec![o.world.frames()];
+    }
+
     /// The server itself has moved this object.
     pub fn stand(&mut self, actor: u64, at: V3, turn: Turn) {
         let Some(row) = self.row_or_new(actor) else { return };
@@ -590,13 +647,66 @@ impl State {
                 self.zones.switch_object(z, o.off & off::OBJECT == 0);
             }
             note_walls(&mut self.walls_changed, row, o);
+            if reason == off::OBJECT && !on {
+                self.shake_off(row);
+            }
         }
+    }
+
+    fn shake_off(&mut self, parent: usize) {
+        for k in 0..self.loose.len() {
+            if let Some(row) = self.row(self.loose[k]).filter(|row| self.objects.parent(*row) == Some(parent)) {
+                self.objects.let_go(row);
+            }
+        }
+    }
+
+    pub(super) fn let_go_of(&mut self, actor: u64) {
+        if let Some(row) = self.row(actor) {
+            self.objects.let_go(row);
+        }
+    }
+
+    /// Moves an object that hangs on another to `at` there.
+    pub(super) fn put_under_parent(&mut self, actor: u64, at: V3) {
+        let Some(row) = self.row(actor).filter(|row| self.objects.parent(*row).is_some()) else { return };
+        if let Some(local) = self.objects.get(row).map(|o| o.local) {
+            self.put(row, Place { at, ..local }, true);
+        }
+    }
+
+    pub(super) fn shift_zones(&mut self, actor: u64, which: impl Fn(u64) -> bool, change: impl Fn(&mut Place)) {
+        if let Some(o) = self.row(actor).and_then(|row| self.objects.get(row)) {
+            self.zones.shift(o.zones(), which, change, &o.world);
+        }
+    }
+
+    /// Whether the line from `from` to `from + way` meets one of an object's zones.
+    pub(super) fn sees(&mut self, volume: u64, from: V3, way: V3) -> bool {
+        self.zones_of(volume).any(|z| self.zones.meets(z, from, way))
+    }
+
+    pub(super) fn share_of(&mut self, volume: u64, low: V3, high: V3) -> Option<f32> {
+        self.zones_of(volume).find_map(|z| self.zones.share(z, low, high))
     }
 
     /// Switches those zones of an object whose component `which` picks by its name.
     fn switch_zones(&mut self, actor: u64, which: impl Fn(u64) -> bool, on: bool) {
         if let Some(o) = self.row(actor).and_then(|row| self.objects.get(row)) {
             self.zones.switch_parts(o.zones(), which, on);
+        }
+    }
+
+    /// The radius of an object's player zone; a zone that is a box keeps its size.
+    fn set_zone_radius(&mut self, actor: u64, part: u64, radius: f32) {
+        if let Some(o) = self.row(actor).and_then(|row| self.objects.get(row)) {
+            self.zones.set_radius(o.zones(), |name| is_nobody(part) || name == part, [PLAYER_ENTERED, PLAYER_LEFT], radius);
+        }
+    }
+
+    fn scale_zones(&mut self, actor: u64, which: impl Fn(u64) -> bool, size: V3) {
+        if let Some(o) = self.row(actor).and_then(|row| self.objects.get(row)) {
+            self.zones.scale(o.zones(), which, size, &o.world);
         }
     }
 
@@ -898,7 +1008,7 @@ pub(super) fn move_on(s: &mut Session, of: Option<u64>) {
     // The map file is checked against this limit; its scripts can hang more on what moves.
     let mut moved = 0;
     // One object's motions may take turns within a frame, so the steps are gone through one after the other.
-    let mut steps = Vec::with_capacity(8);
+    let (mut steps, mut said) = (Vec::with_capacity(8), Vec::new());
     let is_off = |row| objects.get(row).is_none_or(|o| o.off & off::OBJECT != 0);
     motions.go(scripts.frames, frame_hz(), of, is_off, |step| steps.push(step));
     for step in steps {
@@ -910,11 +1020,21 @@ pub(super) fn move_on(s: &mut Session, of: Option<u64>) {
             });
         }
         if step.ended {
+            said.push((ONE_WAY_END, step.actor, step.part));
+            said.extend(step.says.map(|own| (own, step.actor, step.part)));
             objects.switch_part(step.actor, step.part, false);
+        }
+        if let Some(turned) = step.turned {
+            let name = if turned == motions::Turned::AtTheEnd { BOUNCE_END } else { BOUNCE_BEGIN };
+            said.push((name, step.actor, step.part));
         }
     }
     if moved > echo_server_map::limits::MOVED_BY_MOTIONS && !std::mem::replace(told_of_motions, true) {
         warn!(lobby = %s.info.lobby, moved, "scripts hung too much on the objects that move: the rest of the map's motions stand still on the server (said once)");
+    }
+    for (name, object, module) in said {
+        // A motion's own event has a name of the map's.
+        s.pass_to_scripts(Event { name, object, module, sender: Event::NOBODY });
     }
 }
 
@@ -934,6 +1054,7 @@ pub fn walls_stand(s: &Session) -> bool {
 /// The walls of the match follow the objects that moved or were switched in the last `frames` script frames.
 pub fn after(s: &mut Session, frames: u64) {
     move_on(s, None);
+    steps_places::hold(s);
     if let Some(walls) = &mut s.gear.map_walls {
         walls.settle();
     }
@@ -943,7 +1064,7 @@ pub fn after(s: &mut Session, frames: u64) {
     }
     if let Some(walls) = s.gear.map_walls.as_mut().filter(|_| !s.scripts.silent) {
         for o in walls_changed.iter().filter_map(|row| objects.get(usize::from(*row))) {
-            let (out, back) = o.world.frames();
+            let (out, back) = o.walls_place().frames();
             for w in (usize::from(o.walls.0)..).take(usize::from(o.walls.1)) {
                 if let Some((from_start, to_start)) = wall_starts.get(w) {
                     let on = o.off & (off::OBJECT | off::WALLS) == 0;
@@ -1068,6 +1189,7 @@ fn teleport(s: &mut Session, c: &Call) -> Act {
     }
     if let Some(place) = s.put_object(actor, false, |place| (place.at, place.turn) = (at, turn)) {
         s.flying_teleport(actor, place.at, place.turn);
+        s.tell_scripts(Event::about(TELEPORTED, actor));
     }
     Act::Done
 }
@@ -1077,15 +1199,23 @@ fn hang(s: &mut Session, c: &Call) -> Act {
     if !moves_all(c.symbol(12)) || slot_in(actor).is_some() {
         return Act::Done;
     }
-    let state = &mut s.scripts.state.objects;
-    let (Some(row), Some(parent)) = (state.row_or_new(actor), state.row_or_new(parent)) else { return Act::Done };
     let offset = (c.int(2) == 0).then(|| Place { at: vector(c, 3), turn: rotation(c, 7), ..Place::default() });
-    let State { objects, zones, walls_changed, told_of_hanging, .. } = state;
-    let hangs = objects.hang(row, parent, offset, Some(c.script), |row, o| carry(zones, walls_changed, row, o));
-    if !hangs && !std::mem::replace(told_of_hanging, true) {
-        warn!(script = c.script, object = format_args!("{actor:016x}"), "an object isn't hung on another: it would hang on itself, or too many would hang on one another or on the players and the disc (said once)");
-    }
+    hang_on(s, c.script, actor, parent, offset);
     Act::Done
+}
+
+/// `offset`: its place under the parent. None: it keeps the place it has.
+pub(super) fn hang_on(s: &mut Session, script: usize, actor: u64, parent: u64, offset: Option<Place>) {
+    if slot_in(actor).is_some() {
+        return;
+    }
+    let state = &mut s.scripts.state.objects;
+    let (Some(row), Some(parent)) = (state.row_or_new(actor), state.row_or_new(parent)) else { return };
+    let State { objects, zones, walls_changed, told_of_hanging, .. } = state;
+    let hangs = objects.hang(row, parent, offset, Some(script), |row, o| carry(zones, walls_changed, row, o));
+    if !hangs && !std::mem::replace(told_of_hanging, true) {
+        warn!(script, object = format_args!("{actor:016x}"), "an object isn't hung on another: it would hang on itself, or too many would hang on one another or on the players and the disc (said once)");
+    }
 }
 
 fn let_go(s: &mut Session, c: &Call) -> Act {
@@ -1157,8 +1287,11 @@ pub(super) fn switch_object(s: &mut Session, actor: u64, reason: u8, on: bool) {
     let after = s.scripts.state.objects.off(actor);
     if (before ^ after) & off::OBJECT != 0 {
         s.flying_switch(actor, on);
+        if on {
+            s.tell_scripts(Event::about(ENABLED, actor));
+        }
     }
-    let holds = off::PHYSICS | off::INTEGRATION | if s.is_disc(actor) { off::OBJECT } else { 0 };
+    let holds = off::PHYSICS | off::INTEGRATION | off::FIXED | if s.is_disc(actor) { off::OBJECT } else { 0 };
     if (before & holds == 0) != (after & holds == 0) {
         s.flying_freeze(actor, after & holds != 0);
     }
@@ -1259,6 +1392,7 @@ pub mod tests {
             wait_ms: 0,
             spin,
             on: true,
+            says: None,
         }).collect();
         state.motions = Motions::new(&motions, |actor| state.objects.row(actor, None));
     }
@@ -1317,7 +1451,7 @@ pub mod tests {
 
     /// The plates' own events since the last look. Before each comes the one that every zone sends.
     fn heard(s: &mut Session) -> Vec<u64> {
-        let events: Vec<_> = s.scripts.heard.drain(..).collect();
+        let events: Vec<_> = s.scripts.heard.drain(..).filter(|e| e.name != ENABLED).collect();
         let of_plates = |object: u64| [BLUE_PLATE, ORANGE_PLATE].contains(&format!("{object:016x}").as_str());
         let like_the_game = |e: &Event| of_plates(e.object) && (e.module, e.sender) == (PART, Event::NOBODY);
         assert!(events.iter().all(like_the_game), "whose zone it is and which part of it, not who came");
@@ -1430,7 +1564,7 @@ pub mod tests {
         assert_eq!((is_on(s, PART), is_on(s, OTHER)), (Value::Flag(true), Value::Flag(false)));
         run(s, "EnableComponentNode", &format!("{}, enable b true", named(OTHER)));
         before(s);
-        let events: Vec<_> = s.scripts.heard.drain(..).map(|e| (e.name, e.module)).collect();
+        let events: Vec<_> = s.scripts.heard.drain(..).filter(|e| e.name != ENABLED).map(|e| (e.name, e.module)).collect();
         assert_eq!((events, is_on(s, OTHER)), (vec![(ENTERED, OTHER), (IN, OTHER)], Value::Flag(true)));
         // The object off and on again keeps what is off of its components.
         run(s, "EnableComponentNode", &format!("{}, enable b false", named(PART)));
@@ -1438,7 +1572,32 @@ pub mod tests {
         run(s, "EnableActorNode", &format!("actor s {BLUE_PLATE}, enable b true"));
         walk(s, 0, 1.0);
         before(s);
-        assert!(s.scripts.heard.drain(..).all(|e| e.module == OTHER && [LEFT, OUT].contains(&e.name)));
+        assert!(s.scripts.heard.drain(..).all(|e| e.name == ENABLED || e.module == OTHER && [LEFT, OUT].contains(&e.name)));
+    }
+
+    /// A player zone's ball grows over a player who stands still; an ordinary zone beside it keeps its size.
+    #[test]
+    fn a_player_zone_gets_another_radius() {
+        let s = &mut yard(&[(0, TEAM_BLUE)]);
+        let mut map = map();
+        let blue = map.places.zones[1].object;
+        let ball = |events: [u64; 2]| echo_server_map::Zone {
+            positions: vec![echo_server_map::Shape::Sphere { centre: [0.0; 3], radius: 2.0 }],
+            says_enter: Some(events[0]),
+            says_leave: Some(events[1]),
+            ..box_of(blue, "ball", 0.0, PART, true)
+        };
+        map.places.zones = vec![ball([PLAYER_ENTERED, PLAYER_LEFT]), ball([IN, OUT])];
+        start(&mut s.scripts.state.objects, &map).unwrap();
+        walk(s, 0, 4.0);
+        before(s);
+        assert!(s.scripts.heard.drain(..).next().is_none());
+        for (radius, told) in [("5", PLAYER_ENTERED), ("3", PLAYER_LEFT)] {
+            run(s, "R15NetRemoteVolumeQuerySetRadiusNode", &format!("actor s {BLUE_PLATE}, component s {PART:016x}, arg1 r {radius}"));
+            before(s);
+            let names: Vec<_> = s.scripts.heard.drain(..).map(|e| e.name).collect();
+            assert!(names.contains(&told) && !names.contains(&IN), "radius {radius}: {names:x?}");
+        }
     }
 
     /// Moving, turning and hanging objects; a zone goes with its object.
@@ -1542,6 +1701,46 @@ pub mod tests {
         assert!(shut(s, 30.0));
     }
 
+    /// Guards doors, lifts and boxes on a path whose script waits until they are there: it was never told.
+    #[test]
+    fn a_motion_says_that_it_is_there() {
+        let s = &mut yard(&[]);
+        let door = u64::from_str_radix(DOOR, 16).unwrap();
+        const LAUNCHED: u64 = symbol("evt_there");
+        let motion = |part, repeat| echo_server_map::Motion {
+            target: "door".into(),
+            object: echo_server_map::MapObject { actor: door, level: 0, handle: None },
+            part,
+            from: [0.0; 3],
+            to: [1.0, 0.0, 0.0],
+            speed_mps: 1.0,
+            repeat,
+            wait_ms: 0,
+            spin: [0.0; 3],
+            on: true,
+            says: Some(LAUNCHED),
+        };
+        let state = &mut s.scripts.state.objects;
+        let row = state.row(door).unwrap();
+        state.motions = Motions::new(&[motion(1, echo_server_map::Repeat::Once), motion(2, echo_server_map::Repeat::BackAndForth)], |_| Some(row));
+        s.scripts.heard.clear();
+        let mut told = |halves: u64| {
+            s.scripts.frames = halves * frame_hz() / 2;
+            move_on(s, None);
+            s.scripts.heard.drain(..).map(|e| (e.name, e.object, e.module)).collect::<Vec<_>>()
+        };
+        assert_eq!(told(1), []);
+        assert_eq!(told(3), [(ONE_WAY_END, door, 1), (LAUNCHED, door, 1), (BOUNCE_END, door, 2)]);
+        assert_eq!(told(4), []);
+        assert_eq!(told(6), [(BOUNCE_BEGIN, door, 2)]);
+        run(s, "EnableActorNode", &format!("actor s {DOOR}, enable b false"));
+        run(s, "EnableActorNode", &format!("actor s {DOOR}, enable b true"));
+        run(s, "EnableActorNode", &format!("actor s {DOOR}, enable b true"));
+        run(s, "TeleportNode", &format!("actor s {DOOR}, mode i 3, targetpos v [0;3;0], targetori v [0;0;0]"));
+        let told: Vec<_> = s.scripts.heard.drain(..).map(|e| (e.name, e.object, e.module)).collect();
+        assert_eq!(told, [(ENABLED, door, Event::NOBODY), (TELEPORTED, door, Event::NOBODY)], "on once, then somewhere else");
+    }
+
     /// Guards the server's frame: scripts can hang more on moving objects than a map file may, and then some stand still.
     #[test]
     fn motions_move_only_so_many_objects_in_a_frame() {
@@ -1561,6 +1760,7 @@ pub mod tests {
             wait_ms: 0,
             spin: [0.0; 3],
             on: true,
+            says: None,
         }).collect();
         state.motions = Motions::new(&motions, |_| Some(0));
         state.objects.work = 0;
@@ -1597,6 +1797,7 @@ pub mod tests {
             wait_ms: 0,
             spin: [0.0; 3],
             on: false,
+            says: None,
         }).collect();
         let state = &mut s.scripts.state.objects;
         let row = state.row(door).unwrap();
@@ -1880,8 +2081,24 @@ pub mod tests {
         close(ask(s, "rotation", "RotationFromAngleAxisExpression", "rotation", "angle r 90, axis v [0;2;0]"), &[0.0, half, 0.0, half]);
         close(ask(s, "rotation", "BuildRotationExpression", "rotation", "forward v [1;0;0], up v [0;1;0]"), &[0.0, half, 0.0, half]);
         close(ask(s, "real3", "RotationToEulerExpression", "euler", "rotation v [0;0.70710678;0;0.70710678]"), &[0.0, 90.0, 0.0]);
+        close(ask(s, "real3", "ForwardToEulerOrientationExpression", "output", "forward v [1;0;0]"), &[90f32.to_radians(), 0.0, 0.0]);
+        close(ask(s, "real3", "ForwardToEulerOrientationExpression", "output", "forward v [0;1;1]"), &[0.0, -45f32.to_radians(), 0.0]);
+        close(ask(s, "real3", "ForwardToEulerOrientationExpression", "output", "forward v [0;0;1]"), &[180f32.to_radians(), 0.0, 0.0]);
         let (step, turned) = ("in v [0;0;0;1], target v [0;0.70710678;0;0.70710678], step r 30", 15f32.to_radians());
         close(ask(s, "rotation", "RotationStepToTargetExpression", "result", step), &[0.0, turned.sin(), 0.0, turned.cos()]);
+    }
+
+    #[test]
+    fn the_disc_passes_through_what_a_script_excepts() {
+        let s = &mut yard(&[]);
+        put_moving_walls(s, 1, [0.0; 3]);
+        let pair = format!("actornodeid s {:016x}, otheractornodeid s {DISC}", 0xb000);
+        let hit = |s: &Session| crate::engine::walls::doors::for_disc(s.gear.map_walls.as_deref(), s.info.level).first_hit([0.0; 3], [8.0, 0.0, 0.0]).map(|h| h.0);
+        assert_eq!(hit(s), Some(0.625));
+        run(s, "AddCollisionExclusionNode", &pair);
+        assert_eq!(hit(s), None);
+        run(s, "RemoveCollisionExclusionNode", &pair);
+        assert_eq!(hit(s), Some(0.625));
     }
 
     /// The disc as an object: placed, thrown, held and given back by scripts.
@@ -1896,23 +2113,78 @@ pub mod tests {
         close(ask(s, "real3", "PhysicsExpression", "linearvelocity", &format!("{disc}, space i 2")), &[0.0, 0.0, 12.0]);
         close(ask(s, "real3", "PhysicsExpression", "angularvelocity", &format!("{disc}, space i 2")), &[0.0, 5.0, 0.0]);
 
+        // Sent somewhere while it flies, and put there at once: it flies on as before.
+        run(s, "TransformSetPositionNode", &format!("{disc}, space i 2, position v [1;2;20]"));
+        run(s, "PhysicsWarpInPlaceNode", &disc);
+        before(s);
+        close(ask(s, "real3", "PhysicsExpression", "linearvelocity", &format!("{disc}, space i 2")), &[0.0, 0.0, 12.0]);
+        assert!((s.disc_body().p[2] - 20.0).abs() < 1.0, "{:?}", s.disc_body().p);
+        close(ask(s, "real3", "R15NetPhysicsExpression", "output", &format!("actor s {ORANGE_PLATE}")), &[10.0, -1.0, 0.0]);
+
         // Player 2 has grabbed it.
         (s.arena.server_disc, s.arena.parked, s.arena.sim, s.arena.disc_owner) = (false, None, None, 2);
         let touch = &mut s.scripts.state.objects.disc_touch;
-        (touch.held, touch.owner) = (true, 2);
+        (touch.held, touch.owner, touch.team) = (true, 2, TEAM_ORANGE);
+        let holders = |s: &mut Session| [-1, 0, 1].map(|side| ask(s, "int", "R15NetTouchInteractObjectiveHoldersExpression", "holderscount", &format!("{disc}, alignment i {side}")).int());
+        assert_eq!(holders(s), [1, 0, 1]);
+        let kept_out = echo_script::symbol("Disable Objectives");
+        run(s, "R15NetAddModifierTagNode", &format!("actor s {:016x}, modifiername s {kept_out:016x}, duration r 9", actor(2)));
+        assert_eq!(holders(s), [0; 3], "he may not take part in objectives");
         let holder = format!("playeractor s {:016x}", actor(2));
         let held = Value::Symbol(u64::from_str_radix(DISC, 16).unwrap());
         assert_eq!(ask(s, "symbol", "R15HeldObjectActorNodeIdExpression", "actornodeid", &holder), held);
         assert_eq!(ask(s, "bool", "R15NetTouchInteractExpression", "held", &disc), Value::Flag(true));
+        s.scripts.state.expr.tags.insert((0xf1, held.symbol()));
+        for (player, tag, has) in [(2, "f1", true), (2, "f2", false), (1, "f1", false)] {
+            let asked = format!("actor s {:016x}, tagname s 00000000000000{tag}", actor(player));
+            assert_eq!(ask(s, "bool", "R15HeldObjectHasTagExpression", "hastag", &asked), Value::Flag(has));
+        }
+        assert_eq!(ask(s, "real", "R15TouchInteractTimeSinceLastHeldExpression", "output", &disc), Value::Real(0.0));
         assert_eq!(ask(s, "int", "R15NetTouchInteractExpression", "ownerid", &disc), Value::Int(2));
         run(s, "R15NetTransferOwnershipNode", &format!("actorname s {DISC}, toownerid i -1"));
         before(s);
         assert!(s.arena.server_disc);
         assert_eq!(ask(s, "int", "R15NetTouchInteractExpression", "ownerid", &disc), Value::Int(-1));
+        s.scripts.state.objects.disc_touch.free_since = Instant::now().checked_sub(Duration::from_secs(2));
+        before(s);
+        let free = ask(s, "real", "R15TouchInteractTimeSinceLastHeldExpression", "output", &disc).real();
+        assert!((2.0..2.5).contains(&free), "{free}");
 
         // Beside the stock match, scripts change nothing in it.
         s.scripts.silent = true;
         run(s, "TransformSetPositionNode", &format!("{disc}, space i 2, position v [9;9;9]"));
         assert_ne!(s.arena.parked, Some((9000, 9000, 9000)));
+    }
+
+    /// A box of 12 by 2 by 2 m along x. The door looks along z from 5 m beside its middle.
+    #[test]
+    fn a_zone_is_seen_filled_and_turned_by_steps() {
+        let s = &mut yard(&[]);
+        let mut map = map();
+        let mut beam = box_of(map.places.zones[1].object, "beam", 0.0, PART, true);
+        beam.positions = vec![echo_server_map::Shape::Box(echo_server_map::Cuboid { half: [6.0, 1.0, 1.0], ..Default::default() })];
+        map.places.zones = vec![beam];
+        start(&mut s.scripts.state.objects, &map).unwrap();
+        put_moving_walls(s, 1, [0.0; 3]);
+        let share = |s: &mut Session, output: &str, ty: &str| {
+            ask(s, ty, "ActorPhysicsBoundsPercentInVolumeExpression", output, &format!("actor s 000000000000b000, volume s {BLUE_PLATE}"))
+        };
+        assert_eq!(share(s, "intersect", "bool"), Value::Flag(true));
+        close(Value::Real(share(s, "percent", "real").real() * 48e3), &[8.0]);
+
+        let door = u64::from_str_radix(DOOR, 16).unwrap();
+        s.scripts.state.objects.stand(door, [5.0, 0.0, -5.0], objects::NO_TURN);
+        let seen = |s: &mut Session| ask(s, "real", "ActorLookingAtShapeExpression", "output", &format!("shapename s {BLUE_PLATE}"));
+        assert_eq!(seen(s), Value::Real(1.0));
+        let zone = format!("actor s {BLUE_PLATE}, component s {PART:016x}");
+        for turn in ["mode i 1, angle r 90, axis v [0;1;0]", "mode i 0, yaw r 90"] {
+            run(s, "EventSetRotationNode", &format!("{zone}, mode i 2, rotation v [0;0;0;1]"));
+            assert_eq!(seen(s), Value::Real(1.0));
+            run(s, "EventSetRotationNode", &format!("{zone}, {turn}"));
+            assert_eq!((seen(s), share(s, "intersect", "bool")), (Value::Real(0.0), Value::Flag(false)));
+        }
+        let blue = s.scripts.state.objects.place(u64::from_str_radix(BLUE_PLATE, 16).unwrap()).at;
+        run(s, "EventSetPositionNode", &format!("{zone}, position v [{};0;0]", 5.0 - blue[0]));
+        assert_eq!(seen(s), Value::Real(1.0), "it lies along z now, before the door");
     }
 }

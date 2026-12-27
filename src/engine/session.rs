@@ -3238,6 +3238,17 @@ impl Session {
         self.gear.point_token(from, Instant::now());
     }
 
+    /// Who may hurt whom (splash, shots, stun fields) follows the teams.
+    fn tell_gear_who_plays(&mut self) {
+        self.gear.teams.clear();
+        self.gear.teams.extend(self.peers.iter().map(|(a, p)| (*a, p.team)));
+        self.take_script_sides();
+        self.gear.slots.clear();
+        self.gear.slots.extend(self.peers.iter().filter_map(|(a, p)| p.slot.map(|s| (*a, s as u32))));
+        self.gear.gens.clear();
+        self.gear.gens.extend(self.peers.iter().map(|(a, p)| (*a, p.generation.unwrap_or(p.genidx))));
+    }
+
     /// Whether `from` is a player whose packets proved its session keys.
     pub fn has_peer(&self, from: SocketAddr) -> bool {
         self.peers.contains_key(&from)
@@ -3459,6 +3470,9 @@ impl Session {
                 c.station_freed(index);
             }
             self.fixture_stand_freed(index);
+        }
+        if o.ty == STUN {
+            self.note_stun(&o.body);
         }
         match o.to {
             To::Sender => self.reliable_to(from, o.ty, &o.body),
@@ -3775,9 +3789,16 @@ impl Session {
                 }
             }
             REPLICATED_READY => {
-                if full_sets(self.map.as_deref(), &self.info).is_none() {
+                let Some(sets) = full_sets(self.map.as_deref(), &self.info).map(<[_]>::len) else {
                     warn!(level = format_args!("{:#018x}", self.info.level), "no replicated baseline for this level; client will wait");
-                } else if let Some(p) = self.peers.get_mut(&from) {
+                    return;
+                };
+                if let Some(p) = self.peers.get_mut(&from) {
+                    // Asked again after all sets arrived: the game loaded the level anew and has only the level's own values.
+                    // Again as if lost, so at most one round per half second however often it asks.
+                    if p.rep_sent && p.rep_waiting.is_empty() {
+                        p.rep_waiting = (0..sets as u32).map(|stream| (stream, 0)).collect();
+                    }
                     p.rep_ready = true;
                 }
             }
@@ -3823,6 +3844,7 @@ impl Session {
             }
             STUN if reliable => {
                 self.on_stun(from, d);
+                self.note_stun(d);
                 // `[victim slot u16][gen u16]..`
                 let victim = (d.len() >= 2).then(|| usize::from(u16_at(d, 0)));
                 self.relay_reliable_about(from, ty, d, false, victim);
@@ -4008,8 +4030,8 @@ impl Session {
             self.gear.arena_body(from, d);
             self.speedster_sample(from, d);
         }
-        // Kept for replays and for holding a filled disc at the hand.
-        if self.follows_disc && d.len() == 64 && (ty == PLAYER_STATE || (ty == PHYSICS && d[4..8] == super::gear::BODY_OBJECT))
+        // Kept for replays, for holding a filled disc at the hand and for scripts that ask what a player does.
+        if (self.follows_disc || self.scripts.on) && d.len() == 64 && (ty == PLAYER_STATE || (ty == PHYSICS && d[4..8] == super::gear::BODY_OBJECT))
             && let Some(p) = self.peers.get_mut(&from)
             && p.slot == Some(usize::from(u16_at(d, 0)))
         {
@@ -5490,10 +5512,12 @@ impl Session {
         for slot in std::mem::take(&mut self.arena.tracker.clears) {
             if let Some(p) = self.peers.values_mut().find(|p| p.slot == Some(usize::from(slot))) {
                 p.extra.clears += 1;
+                let team = p.team;
                 if !self.arena_level {
+                    self.tell_noticed(scripts::Noticed::Clear, team);
                     continue;
                 }
-                let blue = p.team == TEAM_BLUE;
+                let blue = team == TEAM_BLUE;
                 let a = &mut self.arena;
                 if a.tick >= a.clear_quiet_until && a.minor_call(0.0, || an::clear(blue)) {
                     a.clear_quiet_until = a.tick + (an::CLEAR_COOLDOWN_S * frame_hz() as f32) as u64;
@@ -5508,11 +5532,20 @@ impl Session {
             if let Some(p) = self.peers.values_mut().find(|p| p.slot == Some(usize::from(slot))) {
                 p.stats.add(stat, 1);
                 debug!(slot, ?stat, total = p.stats.get(stat), "stat");
+                let team = p.team;
+                let picked_up = matches!(stat, Stat::Steals | Stat::Interceptions) && pickups.iter().any(|&(s, _)| s == slot);
                 if !self.arena_level {
+                    let noticed = match stat {
+                        _ if picked_up => scripts::Noticed::Possession,
+                        Stat::Saves => scripts::Noticed::Save,
+                        Stat::Steals => scripts::Noticed::Steal,
+                        Stat::Interceptions => scripts::Noticed::Interception,
+                        _ => continue,
+                    };
+                    self.tell_noticed(noticed, team);
                     continue;
                 }
-                let team = p.team;
-                if matches!(stat, Stat::Steals | Stat::Interceptions) && pickups.iter().any(|&(s, _)| s == slot) {
+                if picked_up {
                     // A loose disc picked up, not one taken from a hand.
                     self.arena.shot_due = None;
                     self.arena.minor_call(0.0, || an::possession(team == TEAM_BLUE));
@@ -5614,17 +5647,22 @@ impl Session {
     }
 
     fn on_stun(&mut self, from: SocketAddr, d: &[u8]) {
-        if !self.arena_level || self.arena.phase != Phase::Playing {
+        let in_play = if self.arena_level { self.arena.phase == Phase::Playing } else { self.script_points && self.script_plays() };
+        if !in_play {
             return;
         }
         let Some(p) = self.peers.get_mut(&from) else { return };
+        if !self.arena_level && d.len() >= 2 && p.slot == Some(usize::from(u16_at(d, 0))) {
+            return;
+        }
         if p.last_stun.is_some_and(|t| t.elapsed() < Duration::from_millis(500)) {
             return;
         }
         p.last_stun = Some(Instant::now());
         let hands = hand_positions(p.tape_body.as_ref(), p.tape_pose.as_ref());
         // `[victim slot u16][gen u16][attacker slot u16]..`
-        if super::checks::mode() != super::checks::Mode::Off
+        if self.arena_level
+            && super::checks::mode() != super::checks::Mode::Off
             && d.len() >= 8
             && let Some((l, r)) = hands
             && let Some(victim) = self.slot_addr.get(usize::from(u16_at(d, 0))).copied().flatten()
@@ -5635,7 +5673,12 @@ impl Session {
         let Some(p) = self.peers.get_mut(&from) else { return };
         p.stats.add(Stat::Stuns, 1);
         debug!(%from, slot = ?p.slot, stuns = p.stats.get(Stat::Stuns), len = d.len(), body = %hex_str(d), "stun");
-        self.arena.announce_stun();
+        let team = p.team;
+        if self.arena_level {
+            self.arena.announce_stun();
+        } else {
+            self.tell_noticed(scripts::Noticed::Punch, team);
+        }
     }
 
     // ── Departures ─────────────────────────────────────────────────────────
@@ -6335,13 +6378,7 @@ impl Session {
             self.compact_team_slots();
             self.publish_owner_state();
         }
-        // Who may hurt whom (splash, shots, stun fields) follows the teams.
-        self.gear.teams.clear();
-        self.gear.teams.extend(self.peers.iter().map(|(a, p)| (*a, p.team)));
-        self.gear.slots.clear();
-        self.gear.slots.extend(self.peers.iter().filter_map(|(a, p)| p.slot.map(|s| (*a, s as u32))));
-        self.gear.gens.clear();
-        self.gear.gens.extend(self.peers.iter().map(|(a, p)| (*a, p.generation.unwrap_or(p.genidx))));
+        self.tell_gear_who_plays();
 
         let mut sf = [0u8; 16];
         sf[..8].copy_from_slice(&frame.to_le_bytes());
@@ -7261,7 +7298,7 @@ impl Session {
                 let now = Instant::now();
                 let dt = if frozen { 0.0 } else { now.saturating_duration_since(self.arena.sim_at).as_secs_f32() };
                 self.arena.sim_at = now;
-                b.fly(super::walls::doors::for_objects(self.gear.map_walls.as_deref(), self.info.level), super::body::disc(), dt);
+                b.fly(super::walls::doors::for_disc(self.gear.map_walls.as_deref(), self.info.level), super::body::disc(), dt);
                 let p = b.p;
                 let at = ((p[0] * 1000.0).round() as i32, (p[1] * 1000.0).round() as i32, (p[2] * 1000.0).round() as i32);
                 let before = self.arena.parked.replace(at);
@@ -7455,7 +7492,7 @@ impl Session {
             self.arena.flight_fill = None;
             return;
         }
-        let walls = super::walls::doors::for_objects(self.gear.map_walls.as_deref(), self.info.level);
+        let walls = super::walls::doors::for_disc(self.gear.map_walls.as_deref(), self.info.level);
         let Some(f) = self.arena.flight_fill.as_mut() else { return };
         // On from the last prediction (steps of at most `body::MAX_STEP`).
         while f.ahead < gap {
@@ -11709,6 +11746,29 @@ mod server_mute_tests {
         assert!(s.peers[&a].rep_waiting.is_empty());
     }
 
+    /// Guards against a game that asks for its variables in every frame and confirms each set at once: full sets, the
+    /// biggest messages of the match, must not go out as fast as it asks. One that asks once gets them.
+    #[test]
+    fn asking_for_the_variables_again_and_again_gets_two_rounds_a_second() {
+        let (mut s, a) = arena_with(&[(0, TEAM_BLUE)]);
+        let a = a[0];
+        let hz = frame_hz();
+        let mut sent = Vec::new();
+        for frame in 1..=2 * hz {
+            s.on_message(a, DecodedMessage { size_bytes: 0, type_: REPLICATED_READY, mailbox: 0, data: Vec::new() }, true);
+            (s.frame, s.wire_frame) = (frame, frame);
+            s.peers.get_mut(&a).unwrap().t.queued_mailbox.clear();
+            s.replicate();
+            let p = s.peers.get_mut(&a).unwrap();
+            // Both streams go out only in a round of full sets.
+            if p.t.queued_mailbox.iter().filter(|m| m.0 == REPLICATED_VARS).count() == 2 {
+                sent.push(frame);
+                p.rep_waiting.clear();
+            }
+        }
+        assert_eq!(sent, [1, 1 + hz / 2, 1 + 2 * (hz / 2), 1 + 3 * (hz / 2)]);
+    }
+
     #[test]
     fn a_combat_match_sends_each_entrants_cease_fire() {
         let info = SessionInfo { lobby: Uuid::nil(), mode: MODE_COMBAT_PRIVATE, level: super::super::combat::LEVEL_DYSON };
@@ -12197,7 +12257,9 @@ mod server_mute_tests {
         s.peers.get_mut(&a).unwrap().equipment = Some(Default::default());
         assert!(s.told_to_scripts().is_empty(), "known already");
         s.peers.get_mut(&a).unwrap().team = TEAM_ORANGE;
-        hears(&mut s, "delegate_onlobbymemberteamchanged");
+        let told: Vec<_> = s.told_to_scripts().iter().map(|e| (e.name, e.object, e.sender)).collect();
+        let both = ["delegate_onlobbymemberteamchanged", "delegate_onlobbymemberalignmentchanged"];
+        assert_eq!(told, both.map(|name| (crate::sns::symbol(name), actor, actor)), "in the original's order");
         s.drop_peer(a, None);
         hears(&mut s, "delegate_onlobbymemberleft");
     }

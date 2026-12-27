@@ -34,7 +34,11 @@ pub fn steps() -> Vec<HostStep<Session>> {
             Some(SetValue::Int(count)) => Value::Int(count),
             _ => Value::Int(0),
         }),
-        HostStep::ask("PhysicsExpression", "mass", PHYSICS, |s, c| Value::Real(real(s, c, Field::Mass))),
+        HostStep::ask("PhysicsExpression", "mass", PHYSICS, |s, c| {
+            let object = own_if_unset(c, 0);
+            let factor = if steps_places::is_static(s, object, part(c, 1)) { 1.0 } else { s.scripts.state.places.mass_factor(object) };
+            Value::Real(real(s, c, Field::Mass) * factor)
+        }),
         HostStep::ask("PhysicsExpression", "priority", PHYSICS, |s, c| {
             let set = s.scripts.state.values.priorities.get(&own_if_unset(c, 0)).copied();
             Value::Real(set.unwrap_or_else(|| real(s, c, Field::Priority)))
@@ -48,6 +52,7 @@ pub fn steps() -> Vec<HostStep<Session>> {
                 return Act::Dropped;
             }
             offsets.insert(key, vector(c, 2));
+            s.scripts.state.places.set_offset(key.0, part(c, 1), vector(c, 2));
             Act::Done
         }),
     ];
@@ -106,6 +111,9 @@ fn offset(s: &mut Session, c: &Call) -> [f32; 3] {
     if let Some(set) = offsets.get(&(own_if_unset(c, 0), part(c, 1).unwrap_or(0))) {
         return *set;
     }
+    if let Some(held) = s.scripts.state.places.offset(own_if_unset(c, 0), part(c, 1)) {
+        return held;
+    }
     match asked(s, c, Field::ConstraintOffset) {
         Some(SetValue::Vector([x, y, z, _])) => [x, y, z],
         _ => [0.0; 3],
@@ -132,6 +140,11 @@ pub mod tests {
         s.map = map_file::for_match(s.info.mode, level);
         s.start_scripts();
         assert!(s.scripts.on);
+        // Without scripts of the map's own, what they would hear stays in `heard`.
+        s.scripts.map = None;
+        // As every tick of the server does.
+        s.gear.teams.extend(s.peers.iter().map(|(a, p)| (*a, p.team)));
+        s.gear.slots.extend(s.peers.iter().filter_map(|(a, p)| p.slot.map(|slot| (*a, slot as u32))));
         s
     }
 

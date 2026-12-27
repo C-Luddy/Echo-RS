@@ -98,10 +98,9 @@ pub const NOTHING: &[(&str, &[&str])] = &[
     ("R15NetPartyRealExpression", &["exists"]),
     ("R15NetPartySymbolExpression", &["exists"]),
     ("R15NetPartymemberStatusExpression", &["status"]),
-    ("R15NetPlayerByUserIdExpression", &["abilityactive", "abilitycdtimestamp", "blockattemptfailed", "blockcooldownactive", "blockcooldownpercent", "blocking", "blockprogresspercent", "bodyup", "bodyup.x", "bodyup.y", "bodyup.z", "boosting", "braking", "distancetoplayer", "handattachedplayerleft", "handattachedplayerright", "handattachedstaticleft", "handattachedstaticright", "headori", "headori.x", "headori.y", "headori.z", "headpos", "headpos.x", "headpos.y", "headpos.z", "hit", "invulnerable", "lefthandpunching", "leftthrusting", "occluded", "punchedfromlefthand", "punchedfromrighthand", "righthandpunching", "rightthrusting", "spforward", "spforward.x", "spforward.y", "spforward.z", "spposition", "spposition.x", "spposition.y", "spposition.z", "stunned", "timesincelastblockedpunch", "valid", "velocity", "velocity.x", "velocity.y", "velocity.z"]),
-    ("R15NetPlayerExpression", &["abilityactive", "abilitycdtimestamp", "arena", "blockattemptfailed", "blockcooldownactive", "blockcooldownpercent", "blockprogresspercent", "bodyup", "bodyup.x", "bodyup.y", "bodyup.z", "boosting", "braking", "distancetoplayer", "handattachedplayerleft", "handattachedplayerright", "handattachedstaticleft", "handattachedstaticright", "headori", "headori.x", "headori.y", "headori.z", "hit", "invulnerable", "lefthandpunching", "leftthrusting", "occluded", "punchedfromlefthand", "punchedfromrighthand", "righthandpunching", "rightthrusting", "spforward", "spforward.x", "spforward.y", "spforward.z", "spposition", "spposition.x", "spposition.y", "spposition.z", "timesincelastblockedpunch"]),
+    ("R15NetPlayerByUserIdExpression", &["abilityactive", "abilitycdtimestamp", "blockattemptfailed", "blockcooldownactive", "blockcooldownpercent", "blocking", "blockprogresspercent", "bodyup", "bodyup.x", "bodyup.y", "bodyup.z", "distancetoplayer", "headori", "headori.x", "headori.y", "headori.z", "headpos", "headpos.x", "headpos.y", "headpos.z", "hit", "invulnerable", "occluded", "punchedfromlefthand", "punchedfromrighthand", "spforward", "spforward.x", "spforward.y", "spforward.z", "spposition", "spposition.x", "spposition.y", "spposition.z", "stunned", "timesincelastblockedpunch", "valid", "velocity", "velocity.x", "velocity.y", "velocity.z"]),
+    ("R15NetPlayerExpression", &["abilityactive", "abilitycdtimestamp", "arena", "blockattemptfailed", "blockcooldownactive", "blockcooldownpercent", "blockprogresspercent", "bodyup", "bodyup.x", "bodyup.y", "bodyup.z", "distancetoplayer", "headori", "headori.x", "headori.y", "headori.z", "hit", "invulnerable", "occluded", "punchedfromlefthand", "punchedfromrighthand", "spforward", "spforward.x", "spforward.y", "spforward.z", "spposition", "spposition.x", "spposition.y", "spposition.z", "timesincelastblockedpunch"]),
     ("R15NetProductExpression", &["description", "name", "price", "sku"]),
-    ("R15NetPunchExpression", &["lefthandpunching", "righthandpunching"]),
     ("R15NetRewardItemExpression", &["description", "fanfare2d", "fanfare3d", "titlecontent"]),
     ("R15NetServerInfoExpression", &["address"]),
     ("R15NetServerProfileExpression", &["refreshing"]),
@@ -217,6 +216,24 @@ pub const ACTS: &[&str] = &[
     "R15NetExplosionSetFarForceImpulseNode",
     "R15NetExplosionSetFarForceRadiusNode",
     "R15NetExplosionSetForceFalloffExponentNode",
+    // Read in the original: the call on any object but the player's own is an empty function, his own game sends the ask.
+    "R15NetRequestConnectedObjectTeleportNode",
+    // Only the player's own game looks at it, before it asks for an object; the server's answer doesn't.
+    "R15NetTouchInteractSetStealNode",
+    // The link flag is read only on a player's own machine, when it looks for a socket near the plug in his hand; the
+    // other flag says whether his hand finds a plug that is in. The server takes over the link his game reports.
+    "R15EnableNetSocketLinksNode",
+    "R15EnableSocketLinksNode",
+    // No level of the game has a tether, so the step finds none there either.
+    "R15NetTetherActivateNode",
+    "R15NetTetherClearTargetNode",
+    "R15NetTetherDeactivateNode",
+    "R15NetTetherReattachNode",
+    // Only a payload has a mover, and it sets the mover's speed anew each frame before the mover reads it.
+    "R15NetTrackMoverSetSpeedNode",
+    // Both only go into how the player who holds the platform moves.
+    "R15PlatformSetAddedBoostNode",
+    "R15PlatformSetBoostModifierNode",
     "R15NetExplosionSetNearForceImpulseNode",
     "R15NetExplosionSetNearForceRadiusNode",
     "R15NetGrenadePullPinNode",

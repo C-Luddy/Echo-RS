@@ -8,7 +8,7 @@ use super::steps_objects::objects::{to_angles, turn};
 use super::steps_objects::{four, numbers, own_if_unset};
 use super::steps_players::{in_seat, player_input, side, team_size};
 use super::*;
-use crate::engine::gear::{Out, ScriptLife, To};
+use crate::engine::gear::{Harm, Out, ScriptLife, To};
 use crate::engine::replay::{Body, decode_body, decode_pose};
 
 const REMOVE_STUN: u64 = symbol("SR15RemoveStun");
@@ -17,6 +17,55 @@ const REMOVE_STUN: u64 = symbol("SR15RemoveStun");
 pub struct State {
     /// The players' guns hurt teammates too.
     pub friendly_fire: bool,
+    /// By slot: whom a script put on which sides, and his team then.
+    sides: [Option<(u32, u8, u8)>; MAX_SLOTS],
+}
+
+impl State {
+    /// Until he changes teams.
+    pub fn sides_of(&self, id: u32, team: u8) -> Option<u8> {
+        let set = self.sides.get(id as usize & 0xffff).copied().flatten();
+        set.filter(|s| (s.0, s.1) == (id, team)).map(|s| s.2)
+    }
+}
+
+/// Which side hits and questions take a player for. His team stays. All bits: both sides.
+fn set_side(s: &mut Session, c: &Call) -> Act {
+    let sides = match c.int(1) {
+        0 => 1,
+        1 => 2,
+        0xffff | -1 => 3,
+        _ => return Act::Done,
+    };
+    let Some(user) = player_input(s, c, 0) else { return Act::Done };
+    if let Some(set) = s.scripts.state.more_players.sides.get_mut(user.slot) {
+        *set = Some((user.id, user.team, sides));
+    }
+    s.scripts.state.players.read_in = u64::MAX;
+    Act::Done
+}
+
+impl Session {
+    /// Whoever is on both sides can be hurt by everyone, as one without a team.
+    pub(in crate::engine::session) fn take_script_sides(&mut self) {
+        if self.scripts.silent || self.scripts.state.more_players.sides.iter().all(Option::is_none) {
+            return;
+        }
+        for (addr, p) in &self.peers {
+            let Some(slot) = p.slot else { continue };
+            let id = u32::from(p.generation.unwrap_or(p.genidx)) << 16 | slot as u32;
+            match self.scripts.state.more_players.sides_of(id, p.team) {
+                Some(3) => drop(self.gear.teams.remove(addr)),
+                Some(sides) => drop(self.gear.teams.insert(*addr, sides - 1)),
+                None => {}
+            }
+        }
+    }
+}
+
+/// The scripts' clock at something that was `since` seconds ago; 0: never.
+fn clock_then(c: &Call, since: Option<f32>) -> Value {
+    Value::Real(since.map_or(0.0, |since| (c.now_us as f64 / 1e6 - f64::from(since)) as f32))
 }
 
 pub fn steps() -> Vec<HostStep<Session>> {
@@ -49,6 +98,21 @@ pub fn steps() -> Vec<HostStep<Session>> {
             Value::Real(most_shield(s, c))
         }),
         HostStep::ask("R15NetDamageableExpression", "dead", DAMAGEABLE, |s, c| Value::Flag(life(s, c).is_some_and(|l| l.dead))),
+        // Of the three times one is how long ago, and the other when, as in the game.
+        HostStep::ask("R15NetDamageableExpression", "lasthittime", DAMAGEABLE, |s, c| {
+            let since = life(s, c).and_then(|l| l.since_hit);
+            Value::Real(since.unwrap_or((c.now_us as f64 / 1e6) as f32))
+        }),
+        HostStep::ask("R15NetDamageableExpression", "lastdeathtime", DAMAGEABLE, |s, c| {
+            let since = life(s, c).and_then(|l| l.since_death);
+            clock_then(c, since)
+        }),
+        HostStep::ask("R15NetDamageableExpression", "respawning", DAMAGEABLE, |s, c| Value::Flag(life(s, c).is_some_and(|l| l.respawning))),
+        HostStep::ask("R15NetDamageableLastHitGunTypeExpression", "output", DAMAGEABLE, |s, c| Value::Symbol(life(s, c).map_or(0, |l| l.gun))),
+        HostStep::act("R15NetSetTeamNode", &["actor", "team", "componentname"], set_side),
+        // It leaves by how the player died on whose body the script sits. A map's own object is nobody's body, and there
+        // the game never goes on (`CR15DeathReasonSwitchNode` answers -1).
+        HostStep::act("R15DeathReasonSwitchNode", &[], |_, _| Act::Wait),
         HostStep::ask("R15NetTeamCountExpression", "teamcount", &["teamid"], |s, c| Value::Int(team_size(s, c.int(0)))),
         HostStep::ask("R15NetTeamExpression", "teamcount", &["teamid"], |s, c| Value::Int(team_size(s, c.int(0)))),
         HostStep::ask("R15NetTeamExpression", "teamalignment", &["teamid"], side),
@@ -144,7 +208,7 @@ fn deal_damage(s: &mut Session, c: &Call) -> Act {
     change(
         s,
         c,
-        |gear, who| gear.hurt(who, amount, part, at, source.to_le_bytes(), None),
+        |gear, who| gear.hurt(who, amount, Harm::Shot(part), at, source.to_le_bytes(), None),
         |gear, wall| match gear.barrier_life(wall) {
             Some((health, _)) if health > 0.0 => gear.script_barrier_health(wall, health - amount),
             _ => Some(Vec::new()),
@@ -168,7 +232,7 @@ fn remove_stun(s: &mut Session, c: &Call) -> Act {
 #[cfg(test)]
 mod tests {
     use super::super::steps_damage::tests::own_map;
-    use super::super::steps_players::tests::{actor, answers, run};
+    use super::super::steps_players::tests::{actor, answers, match_with, play, program, run};
     use super::*;
 
     fn on(slot: usize, more: &str) -> String {
@@ -277,24 +341,145 @@ mod tests {
         assert_eq!([ended(&mut s, 0), ended(&mut s, 1)], [0, 1], "only who is stunned");
     }
 
+    /// Guards what a script asks about a player's hands and boosters. Bug: on a map without a disc nobody was ever stunned
+    /// or blocking, because his state wasn't kept there.
+    #[test]
+    fn what_a_player_does_is_known_without_a_disc() {
+        let (mut s, players, _) = own_map("mpl_deeds_test");
+        s.follows_disc = false;
+        let mut stamp = 0u64;
+        let mut asks = |s: &mut Session, flags: u32, held: [u32; 2], output: &str| {
+            stamp += 1;
+            let mut pose = vec![0; 64];
+            pose[..4].copy_from_slice(&1u32.to_le_bytes());
+            pose[8..16].copy_from_slice(&stamp.to_le_bytes());
+            pose[32..36].copy_from_slice(&(flags << 4).to_le_bytes());
+            pose[36..40].copy_from_slice(&held[0].to_le_bytes());
+            pose[40..44].copy_from_slice(&held[1].to_le_bytes());
+            s.on_mailbox(players[1], PLAYER_STATE, 1, &pose);
+            let (who, id) = (on(1, ""), r#"{"userid": {"s": "0000000000000001"}}"#);
+            s.scripts.frames += 1;
+            let got = answers(s, &[("R15NetPlayerExpression", output, &who), ("R15NetPlayerByUserIdExpression", output, id)]);
+            assert_eq!(got[0], got[1], "{output}");
+            got[0] == Value::Flag(true)
+        };
+        const NOBODY: [u32; 2] = [u32::MAX; 2];
+        let bits = [("stunned", 0), ("lefthandpunching", 1), ("righthandpunching", 2), ("handattachedstaticleft", 5), ("handattachedstaticright", 6)];
+        for (output, bit) in bits.into_iter().chain([("boosting", 8), ("braking", 9), ("leftthrusting", 10), ("rightthrusting", 11), ("blocking", 12)]) {
+            assert!(asks(&mut s, 1 << bit, NOBODY, output), "{output}");
+            assert!(!asks(&mut s, !(1 << bit) & 0x0fff_8fff, NOBODY, output), "{output} by another bit");
+        }
+        let hands = ["handattachedplayerleft", "handattachedplayerright"];
+        assert_eq!(hands.map(|h| asks(&mut s, 0, [0, u32::MAX], h)), [true, false], "player 0 by the left hand");
+        assert_eq!(hands.map(|h| asks(&mut s, 0, [7, 1], h)), [false; 2], "nobody in slot 7, and himself");
+    }
+
+    /// Guards maps whose scripts wait for what a player does: they never heard of it. Once for each change, about him and the
+    /// part of him it belongs to.
+    #[test]
+    fn what_a_player_begins_and_stops_is_told() {
+        let (mut s, players, _) = own_map("mpl_begins_test");
+        s.peers.get_mut(&players[1]).unwrap().equipment = Some(Default::default());
+        s.told_to_scripts();
+        let who = s.scripts.deeds[1].map(|(actor, _)| actor);
+        assert_eq!(who, None, "no pose yet");
+        let mut stamp = 0u64;
+        let mut pose = |s: &mut Session, flags: u32, left: u32| {
+            stamp += 1;
+            let mut pose = vec![0; 64];
+            pose[..4].copy_from_slice(&1u32.to_le_bytes());
+            pose[8..16].copy_from_slice(&stamp.to_le_bytes());
+            pose[32..36].copy_from_slice(&(flags << 4).to_le_bytes());
+            pose[36..40].copy_from_slice(&left.to_le_bytes());
+            pose[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
+            s.on_mailbox(players[1], PLAYER_STATE, 1, &pose);
+            let told = s.told_to_scripts();
+            let part = symbol("R14RemotePlayer");
+            assert!(told.iter().all(|e| (e.object, e.module, e.sender) == (player_actor(1, 0), part, Event::NOBODY)), "{told:x?}");
+            told.iter().map(|e| e.name).collect::<Vec<_>>()
+        };
+        let names = |names: &[&str]| names.iter().map(|name| symbol(name)).collect::<Vec<_>>();
+        let nobody = u32::MAX;
+        assert_eq!(pose(&mut s, 0, nobody), [0u64; 0]);
+        let all = 1 << 1 | 1 << 2 | 1 << 5 | 1 << 8 | 1 << 9 | 1 << 10 | 1 << 11 | 1 << 13;
+        let begins = [
+            "delegate_OnBoostStarted",
+            "delegate_OnBrakeStarted",
+            "delegate_OnRightPunchPressed",
+            "delegate_OnLeftPunchPressed",
+            "delegate_OnBlockPressed",
+            "delegate_OnLeftHandAttachedToGeo",
+            "delegate_LeftThrusterOn",
+            "delegate_RightThrusterOn",
+        ];
+        assert_eq!(pose(&mut s, all, nobody), names(&begins));
+        assert_eq!(pose(&mut s, all, nobody), [0u64; 0], "still the same");
+        let ends = names(&["delegate_OnBoostStopped", "delegate_OnLeftHandAttachedToRemotePlayer"]);
+        assert_eq!(pose(&mut s, all & !(1 << 8), 0), ends);
+        assert_eq!(pose(&mut s, all & !(1 << 8 | 1 << 5), 0), [0u64; 0], "a wall doesn't count while he holds somebody");
+        assert_eq!(pose(&mut s, all & !(1 << 8 | 1 << 5), nobody), names(&["delegate_OnLeftHandDetachedFromPlayer"]));
+
+        let stun = [1u32, 0, 1.0f32.to_bits(), 0].map(u32::to_le_bytes).concat();
+        s.note_stun(&stun);
+        s.note_stun(&stun);
+        s.note_stun(&[7, 0, 0, 0]);
+        let told: Vec<_> = s.told_to_scripts().iter().map(|e| (e.name, e.object, e.module)).collect();
+        assert_eq!(told, ["delegate_OnHit", "delegate_OnStun"].map(|name| (symbol(name), player_actor(1, 0), symbol("R14NetPunchable"))));
+    }
+
     /// Guards a map with "free for all": shots hurt teammates while its script says so, explosions don't, and only then.
     #[test]
     fn shots_among_teammates() {
-        const SHOT: u32 = 0;
-        const EXPLOSION: u32 = 4;
+        let harms = [Harm::Shot(0), Harm::Shot(2), Harm::Shot(4), Harm::Shot(5), Harm::Blast(4)];
         let (mut s, [first, second], _) = own_map("mpl_more_friendly_fire_test");
         s.gear.teams.insert(first, 0);
         s.gear.teams.insert(second, 0);
         let hits = |s: &mut Session| {
             steps_damage::before(s);
-            [SHOT, EXPLOSION].map(|kind| !s.gear.hurt(second, 1.0, kind, [0.0; 3], [0; 8], Some(first)).is_empty())
+            harms.map(|harm| !s.gear.hurt(second, 1.0, harm, [0.0; 3], [0; 8], Some(first)).is_empty())
         };
-        assert_eq!(hits(&mut s), [false, false]);
+        assert_eq!(hits(&mut s), [false; 5]);
         run(&mut s, "R15NetEnableFriendlyFireNode", r#"{"enable": {"b": true}}"#);
         assert!(!steps_damage::settled(&s));
-        assert_eq!(hits(&mut s), [true, false]);
+        assert_eq!(hits(&mut s), [true, true, true, true, false]);
         run(&mut s, "R15NetEnableFriendlyFireNode", r#"{"enable": {"b": false}}"#);
-        assert_eq!(hits(&mut s), [false, false]);
+        assert_eq!(hits(&mut s), [false; 5]);
+    }
+
+    /// On a map's own object the game never leaves this step.
+    #[test]
+    fn nothing_follows_the_death_reason_of_an_object() {
+        let mut s = match_with(&[(0, TEAM_BLUE)]);
+        let steps = r#"{"id": "1", "do": "R15DeathReasonSwitchNode", "in": {}, "next": [1]}, {"id": "2", "do": "SetVariable", "var": 0, "in": {"value": {"b": true}}, "next": []}"#;
+        let map = play(&mut s, &program(r#"{"name": "went_on", "type": "flag"}"#, steps, "", vec!["R15DeathReasonSwitchNode"]));
+        assert_eq!(map.variable(0, "went_on"), Value::Flag(false));
+    }
+
+    /// Guards what a script asks after a hit, a death and a respawn, and a side that a script gave him.
+    #[test]
+    fn a_hit_is_remembered_and_a_side_counts() {
+        const GUN: u64 = 0x1122_3344_5566_7788;
+        let (mut s, [first, second], _) = own_map("mpl_more_last_hit_test");
+        let who = on(1, "");
+        let ask = |s: &mut Session| {
+            let q = |output| ("R15NetDamageableExpression", output, who.as_str());
+            let got = answers(s, &[q("lasthittime"), q("lastdeathtime"), q("respawning"), ("R15NetDamageableLastHitGunTypeExpression", "output", &who)]);
+            (got[0].real() < 0.5, got[1].real() > 0.0, got[2], got[3])
+        };
+        s.gear.hurt(second, 1000.0, Harm::Shot(0), [0.0; 3], GUN.to_le_bytes(), Some(first));
+        assert_eq!(ask(&mut s), (true, true, Value::Flag(false), Value::Symbol(GUN)));
+        s.gear.script_respawn(second);
+        assert_eq!(ask(&mut s), (true, true, Value::Flag(true), Value::Symbol(GUN)));
+
+        let side = |s: &mut Session| {
+            s.gear.teams = [(first, 0), (second, 1)].into();
+            s.take_script_sides();
+            (answers(s, &[("R15NetAlignmentExpression", "output", &who)])[0], s.gear.teams.get(&second).copied())
+        };
+        for (team, expected) in [(0, (0, Some(0))), (0xffff, (0, None)), (1, (1, Some(1)))] {
+            run(&mut s, "R15NetSetTeamNode", &on(1, &format!(r#", "team": {{"i": {team}}}"#)));
+            assert_eq!(side(&mut s), (Value::Int(expected.0), expected.1), "{team}");
+        }
     }
 
     /// Guards the questions about teams against a team that doesn't exist.

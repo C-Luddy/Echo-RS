@@ -50,9 +50,12 @@ mod more_discs;
 mod requests;
 mod script_events;
 mod steps_actors;
+mod steps_angles;
 mod steps_bits;
 mod steps_blackboard;
+mod steps_hold;
 mod steps_left_out;
+mod steps_players_only;
 mod steps_lists;
 mod steps_hits;
 mod steps_lobby_member;
@@ -63,6 +66,9 @@ mod steps_more_players;
 mod steps_capture;
 mod steps_core;
 pub(super) mod steps_damage;
+mod steps_heal;
+mod steps_modifiers;
+mod steps_sensors;
 mod steps_elsewhere;
 mod steps_expr;
 mod steps_objective;
@@ -70,6 +76,7 @@ mod steps_objects;
 mod steps_own;
 mod steps_payload;
 mod steps_physics;
+mod steps_places;
 mod steps_players;
 mod steps_pushes;
 mod steps_select;
@@ -80,7 +87,7 @@ mod steps_weapons;
 #[cfg(test)]
 mod whole_match;
 
-pub use script_events::{InLevel, Told};
+pub use script_events::{InLevel, Noticed, Told};
 
 /// The most a frame's scripts may take. The rest of their work waits for the next.
 const FRAME_TIME: Duration = Duration::from_millis(4);
@@ -111,11 +118,16 @@ pub struct State {
     discs: more_discs::State,
     combat: combat_script::State,
     capture: steps_capture::State,
+    heal: steps_heal::State,
+    modifiers: steps_modifiers::State,
+    sensors: steps_sensors::State,
     payload: steps_payload::State,
     lobby_member: steps_lobby_member::State,
     pub(super) lobby_owner: steps_lobby_owner::State,
     more_players: steps_more_players::State,
     values: steps_values::State,
+    places: steps_places::State,
+    hold: steps_hold::State,
 }
 
 #[derive(Default)]
@@ -132,6 +144,11 @@ pub struct Scripts {
     pub vars: NetVars,
     pub state: State,
     heard: Vec<Event>,
+    /// What the players last did, by slot, and which slots were stunned since the scripts last ran.
+    deeds: [Option<(u64, steps_players::Deeds)>; MAX_SLOTS],
+    stunned: u32,
+    /// The disc's zone for each goal.
+    disc_zones: Vec<usize>,
     /// From players' games, to be handed out a few in each frame.
     said: VecDeque<Event>,
     said_too_much: bool,
@@ -154,7 +171,7 @@ pub struct Scripts {
     frames: u64,
     /// When this frame's scripts put the rest off to the next. It never ends a match: a busy PC is no fault of the map.
     until: Option<Instant>,
-    late_said: bool,
+    late: Late,
     /// The time that this server frame's states are stamped with.
     pub(super) stamp: Option<Instant>,
     /// The time in a test that moves it on itself.
@@ -195,6 +212,44 @@ struct Times {
     frames: u32,
     all: Duration,
     longest: Duration,
+}
+
+/// The frames whose time wasn't enough for all scripts, since the last line in the log. The rest is said when the match ends.
+#[derive(Default)]
+struct Late {
+    lobby: Uuid,
+    frames: u32,
+    longest: Duration,
+    /// The one that was cut off in the longest of them.
+    script: String,
+    said: Option<Instant>,
+}
+
+impl Late {
+    fn note(&mut self, lobby: Uuid, script: &str, took: Duration, now: Instant) {
+        (self.lobby, self.frames) = (lobby, self.frames + 1);
+        if took >= self.longest {
+            (self.longest, self.script) = (took, crate::engine::map_file::one_line(script));
+        }
+        if self.said.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(60)) {
+            self.say();
+            self.said = Some(now);
+        }
+    }
+
+    fn say(&mut self) {
+        if self.frames > 0 {
+            let ms = self.longest.as_secs_f32() * 1e3;
+            warn!(lobby = %self.lobby, script = self.script, frames = self.frames, longest_ms = format_args!("{ms:.1}"), "no time for all of the map's scripts in one frame: this one was cut off, the rest runs in the next");
+            (self.frames, self.longest) = (0, Duration::ZERO);
+        }
+    }
+}
+
+impl Drop for Late {
+    fn drop(&mut self) {
+        self.say();
+    }
 }
 
 /// What a game type is, as the game itself answers it (`R15NetGameTypeExpression`): several of these at once, and none
@@ -270,6 +325,9 @@ impl Host for Session {
                 steps_weapons::steps(),
                 steps_objective::steps(),
                 steps_capture::steps(),
+                steps_heal::steps(),
+                steps_modifiers::steps(),
+                steps_sensors::steps(),
                 steps_payload::steps(),
                 steps_lobby_member::steps(),
                 steps_lobby_owner::steps(),
@@ -279,6 +337,10 @@ impl Host for Session {
                 steps_turns::steps(),
                 steps_more_players::steps(),
                 steps_values::steps(),
+                steps_places::steps(),
+                steps_angles::steps(),
+                steps_hold::steps(),
+                steps_players_only::steps(),
                 steps_more_match::steps(),
                 steps_core::steps(),
                 steps_actors::steps(),
@@ -296,11 +358,7 @@ impl Host for Session {
 
     fn out_of_time(&mut self) -> bool {
         self.scripts.gate.sweep(&mut self.fleet_out);
-        let out = self.scripts.until.is_some_and(|t| self.scripts.now() >= t);
-        if out && !std::mem::replace(&mut self.scripts.late_said, true) {
-            warn!(lobby = %self.info.lobby, "no time for all of the map's scripts in one frame: the rest runs in the next (said once)");
-        }
-        out
+        self.scripts.until.is_some_and(|t| self.scripts.now() >= t)
     }
 
     fn extra_work(&mut self) -> u32 {
@@ -321,7 +379,8 @@ pub fn list_steps() -> String {
         let inputs: Vec<_> = s.inputs.iter().copied().chain(any).collect();
         format!("{}\t{}\t{}\t{}\n", env!("CARGO_PKG_VERSION"), s.name, s.output, inputs.join(","))
     };
-    Session::steps().iter().map(line).collect()
+    let own = echo_script::OWN_STEPS.iter().map(|(name, output, inputs)| format!("{}\t{name}\t{output}\t{}\n", env!("CARGO_PKG_VERSION"), inputs.join(",")));
+    Session::steps().iter().map(line).chain(own).collect()
 }
 
 const PLAYER: u64 = 0x504c_4159_0000_0000;
@@ -361,6 +420,7 @@ impl Session {
             bits: steps_bits::State::of_file(file.map()),
             lists: steps_lists::State::of_file(file.map()),
             expr: steps_expr::State::of_file(file.map()),
+            sensors: steps_sensors::State::of_file(&file.map().scripts.values),
             ..State::default()
         };
         let map = Map::new(rows, seed, Limits::default()).map_err(|p| p.text);
@@ -379,6 +439,7 @@ impl Session {
                 self.begin_with_host_rules();
                 more_discs::start(self);
                 steps_objects::watch_discs(self);
+                steps_places::start(self);
             }
             Err(problem) => warn!(lobby = %self.info.lobby, "the map's scripts can't start: {}", one_line(&problem)),
         }
@@ -527,6 +588,7 @@ impl Session {
                 let last = std::mem::replace(&mut self.scripts.frames, due);
                 steps_objects::move_and_carry(self, (due - last).max(1));
                 end = map.frame((due * 1_000_000 / hz) as i64, self);
+                self.note_late(&map, now);
                 if end.is_none() {
                     self.scripts.map = Some(map);
                     self.follow_combat_script();
@@ -548,6 +610,9 @@ impl Session {
         steps_weapons::before(self);
         steps_objective::before(self);
         steps_capture::before(self);
+        steps_modifiers::before(self);
+        steps_heal::before(self);
+        steps_sensors::before(self);
         steps_payload::before(self);
         let work = self.extra_work();
         map.charge(work, || self.scripts.state.objects.objects.who_hung_most());
@@ -563,6 +628,7 @@ impl Session {
             }
             self.scripts.frames += 1;
             end = map.frame((self.scripts.frames * 1_000_000 / hz) as i64, self);
+            self.note_late(&map, now);
         }
         for event in self.scripts.heard.drain(..) {
             map.event(event);
@@ -605,6 +671,13 @@ impl Session {
         }
     }
 
+    fn note_late(&mut self, map: &Map<Session>, began: Instant) {
+        if let Some(script) = map.cut_off() {
+            let now = self.scripts.now();
+            self.scripts.late.note(self.info.lobby, script, now.saturating_duration_since(began), now);
+        }
+    }
+
     /// Whether nothing around the scripts has work in this frame, except that zones look for players.
     fn is_calm(&self, due: u64) -> bool {
         let scripts = &self.scripts;
@@ -624,6 +697,9 @@ impl Session {
             && steps_players::settled(self)
             && steps_physics::settled(self)
             && steps_weapons::settled(self)
+            && steps_modifiers::settled(self)
+            && steps_heal::settled(self)
+            && steps_sensors::settled(self)
             && steps_lobby_owner::settled(self)
             && steps_objects::walls_stand(self)
     }

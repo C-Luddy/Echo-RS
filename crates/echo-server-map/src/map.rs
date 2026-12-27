@@ -506,6 +506,8 @@ pub struct Motion {
     /// Degrees a second about the object's own axes.
     pub spin: Point,
     pub on: bool,
+    /// The event it sends at its end, from its object and part. Only with [`Repeat::Once`].
+    pub says: Option<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -1360,7 +1362,7 @@ fn objects(r: &mut Reader, v: &Value, at: &At) -> Vec<LooseObject> {
 const LEAST_WAY: f64 = 1e-4;
 
 fn motion(r: &mut Reader, v: &Value, at: &At) -> Motion {
-    let o = r.object(v, at, &["target", "part", "from", "to", "speed_mps", "repeat", "wait_ms", "spin", "on"]);
+    let o = r.object(v, at, &["target", "part", "from", "to", "speed_mps", "repeat", "wait_ms", "spin", "on", "says"]);
     let repeats = [("once", Repeat::Once), ("back_and_forth", Repeat::BackAndForth), ("again", Repeat::Again)];
     let motion = Motion {
         target: r.required(&o, "target", object_name),
@@ -1373,6 +1375,7 @@ fn motion(r: &mut Reader, v: &Value, at: &At) -> Motion {
         wait_ms: r.optional(&o, "wait_ms", ms).unwrap_or(0),
         spin: r.optional(&o, "spin", vector(-36_000.0, 36_000.0)).unwrap_or_default(),
         on: r.optional(&o, "on", boolean).unwrap_or(false),
+        says: r.optional(&o, "says", hash),
     };
     let way = (0..3).map(|k| (motion.to[k] - motion.from[k]).powi(2)).sum::<f64>().sqrt();
     if o.has("from") && o.has("to") && way < LEAST_WAY {

@@ -78,6 +78,8 @@ pub fn steps() -> Vec<HostStep<Session>> {
     const SET: &[&str] = &["actor", "component", "arg1"];
     vec![
         HostStep::ask("R15NetPayloadDistAlongTrackExpression", "output", PART, |s, c| Value::Real(cart(s, c).map_or(0.0, |p| p.dist()))),
+        HostStep::ask("R15MoverDistanceFromOrigExpression", "output", PART, |s, c| Value::Real(distances(s, c)[0])),
+        HostStep::ask("R15MoverDistanceToDestExpression", "output", PART, |s, c| Value::Real(distances(s, c)[1])),
         HostStep::ask("R15NetPayloadClaimStateExpression", "output", PART, |s, c| {
             Value::Symbol(cart(s, c).map_or(symbol("Unclaimed"), |p| p.claim_state()))
         }),
@@ -236,6 +238,12 @@ fn cart<'a>(s: &'a mut Session, c: &Call) -> Option<&'a mut Cart> {
     s.scripts.state.payload.payload.as_mut().filter(|p| p.actor == actor).map(|p| &mut p.cart)
 }
 
+/// How far the payload is from the start of its track, and from the end.
+fn distances(s: &mut Session, c: &Call) -> [f32; 2] {
+    let end = s.scripts.state.payload.payload.as_ref().and_then(|p| p.points.last()).map_or(0.0, |p| p.metres);
+    cart(s, c).map_or([0.0; 2], |cart| [cart.dist(), (end - cart.dist()).max(0.0)])
+}
+
 fn change(s: &mut Session, c: &Call, how: impl FnOnce(&mut Cart, &Call)) -> Act {
     if let Some(p) = cart(s, c) {
         how(p, c);
@@ -370,6 +378,9 @@ mod tests {
         assert!(pushed > 0.5);
         assert_eq!(hold(&mut s, true, [1, 1], 3), [CLAIMS_CHANGED]);
         assert_eq!(dist(&mut s), pushed, "contested");
+        let ends = ["R15MoverDistanceFromOrigExpression", "R15MoverDistanceToDestExpression"].map(|step| (step, "output", on("")));
+        let ends = answers(&mut s, &ends.each_ref().map(|(step, output, object)| (*step, *output, object.as_str())));
+        assert_eq!(ends, [pushed, 12.0 - pushed].map(Value::Real));
 
         // Bug: the last speed went on being sent, and the players' games ran the payload on and pulled it back.
         let sent_speed = |s: &Session| s.scripts.state.payload.payload.as_ref().unwrap().cart.moved_at();

@@ -84,6 +84,7 @@ pub fn steps() -> Vec<HostStep<Session>> {
     const PART: &[&str] = &["actor", "component"];
     vec![
         HostStep::act("R15NetFlagEnableScoring", &["actor", "arg1", "component"], enable_disc),
+        HostStep::act("R15EnableScoringNode", &["actor", "enable"], enable_disc),
         HostStep::act("R15NetFlagBaseEnableScoring", PART, open_goal),
         HostStep::ask("R15NetSelfGoalExpression", "frisbeeinowngoal", PART, |s, _| Value::Flag(s.disc_entry().own)),
         HostStep::ask("R15NetSelfGoalExpression", "selfgoalenabled", PART, |s, _| Value::Flag(s.self_goaling())),
@@ -109,6 +110,7 @@ pub fn before(_: &mut Session) {}
 
 pub fn after(_: &mut Session) {}
 
+/// The two steps set the same flag of the game (`CR15FlagCS::EnableScoring`).
 fn enable_disc(s: &mut Session, c: &Call) -> Act {
     let disc = own_if_unset(c, 0);
     let shut = &mut s.scripts.state.objective.shut_discs;
@@ -341,7 +343,7 @@ mod tests {
         run(&mut s, "R15NetFlagEnableScoring", &disc(false));
         assert!(!s.goal_takes(1, [0; 3]));
         assert_eq!(heard(&mut s), [entered(1)], "in, but no goal");
-        run(&mut s, "R15NetFlagEnableScoring", &disc(true));
+        run(&mut s, "R15EnableScoringNode", &disc(true).replace("arg1", "enable"));
         s.arena.goals_armed = false;
         assert!(!s.goal_takes(1, [0; 3]), "not in play");
         assert_eq!(heard(&mut s), [entered(1), scored(1)], "the scripts hear of it all the same");
@@ -483,8 +485,8 @@ mod tests {
         let mut s = playing();
         s.told_to_scripts();
         let addr = s.slot_addr[0].unwrap();
-        s.gear.hurt(addr, 1_000.0, 0, [0.0; 3], [0; 8], None);
-        s.gear.hurt(addr, 1_000.0, 0, [0.0; 3], [0; 8], None);
+        s.gear.hurt(addr, 1_000.0, crate::engine::gear::Harm::Shot(0), [0.0; 3], [0; 8], None);
+        s.gear.hurt(addr, 1_000.0, crate::engine::gear::Harm::Shot(0), [0.0; 3], [0; 8], None);
         s.gear.on_message(addr, PLAYER_RESPAWN, &[0; 16], Instant::now());
         s.gear.due(Instant::now() + Duration::from_secs(60));
         assert!(s.goal_takes(1, [0; 3]));

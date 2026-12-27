@@ -436,6 +436,7 @@ Doors, lifts and boxes on a path move by a part of the object (`CPlatformCR`) th
 - `wait_ms`: before it starts, and before each new round.
 - `spin`: degrees a second about the object's own x, y and z, while the motion is on; up to 36,000.
 - `on`: true if it runs from the start.
+- `says`: the event the motion itself sends when it is there (a launcher's "launched"), right after `delegate_OneWayEnd` and like it from `target` and `part`. Only with `once`: the game doesn't send it in the other two cases, so the server doesn't either.
 
 **The rule:** in each script frame, a wait that isn't over gets shorter. Else the part of the way behind it grows by `speed_mps` x the frame's time / the length of the way. Past the end it is set to the end, or to the start with `again`; what was too much is lost. There is no easing. Switched off, the object stays where it is, and goes on from there when the motion is switched on again. A path of several points is one motion for each leg, and a script that switches them on in turn.
 
