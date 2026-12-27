@@ -2675,6 +2675,10 @@ impl Combat {
             } else {
                 p.wanted_speed(dt, att, def, floor, max, multi(att.min(4)))
             };
+            if target.is_none() && p.speed != 0.0 {
+                // For "it stutters": the log shows each stop and why.
+                tracing::info!(dist = p.dist, speed = p.speed, attackers = att, defenders = def, "payload stopped");
+            }
             // EchoCombat PAYLOAD SPEED (private): what the payload is moved by
             // (its inner speed, claims and acceleration stay the game's).
             let moving = p.speed_up(dt, target) * f32::from(pspeed) / 4.0;

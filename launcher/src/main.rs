@@ -163,14 +163,18 @@ struct Setup {
     balance: serde_json::Map<String, serde_json::Value>,
     /// Get the newest release from GitHub when the launcher starts.
     auto_update: bool,
+    /// Updates come from the beta branch's builds, not the releases.
+    #[serde(default)]
+    beta_updates: bool,
     /// Write the server's debug lines (every touch, ping and packet summary).
     /// Off by default: on a busy server they are most of its work and log.
     #[serde(default)]
     debug_log: bool,
-    /// Event drive (`--drive event`): other players' movement goes out as it
-    /// arrives instead of with the next server frame. On by default (saved
-    /// under a new name, so setups saved while it was off by default get it).
-    #[serde(default = "yes", rename = "faster_player_updates")]
+    /// Event drive with early sends (`--relay-hold-us`): other players'
+    /// movement goes out as it arrives instead of with the next server frame,
+    /// which the game's own server never does. Off by default (saved under a
+    /// new name, so setups saved while it was on by default lose it).
+    #[serde(default, rename = "early_player_updates")]
     event_drive: bool,
     /// Up to 8 players a team instead of 5 (`--allow-8v8`).
     #[serde(default)]
@@ -220,9 +224,10 @@ impl Default for Setup {
             echocombat: true,
             balance: serde_json::Map::new(),
             auto_update: true,
+            beta_updates: false,
             start_with_windows: false,
             debug_log: false,
-            event_drive: true,
+            event_drive: false,
             allow_8v8: false,
             xmas_lobby: false,
             theme: Theme::Dark,
@@ -357,7 +362,7 @@ impl Setup {
         };
         a.extend(["--cheat-checks".into(), checks.into()]);
         if self.event_drive {
-            a.extend(["--drive".into(), "event".into()]);
+            a.extend(["--drive".into(), "event".into(), "--relay-hold-us".into(), "500".into()]);
         }
         if self.allow_8v8 {
             a.push("--allow-8v8".into());
@@ -562,6 +567,14 @@ fn steward(shared: Arc<Shared>, updater: update::Updater, log: Log, ctx: egui::C
                 let (c, h) = (ctx.clone(), shared.hidden.clone());
                 updater.check(exe_dir(), false, move || redraw(&c, &h));
             }
+        }
+        // Another channel was chosen: what is ready belongs to the old one. (A
+        // server already emptying for it takes it first, or nothing would
+        // start it again.)
+        if updater.channel_changed() && shared.draining_since().is_none() {
+            let (c, h) = (ctx.clone(), shared.hidden.clone());
+            updater.check(exe_dir(), true, move || redraw(&c, &h));
+            continue;
         }
         let Status::Ready(tag) = status else { continue };
         if live {
@@ -847,6 +860,7 @@ impl App {
         let me = std::env::current_exe().ok();
         update::clean_old(&exe_dir());
         let updater = update::Updater::default();
+        updater.start_on(setup.beta_updates);
         let shared = Arc::new(Shared::default());
         if setup.auto_update {
             let (ctx, hidden) = (cc.egui_ctx.clone(), shared.hidden.clone());
@@ -905,7 +919,7 @@ impl App {
             Status::Ready(t) => (format!("Installing {t}…"), c_amber(), None),
             Status::Idle => ("Not checked yet".to_string(), c_muted(), None),
             Status::Checking => ("Checking for updates…".to_string(), c_muted(), None),
-            Status::UpToDate(t) => ("Up to date".to_string(), c_green(), Some(format!("Newest release on GitHub: {t}"))),
+            Status::UpToDate(t) => ("Up to date".to_string(), c_green(), Some(format!("Newest on GitHub: {t}"))),
             Status::Downloading(t) => (format!("Downloading {t}…"), c_amber(), None),
             Status::Installed { tag, restart: true } => (format!("Updated to {tag}: restarting the launcher…"), c_green(), None),
             Status::Installed { tag, restart: false } => (format!("Updated to {tag}"), c_green(), None),
@@ -953,6 +967,14 @@ impl App {
                             .on_hover_text("Check GitHub as the launcher starts and every 30 minutes. A new release goes in once the running matches are over: they take nobody new, idle servers stop, and the servers start again on the new version.");
                         if auto.changed() {
                             self.shared.auto_update.store(self.setup.auto_update, Ordering::Relaxed);
+                            self.save();
+                        }
+                        ui.add_space(6.0);
+                        let beta = ui
+                            .checkbox(&mut self.setup.beta_updates, RichText::new("Beta").size(12.5).color(c_muted()))
+                            .on_hover_text("Get beta updates: the newest build of the beta branch instead of the newest release. It has fixes sooner, and may have new bugs. Turned off again, the launcher goes back to the newest release.");
+                        if beta.changed() {
+                            self.updater.follow_beta(self.setup.beta_updates);
                             self.save();
                         }
                         if cfg!(windows) {
@@ -1985,7 +2007,7 @@ impl App {
                     ui.indent(title, |ui| hint(ui, help));
                 };
                 opt(ui, &mut s.echocombat, "EchoCombat", "Answers the EchoCombat mod. Off, players with the mod get stock Combat: its new gear is hidden.");
-                opt(ui, &mut s.event_drive, "Faster player updates", "Sends other players' movement as it arrives instead of waiting for the next game frame: about half the delay, and more even. Each player gets about 40% more packets.");
+                opt(ui, &mut s.event_drive, "Faster player updates (experimental)", "Sends other players' movement as it arrives instead of with the next game frame, a few milliseconds sooner. Each player gets about 40% more packets, and the game's own server never does this. Leave it off if anyone reports lag, packet loss, or grabs and the disc looking wrong.");
                 opt(ui, &mut s.allow_8v8, "Allow 8v8", "Up to 8 players a team instead of 5. The 6th to 8th share their team's five spawn points, and the in-game scoreboard may only list five a team.");
                 opt(ui, &mut s.xmas_lobby, "Christmas lobby for everyone", "Off, players whose game asks for the christmas lobby get it, and the others in the same lobby get the stock one. On, everyone is taken to have the christmas map, for games that have it but cannot ask: players without it see its objects in the wrong places.");
                 opt(ui, &mut s.debug_log, "Debug logging", "Logs everything: every grab, shot, explosion, gear use, ping and packet summary. Off, the log keeps to what matters: players joining and leaving, matches, goals, kills, the backend and errors. Only for tracking down a problem: it fills the log fast.");

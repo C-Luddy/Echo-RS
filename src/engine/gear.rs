@@ -416,6 +416,10 @@ pub const VENT_MANUAL: u64 = 0x7a89_1445_f2ac_8220;
 /// sets its heat to 0 then (2026-11-16, 0.52 and 0.91 to 0).
 pub const GUN_TAKEN: u64 = 0x635d_09de_ff71_64c0;
 
+/// Bullets of one gun this close together are one pull of a gun that fires
+/// several at once (NOVA, which fires twice a second at most).
+const SAME_PULL: Duration = Duration::from_millis(100);
+
 #[derive(Clone, Copy)]
 struct GunHeat {
     level: f32,
@@ -433,11 +437,13 @@ struct GunHeat {
     /// A manual vent: draining at `vent_rate` (`heat_venting_rate`) until 0.
     vent_rate: f32,
     manual_vent: bool,
+    /// The last shot's damage (which gun it is, for the log).
+    damage: f32,
 }
 
 impl Default for GunHeat {
     fn default() -> Self {
-        Self { level: 0.0, last_shot: None, last_tick: Instant::now(), delay: Duration::from_secs(1), cooling: 0.2, venting: 0.4, overheated: false, vent_rate: 0.6, manual_vent: false }
+        Self { level: 0.0, last_shot: None, last_tick: Instant::now(), delay: Duration::from_secs(1), cooling: 0.2, venting: 0.4, overheated: false, vent_rate: 0.6, manual_vent: false, damage: 0.0 }
     }
 }
 
@@ -1882,15 +1888,20 @@ impl Gear {
     fn heat_shot(&mut self, from: SocketAddr, damage: f32, now: Instant) {
         let gun = self.table().heat_of(damage);
         let h = self.heat.entry(from).or_default();
+        if gun.once_a_pull && h.damage == damage && h.last_shot.is_some_and(|s| now.saturating_duration_since(s) < SAME_PULL) {
+            return;
+        }
         h.cooling = gun.cooling;
         h.venting = gun.overheat_venting;
         h.vent_rate = gun.venting;
         h.delay = gun.delay;
         h.last_shot = Some(now);
         h.last_tick = now;
+        h.damage = damage;
         if !h.overheated {
             h.level = (h.level + gun.per_shot).min(1.0);
             if h.level >= 1.0 {
+                tracing::info!(%from, damage, "gun overheated by the server's count");
                 h.overheated = true;
             }
         }
@@ -1902,7 +1913,7 @@ impl Gear {
             VENT_START_A | VENT_START_B => {
                 let h = self.heat.entry(from).or_default();
                 if !h.overheated {
-                    tracing::debug!(%from, level = h.level, "gun venting");
+                    tracing::info!(%from, level = h.level, damage = h.damage, "gun venting: overheated");
                 }
                 h.level = 1.0;
                 h.overheated = true;
@@ -1917,7 +1928,7 @@ impl Gear {
                 // PULSAR's especially, the gun whose shots all come inside
                 // its cooldown delay.
                 if h.level > 0.0 {
-                    tracing::debug!(%from, level = h.level, rate = h.vent_rate, counted_overheat = h.overheated, "gun vented by hand");
+                    tracing::info!(%from, level = h.level, damage = h.damage, rate = h.vent_rate, counted_overheat = h.overheated, "gun vented by hand");
                     h.overheated = false;
                     h.manual_vent = true;
                     h.last_tick = now;
@@ -4787,6 +4798,21 @@ mod tests {
 
     /// A manual vent (native 2026-11-16: 0.42, the client's vent events, then
     /// full and down at 0.4/s; its end event, 0): PULSAR vents at 0.3/s.
+    /// NOVA's nine bullets a pull heat it once, as native: 0.13 a pull.
+    #[test]
+    fn a_nova_pull_heats_once() {
+        let me: SocketAddr = "10.0.0.1:1".parse().expect("addr");
+        let mut g = Gear::default();
+        let heat = |g: &Gear| f32::from_bits(g.heat_vars(&[(me, 0)])[0].1 as u32);
+        let t = Instant::now();
+        for pull in 0..3u64 {
+            for bullet in 0..9 {
+                g.heat_shot(me, 2.0, t + Duration::from_millis(500 * pull + bullet));
+            }
+            assert!((heat(&g) - 0.13 * (pull + 1) as f32).abs() < 0.001, "pull {pull}: {}", heat(&g));
+        }
+    }
+
     /// Shots while venting add nothing; taking a gun from a station is 0.
     #[test]
     fn client_vent_events_drive_the_meter() {

@@ -3,6 +3,68 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.9.0 (2026-12-27)
+
+### Changed
+- Public arena teams have four players at most, spectators who switch in
+  included. It was five, which allowed a 5v4. Private matches and Combat keep
+  five, and a host who allows 8v8 keeps eight.
+- The seat of a player who leaves or drops out of a public match is kept for them
+  for 60 seconds: nobody can switch onto it, and they get their team back. Not
+  for a kicked player, and the backend can still send someone for the seat.
+
+### Fixed
+- A player who came back before their old connection timed out could find their
+  own team full. The old connection now goes at once.
+- No more 5v4 after a player loses their connection to the backend but keeps
+  playing. The backend gave their seat to someone else a minute later. The
+  server now tells it that such a player is still in the match, so the seat
+  stays theirs. With a backend that doesn't know this yet, the player it lost
+  leaves when someone else is sent for the seat of a full public match.
+
+## 0.8.9 (2026-12-26)
+
+### Fixed
+- PULSAR can be vented in the social lobby. The server gave the lobby's PULSARs
+  names the game doesn't know, so the gun ignored its own vent and overheat.
+- NOVA no longer overheats from a single shot. The server added heat for each of
+  its nine bullets, so one pull filled the meter; native adds 13% a pull.
+
+## 0.8.8 (2026-12-26)
+
+### Added
+- Launcher: "Beta" next to "Auto-update" gets the newest build of the beta branch
+  instead of the newest release. Off by default. Turned off again, the launcher
+  goes back to the newest release.
+
+### Changed
+- The server sends only what changed in a player's, the disc's or a prop's state
+  since it last sent it, as the game's own server does, instead of all of it
+  every time. Replaying recorded matches, that took 59% less traffic in an arena
+  match and 22% to 53% less in Combat. When a packet is lost and a player's game
+  says it could not use the next change, that one goes whole again.
+  `--whole-updates` (or `whole-updates on` while running) sends everything whole
+  as before.
+- The "player left" log line has `told_us`: updates that player's game could not
+  use because a packet to them was lost.
+- The log says when a gun is vented by hand or overheats, and when the payload
+  stops and who was at it, to track down PULSAR not venting and payload stutter.
+- "Faster player updates" is off by default again, and off for every host who
+  had it on: other players' movement and the disc go out with the server frame
+  only, as on the game's own server. It sent about 40% more packets, some of
+  them between frames. The launcher still has it, marked experimental. On the
+  command line, `--drive event` alone no longer does it: `--relay-hold-us` now
+  defaults to 0.
+
+### Fixed
+- Players with a ping over about 60 ms no longer get reliable messages (stuns,
+  grabs, health) two or three times over when nothing was lost. 0.8.7 did that:
+  resends went up more than tenfold for them. A lost message is now sent again
+  as soon as its answer is overdue, still sooner than before 0.8.7.
+- A player whose game or wifi stalls no longer gets everything unanswered again
+  every few milliseconds. Each further resend waits twice as long, up to a
+  quarter of a second.
+
 ## 0.8.7 (2026-12-26)
 
 The rules below now follow the game's own server, read from its code.

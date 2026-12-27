@@ -903,7 +903,7 @@ pub(super) mod tests {
         let [mate, killer, returning] = [0, 1, 2].map(|slot| s.slot_addr[slot].unwrap());
         s.peers.get_mut(&killer).unwrap().cstats.kills = 1;
         let left = CombatStats { kills: 2, ..Default::default() };
-        s.departed.insert(s.peers[&returning].xpid.unwrap(), Departed { at: Instant::now(), team: TEAM_BLUE, stats: Default::default(), extra: Default::default(), cstats: left });
+        s.departed.insert(s.peers[&returning].xpid.unwrap(), Departed { at: Instant::now(), team: TEAM_BLUE, held: true, stats: Default::default(), extra: Default::default(), cstats: left });
         let kills = |s: &Session| {
             let sent = s.peers[&mate].t.queued_reliable.iter().rev().filter(|m| m.0 == msg::TEAM_STAT_UPDATE);
             let mut rows: Vec<(u8, i32)> = sent.take(2).map(|m| {

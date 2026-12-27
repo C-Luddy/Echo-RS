@@ -46,6 +46,9 @@ pub struct Heat {
     pub overheat_venting: f32,
     pub venting: f32,
     pub delay: Duration,
+    /// NOVA's pull is nine bullets, each its own message, in one frame: one
+    /// shot's heat (native Combustion server recording: +0.13 a pull, 43 of 46).
+    pub once_a_pull: bool,
 }
 
 /// METEOR's blast.
@@ -321,6 +324,7 @@ fn heat(g: &Group) -> Heat {
         overheat_venting: g.or("heat_overheat_venting_rate", 40.0) / 100.0,
         venting: g.or("heat_venting_rate", 60.0) / 100.0,
         delay: Duration::from_secs_f32(g.or("heat_cooldown_delay", 1.0).clamp(0.0, 10.0)),
+        once_a_pull: g.get("volume_damage").is_some(),
     }
 }
 

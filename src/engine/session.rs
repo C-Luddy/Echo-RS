@@ -418,6 +418,9 @@ struct Peer {
     /// When the player last changed team (the team orbs in the lobby's combat
     /// area): the client sends a new loadout number for it.
     team_changed_at: Option<Instant>,
+    /// The backend lost the player's own connection to it (`on_accept`); they
+    /// play on.
+    backend_lost: bool,
     /// Per-slot generation the client stamps on its own transforms.
     generation: Option<u16>,
     deferred: Vec<(u32, u64, Vec<u8>)>,
@@ -757,6 +760,7 @@ impl Peer {
             loadout_edited_at: None,
             loadout_resaves_left: 0,
             team_changed_at: None,
+            backend_lost: false,
             generation: None,
             deferred: Vec::new(),
             join_tail_in: None,
@@ -2585,11 +2589,22 @@ const TEAM_LOADOUT_WINDOW: Duration = Duration::from_secs(2);
 /// A player who comes back to the same match within this gets their team and
 /// their stats back.
 const REJOIN_WINDOW: Duration = Duration::from_secs(90);
+/// How long the seat of a player who left a public match is theirs: nobody
+/// switches onto it. (The backend holds seats itself, so someone it sends may
+/// have it.)
+const SEAT_HOLD: Duration = Duration::from_secs(60);
+/// Players on a team in a public arena match, unless the host allows 8v8.
+const PUBLIC_ARENA_TEAM: usize = 4;
+/// A connection silent for this long is not in the way of its own player
+/// coming back on a new one.
+const SILENT: Duration = Duration::from_secs(2);
 
 /// A player who left a match, kept for `REJOIN_WINDOW`.
 struct Departed {
     at: Instant,
     team: u8,
+    /// Their seat is held for `SEAT_HOLD` (not a kicked player's).
+    held: bool,
     stats: Stats,
     extra: super::stats::ArenaExtra,
     cstats: CombatStats,
@@ -3701,7 +3716,16 @@ impl Session {
                     }
                 }
             }
-            ENCODING_FAIL => debug!(%from, "client reported a decode failure"),
+            ENCODING_FAIL => {
+                if let Some(p) = self.peers.get_mut(&from) {
+                    p.t.on_encoding_fail(d);
+                }
+            }
+            msg::ENCODING_RESET_REQUEST if reliable => {
+                if let Some(p) = self.peers.get_mut(&from) {
+                    p.t.on_encoding_reset_request();
+                }
+            }
             _ if stage != Stage::Joined => {}
             IDS_REQUEST => {
                 let level = d.get(..8).map(|b| u64::from_le_bytes(b.try_into().unwrap_or([0; 8]))).unwrap_or(0);
@@ -4284,14 +4308,20 @@ impl Session {
                 if !accepted && stage != Stage::Handshake {
                     if code == pb::lobby_entrants_reject_message::Code::Disconnected as i32 {
                         info!(%addr, entrant = %eid, "backend lost the player's connection to it; they stay");
+                        if let Some(p) = self.peers.get_mut(&addr) {
+                            p.backend_lost = true;
+                        }
                         continue;
                     }
                     info!(%addr, entrant = %eid, "backend removed the player (kick)");
                     self.kick(id);
+                } else if accepted && let Some(p) = self.peers.get_mut(&addr) {
+                    p.backend_lost = false; // their connection is back
                 }
                 continue;
             }
             if accepted {
+                self.free_refilled_seat(addr);
                 self.assign_team(addr);
                 self.send_join_sequence(addr);
             } else {
@@ -4315,9 +4345,15 @@ impl Session {
         } else {
             // Joiners past a full team (`team_max`) play on the other
             // team or watch.
-            let most = self.team_max();
-            let room = |n: usize| n < most;
-            let pick = if room(b) && (b <= o || !room(o)) {
+            let max = self.team_max();
+            let room = |n: usize| n < max;
+            // Nobody's held seat, while there is another.
+            let (hb, ho) = (b + self.held_seats(TEAM_BLUE, addr), o + self.held_seats(TEAM_ORANGE, addr));
+            let pick = if room(hb) && (hb <= ho || !room(ho)) {
+                TEAM_BLUE
+            } else if room(ho) {
+                TEAM_ORANGE
+            } else if room(b) && (b <= o || !room(o)) {
                 TEAM_BLUE
             } else if room(o) {
                 TEAM_ORANGE
@@ -4329,7 +4365,7 @@ impl Session {
             // the match by parties, but they join one by one, so a party's
             // second player always found its team ahead by one. Moving them
             // then split parties. Only team switches keep teams even.
-            let has_room = |t: u8| self.peers.iter().filter(|(a, q)| **a != addr && q.stage == Stage::Joined && q.team == t).count() < most;
+            let has_room = |t: u8| self.peers.iter().filter(|(a, q)| **a != addr && q.stage == Stage::Joined && q.team == t).count() < max;
             // Public arena: a joiner who would put their team 2 ahead goes on
             // the other, unless a party is arriving (someone joined that team,
             // as asked, moments ago: the matchmaker evens matches by
@@ -4689,6 +4725,7 @@ impl Session {
             p.owner_resend_in = Some(3);
         }
         if first_id {
+            self.replace_silent_self(from);
             self.restore_rejoiner(from);
         }
     }
@@ -5639,11 +5676,12 @@ impl Session {
             && let Some(x) = p.xpid
         {
             let now = Instant::now();
+            let held = code != Some(pb::lobby_entrant_removed_message::Code::Kicked);
             self.departed.retain(|_, d| now.saturating_duration_since(d.at) <= REJOIN_WINDOW);
-            self.departed.insert(x, Departed { at: now, team: p.team, stats: p.stats, extra: p.extra, cstats: p.cstats });
+            self.departed.insert(x, Departed { at: now, team: p.team, held, stats: p.stats, extra: p.extra, cstats: p.cstats });
         }
         let l = p.t.stats;
-        info!(%addr, slot = p.slot, players = self.player_count(), ping_ms = ?p.t.ping_us().map(|u| (u + 500) / 1000), loss_pct = format_args!("{:.1}", l.loss_pct()), net_loss_pct = format_args!("{:.1}", l.net_loss_pct()), late = l.mb_late, resends = l.resends, dropped_here = l.bad_mac + l.bad_iv + l.bad_decrypt, stalls_50ms = l.mb_stalls, undecoded = l.undecoded, told = l.told, stalled_ms = l.mb_stall_ms, same_pose_pct = format_args!("{:.1}", same_pct(p.poses_same, p.poses)), "player left");
+        info!(%addr, slot = p.slot, players = self.player_count(), ping_ms = ?p.t.ping_us().map(|u| (u + 500) / 1000), loss_pct = format_args!("{:.1}", l.loss_pct()), net_loss_pct = format_args!("{:.1}", l.net_loss_pct()), late = l.mb_late, resends = l.resends, dropped_here = l.bad_mac + l.bad_iv + l.bad_decrypt, stalls_50ms = l.mb_stalls, undecoded = l.undecoded, told = l.told, told_us = l.told_us, stalled_ms = l.mb_stall_ms, same_pose_pct = format_args!("{:.1}", same_pct(p.poses_same, p.poses)), "player left");
         self.last_activity = Instant::now();
         // The last one out of a finished match: now the backend hears Ended
         // (after their own removal, which is queued above).
@@ -9245,8 +9283,8 @@ impl Session {
         let mut want = u8::try_from(u16_at(d, 4)).unwrap_or(u8::MAX);
         let Some(p) = self.peers.get(&from) else { return };
         let (Some(slot), old) = (p.slot, p.team) else { return };
-        // A spectator's switch asks for one team; that one full (blue at 5
-        // with orange at 4), they go on the other instead of staying out.
+        // A spectator's switch asks for one team; that one full (blue at 4
+        // with orange at 3), they go on the other instead of staying out.
         if matches!(old, TEAM_SPECTATOR | TEAM_MODERATOR) && matches!(want, TEAM_BLUE | TEAM_ORANGE) && !self.team_ok(from, want) {
             let other = if want == TEAM_BLUE { TEAM_ORANGE } else { TEAM_BLUE };
             if self.team_ok(from, other) {
@@ -9293,6 +9331,31 @@ impl Session {
     /// A public match (not the social lobby, not private).
     fn public_match(&self) -> bool {
         !self.lobby && self.combat.as_ref().map_or(!self.arena.private, |c| !c.is_private())
+    }
+
+    /// A backend that does not know `keeps_dropped` gives the seat of a player
+    /// it lost to someone else after a while, though they play on: that made
+    /// a 5v4. In a full public match the one it lost goes then, from the
+    /// newcomer's team if there is one.
+    fn free_refilled_seat(&mut self, newcomer: SocketAddr) {
+        let (b, o) = self.team_counts();
+        if !self.public_match() || max_per_team() > 5 || b + o < 8 {
+            return;
+        }
+        let Some(want) = self.peers.get(&newcomer).map(|p| p.requested_team) else { return };
+        if matches!(want, Some(TEAM_SPECTATOR | TEAM_MODERATOR)) {
+            return;
+        }
+        let lost = self
+            .peers
+            .iter()
+            .filter(|(_, p)| p.backend_lost && p.stage == Stage::Joined && matches!(p.team, TEAM_BLUE | TEAM_ORANGE))
+            .max_by_key(|(_, p)| (Some(p.team) == want, p.slot))
+            .map(|(a, p)| (*a, p.entrant_id));
+        if let Some((addr, eid)) = lost {
+            info!(%addr, entrant = %eid, %newcomer, blue = b, orange = o, "backend gave a lost player's seat to someone else: they go");
+            self.kick(&eid.to_string());
+        }
     }
 
     fn public_arena(&self) -> bool {
@@ -9344,10 +9407,29 @@ impl Session {
         self.reliable_to(addr, ASSIGN_TEAM_RESPONSE, &reply);
     }
 
-    /// Players a team may have here: as many as the host allows, or fewer if the map's maker set that.
+    /// The most players on a team in this match: four in a public arena, as
+    /// the backend seats them (a spectator switching in made a 5v4), else
+    /// five; eight where the host allows it. Fewer if the map's maker set that.
     fn team_max(&self) -> usize {
+        let max = max_per_team();
+        let max = if max <= 5 && self.public_arena() { PUBLIC_ARENA_TEAM } else { max };
         let map = self.map.as_ref().and_then(|m| m.team_size(self.info.mode));
-        map.map_or(max_per_team(), |n| max_per_team().min(n.into()))
+        map.map_or(max, |n| max.min(n.into()))
+    }
+
+    /// Seats on `team` kept for players who left this public match less than
+    /// `SEAT_HOLD` ago, but for `who`'s own.
+    fn held_seats(&self, team: u8, who: SocketAddr) -> usize {
+        if !self.public_match() {
+            return 0;
+        }
+        let own = self.peers.get(&who).and_then(|p| p.xpid);
+        self.departed
+            .iter()
+            .filter(|(x, d)| d.held && d.team == team && d.at.elapsed() < SEAT_HOLD && own != Some(**x))
+            // (Back already, on another connection.)
+            .filter(|(x, _)| !self.peers.values().any(|p| p.stage == Stage::Joined && p.xpid == Some(**x)))
+            .count()
     }
 
     /// Whether `who` may be on `team` (blue or orange): it has room, and in a
@@ -9356,7 +9438,7 @@ impl Session {
     fn team_ok(&self, who: SocketAddr, team: u8) -> bool {
         let n = |t: u8| self.peers.iter().filter(|(a, q)| **a != who && q.stage == Stage::Joined && q.team == t).count();
         let other = if team == TEAM_BLUE { TEAM_ORANGE } else { TEAM_BLUE };
-        n(team) < self.team_max() && (!self.public_match() || n(team) <= n(other))
+        n(team) + self.held_seats(team, who) < self.team_max() && (!self.public_match() || n(team) <= n(other))
     }
 
     /// Players in team slot 5 or past (joined as a team's sixth, or moved
@@ -9418,6 +9500,17 @@ impl Session {
         self.roster_dirty = true;
     }
 
+    /// A player back on a new connection before the old one timed out: the
+    /// old one goes, or it would be in their seat on a full team.
+    fn replace_silent_self(&mut self, addr: SocketAddr) {
+        let Some(x) = self.peers.get(&addr).and_then(|p| p.xpid) else { return };
+        let old = self.peers.iter().find(|(a, p)| **a != addr && p.xpid == Some(x) && p.last_seen.elapsed() > SILENT).map(|(a, _)| *a);
+        if let Some(old) = old {
+            info!(%addr, %old, "back on a new connection: the silent old one goes");
+            self.remove_peer(old, pb::lobby_entrant_removed_message::Code::Timeout);
+        }
+    }
+
     /// A player back in the match they left less than `REJOIN_WINDOW` ago
     /// (known by their platform id once their game sends it): their stats
     /// back, and their old team if they came back on the other one and it
@@ -9433,9 +9526,11 @@ impl Session {
         p.extra = d.extra;
         p.cstats = d.cstats;
         let (slot, team) = (p.slot, p.team);
+        // Watching only because the teams were full.
+        let no_room = team == TEAM_SPECTATOR && !matches!(p.requested_team, Some(TEAM_SPECTATOR | TEAM_MODERATOR));
         info!(%addr, away = ?d.at.elapsed(), old_team = d.team, team, "rejoined: stats back");
         if let Some(slot) = slot
-            && matches!(team, TEAM_BLUE | TEAM_ORANGE)
+            && (matches!(team, TEAM_BLUE | TEAM_ORANGE) || no_room)
             && team != d.team
             && self.team_ok(addr, d.team)
         {
@@ -9591,7 +9686,7 @@ mod server_mute_tests {
         s.on_assign_team(a[2], &ask(u16::from(TEAM_BLUE)));
         assert_eq!(s.peers[&a[2]].team, TEAM_BLUE);
         // A spectator asking for a full team goes on the one with room.
-        let full: Vec<(u8, u8)> = (0..max_per_team() as u8).map(|i| (i, TEAM_BLUE)).chain([(9, TEAM_ORANGE), (10, TEAM_SPECTATOR)]).collect();
+        let full: Vec<(u8, u8)> = (0..PUBLIC_ARENA_TEAM as u8).map(|i| (i, TEAM_BLUE)).chain([(9, TEAM_ORANGE), (10, TEAM_SPECTATOR)]).collect();
         let (mut s, a) = arena_with(&full);
         let watcher = *a.last().unwrap();
         s.on_assign_team(watcher, &ask(u16::from(TEAM_BLUE)));
@@ -9708,6 +9803,118 @@ mod server_mute_tests {
         assert_eq!(s.team_counts(), (3, 5), "over: left alone");
     }
 
+    fn ask_team(team: u8) -> Vec<u8> {
+        [&2u32.to_le_bytes()[..], &u16::from(team).to_le_bytes()].concat()
+    }
+
+    fn late_joiner_team(s: &mut Session, n: u128, team: Option<u8>) -> u8 {
+        let addr: SocketAddr = format!("10.0.6.{n}:1").parse().unwrap();
+        let mut p = joined_peer(Uuid::from_u128(400 + n));
+        p.stage = Stage::AwaitingAccept;
+        p.requested_team = team;
+        s.peers.insert(addr, p);
+        s.assign_team(addr);
+        s.peers[&addr].team
+    }
+
+    /// A public arena team has four players: a spectator can't be the ninth,
+    /// nor can a joiner. Private arena and public Combat keep five.
+    #[test]
+    fn a_public_arena_team_has_four() {
+        let four_four: Vec<(u8, u8)> = (0..8).map(|i| (i, i % 2)).chain([(8, TEAM_SPECTATOR)]).collect();
+        for team in [TEAM_BLUE, TEAM_ORANGE] {
+            let (mut s, a) = arena_with(&four_four);
+            s.on_assign_team(a[8], &ask_team(team));
+            assert_eq!(s.peers[&a[8]].team, TEAM_SPECTATOR, "4v4: they keep watching");
+            assert_eq!(s.team_counts(), (4, 4));
+            assert_eq!(late_joiner_team(&mut s, 1, Some(team)), TEAM_SPECTATOR, "a joiner watches too");
+            s.arena.private = true;
+            s.on_assign_team(a[8], &ask_team(team));
+            assert_eq!(s.peers[&a[8]].team, team, "private: five");
+        }
+        // One seat free: theirs, whichever team they ask for.
+        for team in [TEAM_BLUE, TEAM_ORANGE] {
+            let (mut s, a) = arena_with(&four_four[1..]);
+            s.on_assign_team(a[7], &ask_team(team));
+            assert_eq!(s.team_counts(), (4, 4));
+        }
+        let info = SessionInfo { lobby: Uuid::nil(), mode: 0, level: super::super::combat::LEVEL_DYSON };
+        assert_eq!(Session::new(info, 1).team_max(), 5, "Combat");
+    }
+
+    /// The seat of a player who left a public match is theirs for a minute:
+    /// no spectator or teammate switches onto it, and they get it back. Not
+    /// a kicked player's, and someone the backend sends for it gets it.
+    #[test]
+    fn a_leavers_seat_is_held_for_a_minute() {
+        let four_four: Vec<(u8, u8)> = (0..8).map(|i| (i, i % 2)).chain([(8, TEAM_SPECTATOR)]).collect();
+        let left = |code| {
+            let (mut s, a) = arena_with(&four_four);
+            let id = s.peers[&a[1]].xpid;
+            assert_eq!(s.peers[&a[1]].team, TEAM_ORANGE);
+            s.remove_peer(a[1], code);
+            (s, a, id)
+        };
+        use pb::lobby_entrant_removed_message::Code;
+        let (mut s, a, id) = left(Code::Timeout);
+        s.on_assign_team(a[8], &ask_team(TEAM_ORANGE));
+        assert_eq!(s.peers[&a[8]].team, TEAM_SPECTATOR, "held");
+        // They come back, sent to no team in particular.
+        let back: SocketAddr = "10.0.7.1:1".parse().unwrap();
+        let mut p = joined_peer(Uuid::from_u128(500));
+        p.stage = Stage::AwaitingAccept;
+        p.slot = Some(9);
+        s.peers.insert(back, p);
+        s.assign_team(back);
+        let p = s.peers.get_mut(&back).unwrap();
+        (p.stage, p.xpid) = (Stage::Joined, id);
+        s.restore_rejoiner(back);
+        assert_eq!(s.peers[&back].team, TEAM_ORANGE);
+        assert_eq!(s.team_counts(), (4, 4));
+
+        let (mut s, a, _) = left(Code::Timeout);
+        s.departed.values_mut().for_each(|d| d.at = Instant::now().checked_sub(SEAT_HOLD).unwrap());
+        s.on_assign_team(a[8], &ask_team(TEAM_ORANGE));
+        assert_eq!(s.peers[&a[8]].team, TEAM_ORANGE, "a minute later: free");
+
+        let (mut s, a, _) = left(Code::Kicked);
+        s.on_assign_team(a[8], &ask_team(TEAM_ORANGE));
+        assert_eq!(s.peers[&a[8]].team, TEAM_ORANGE, "kicked: not held");
+
+        for asked in [Some(TEAM_ORANGE), None] {
+            let (mut s, ..) = left(Code::Timeout);
+            assert_eq!(late_joiner_team(&mut s, 1, asked), TEAM_ORANGE, "the backend's to give");
+        }
+    }
+
+    /// Back before the old connection timed out, both teams full with it:
+    /// it goes, and they are on their team again, not watching.
+    #[test]
+    fn a_player_back_early_replaces_their_silent_connection() {
+        let four_four: Vec<(u8, u8)> = (0..8).map(|i| (i, i % 2)).collect();
+        for silent in [true, false] {
+            let (mut s, a) = arena_with(&four_four);
+            let id = s.peers[&a[1]].xpid.unwrap();
+            if silent {
+                s.peers.get_mut(&a[1]).unwrap().last_seen = Instant::now().checked_sub(SILENT * 2).unwrap();
+            }
+            let back: SocketAddr = "10.0.7.1:1".parse().unwrap();
+            let mut p = joined_peer(Uuid::from_u128(500));
+            (p.stage, p.slot, p.requested_team) = (Stage::AwaitingAccept, Some(9), Some(TEAM_ORANGE));
+            s.peers.insert(back, p);
+            s.assign_team(back);
+            assert_eq!(s.peers[&back].team, TEAM_SPECTATOR);
+            s.peers.get_mut(&back).unwrap().stage = Stage::Joined;
+            let mut d = vec![0u8; ENTRANT_HEADER];
+            d[..8].copy_from_slice(&id[0].to_le_bytes());
+            d[8..16].copy_from_slice(&id[1].to_le_bytes());
+            s.on_entrant_state(back, d);
+            assert_eq!(s.peers.contains_key(&a[1]), !silent, "one still playing stays");
+            assert_eq!(s.peers[&back].team, if silent { TEAM_ORANGE } else { TEAM_SPECTATOR });
+            assert_eq!(s.team_counts(), (4, 4));
+        }
+    }
+
     /// A party of three the matchmaker put on orange, joining one by one
     /// into an empty public match, stays together; a joiner past a full
     /// team still goes on the other.
@@ -9728,7 +9935,7 @@ mod server_mute_tests {
             q.joined_at = Some(Instant::now());
             assert_eq!(s.peers[&addr].team, TEAM_ORANGE, "party member {i}");
         }
-        let full: Vec<(u8, u8)> = (0..max_per_team() as u8).map(|i| (i, TEAM_ORANGE)).collect();
+        let full: Vec<(u8, u8)> = (0..PUBLIC_ARENA_TEAM as u8).map(|i| (i, TEAM_ORANGE)).collect();
         let (mut s, _) = arena_with(&full);
         let late: SocketAddr = "10.0.4.1:1".parse().unwrap();
         let mut p = joined_peer(Uuid::from_u128(200));
@@ -10985,6 +11192,66 @@ mod server_mute_tests {
         let rel = &s.peers[&b].t.queued_reliable;
         assert!(rel.iter().any(|m| m.0 == EQUIPMENT && m.1 == vec![2; 56]), "the others' gear again");
         assert!(!rel.iter().any(|m| m.0 == ENTRANT_DATA));
+    }
+
+    /// A player the backend lost plays on. Someone sent for their seat in a
+    /// full public match takes it, so there is no 5v4; until then, once the
+    /// backend has them back, and in a private match, nobody goes.
+    #[test]
+    fn a_lost_players_refilled_seat_makes_no_five_v_four() {
+        let eight: Vec<(u8, u8)> = (0..8).map(|i| (i, if i < 4 { TEAM_BLUE } else { TEAM_ORANGE })).collect();
+        let disconnected = pb::lobby_entrants_reject_message::Code::Disconnected as i32;
+        let newcomer = |s: &mut Session, team: u8| {
+            let addr: SocketAddr = "10.0.9.1:1".parse().unwrap();
+            let eid = Uuid::from_u128(900);
+            let mut p = joined_peer(eid);
+            p.stage = Stage::AwaitingAccept;
+            p.slot = Some(8);
+            p.requested_team = Some(team);
+            s.slot_addr[8] = Some(addr);
+            s.peers.insert(addr, p);
+            s.on_accept(&[eid.to_string()], true, 0);
+        };
+        let lose = |s: &mut Session, a: SocketAddr| {
+            let eid = s.peers[&a].entrant_id.to_string();
+            s.on_accept(std::slice::from_ref(&eid), false, disconnected);
+            assert!(s.peers.contains_key(&a), "they stay");
+            eid
+        };
+
+        let (mut s, a) = arena_with(&eight);
+        lose(&mut s, a[1]);
+        assert_eq!(s.team_counts(), (4, 4));
+        newcomer(&mut s, TEAM_BLUE);
+        assert!(!s.peers.contains_key(&a[1]), "their seat was given away");
+        assert_eq!(s.team_counts(), (4, 4));
+
+        // On the other team by now: still no ninth player.
+        let (mut s, a) = arena_with(&eight);
+        lose(&mut s, a[6]);
+        newcomer(&mut s, TEAM_BLUE);
+        assert!(!s.peers.contains_key(&a[6]));
+        assert_eq!(s.team_counts().0 + s.team_counts().1, 8);
+
+        // Back at the backend, a spectator arriving, seats free, or private.
+        let (mut s, a) = arena_with(&eight);
+        let eid = lose(&mut s, a[1]);
+        s.on_accept(&[eid], true, 0);
+        newcomer(&mut s, TEAM_BLUE);
+        assert!(s.peers.contains_key(&a[1]), "the backend has them again");
+        let (mut s, a) = arena_with(&eight);
+        lose(&mut s, a[1]);
+        newcomer(&mut s, TEAM_SPECTATOR);
+        assert!(s.peers.contains_key(&a[1]), "a spectator takes no seat");
+        let (mut s, a) = arena_with(&eight[1..]);
+        lose(&mut s, a[1]);
+        newcomer(&mut s, TEAM_BLUE);
+        assert!(s.peers.contains_key(&a[1]), "there was a free seat");
+        let (mut s, a) = arena_with(&eight);
+        s.arena.private = true;
+        lose(&mut s, a[1]);
+        newcomer(&mut s, TEAM_BLUE);
+        assert!(s.peers.contains_key(&a[1]), "private");
     }
 
     /// EchoCombat's map buttons: the lobby shows the new level and "not in
@@ -12659,8 +12926,8 @@ mod arena_profile_tests {
 
     #[test]
     fn nakama_url_gets_the_save_loadout_feature() {
-        assert_eq!(crate::upstream::with_features_for_test("ws://h/ws?a=1"), "ws://h/ws?a=1&features=save_loadout,server_mute,resume_match");
-        assert_eq!(crate::upstream::with_features_for_test("ws://h/ws"), "ws://h/ws?features=save_loadout,server_mute,resume_match");
+        assert_eq!(crate::upstream::with_features_for_test("ws://h/ws?a=1"), "ws://h/ws?a=1&features=save_loadout,server_mute,resume_match,keeps_dropped");
+        assert_eq!(crate::upstream::with_features_for_test("ws://h/ws"), "ws://h/ws?features=save_loadout,server_mute,resume_match,keeps_dropped");
         assert_eq!(crate::upstream::with_features_for_test("ws://h/ws?features=x"), "ws://h/ws?features=x");
     }
 }

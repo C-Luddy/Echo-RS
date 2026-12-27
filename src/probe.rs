@@ -668,6 +668,9 @@ async fn udp_play(s: &SessionSuccess, xpid: XpId, id: u16, hold: Duration, net: 
                     r.complete |= m.type_ == JOIN_COMPLETE;
                 }
                 for m in &rx.mailbox {
+                    if m.type_ == crate::engine::msg::ENCODING_FAIL {
+                        t.on_encoding_fail(&m.data);
+                    }
                     r.mailbox += 1;
                     if m.type_ == crate::engine::msg::PHYSICS && let Some(b) = bot.as_mut() {
                         b.on_disc(&m.data);

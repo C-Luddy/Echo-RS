@@ -12,6 +12,8 @@ const fn h(name: &str) -> u64 {
 pub const CONNECT: u64 = h("SBroadcasterConnectEvent");
 pub const ENCODING_SUPPORT: u64 = h("SBroadcasterMsgEncodingSupportEvent_1");
 pub const ENCODING_FAIL: u64 = h("SBroadcasterMsgEncodingFailEvent");
+pub const ENCODING_RESET_REQUEST: u64 = h("SBroadcasterRequestEncodingResetEvent");
+pub const ENCODING_RESET: u64 = h("SBroadcasterResetEncodingEvent");
 pub const ENABLE_COMPRESSION: u64 = h("SBroadcasterEnableCompressionEvent_1");
 pub const PING_UPDATE: u64 = h("SBroadcasterPingUpdate");
 pub const KEEPALIVE: u64 = 0;
@@ -929,6 +931,22 @@ pub fn equip_in_loadout(d: &mut [u8], slot_type: u64, item: u64) -> bool {
 #[cfg(test)]
 mod loadout_tests {
     use super::*;
+
+    /// The lobby's guns by the names the game's own level has (native lobby
+    /// recordings and the PC level files). Fourteen of the fifteen PULSARs had
+    /// others: a client could not find its gun by its handle, and the gun
+    /// ignored its own vent.
+    #[test]
+    fn the_lobbys_pulsars_have_the_games_names() {
+        let b = ids_response(0xcb99_77f7_fc2b_4526, LEVEL_SOCIAL, 0).expect("lobby combat ids");
+        let n = (b.len() - 8) / 10;
+        let name = |handle: u16| {
+            (0..n).find(|i| b[8 + 8 * n + 2 * i..][..2] == handle.to_le_bytes()).map(|i| u64::from_le_bytes(b[8 + 8 * i..][..8].try_into().expect("8")))
+        };
+        assert_eq!(name(0x4e), Some(0x1aea_aac7_4a41_7fa0));
+        assert_eq!(name(0x56), Some(0x9478_2585_8e99_4c74), "slot 8's");
+        assert_eq!(name(0x5d), Some(0x1aab_fe85_da2e_f6c0), "NOVA");
+    }
 
     #[test]
     fn equip_symbols_match_the_capture() {

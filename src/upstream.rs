@@ -565,7 +565,9 @@ async fn bridge_nakama(up: &Upstreams, idx: u32, mut local: WebSocket, url: &str
 /// (`NAKAMA_MUTE_ENTRANTS`).
 /// `resume_match`: its match goes on when the connection is lost, and it
 /// comes back with it (`NAKAMA_RESUME_MATCH`).
-const FEATURES: &str = "save_loadout,server_mute,resume_match";
+/// `keeps_dropped`: a player nakama loses its own connection to plays on, and
+/// their seat is theirs until this server says they left.
+const FEATURES: &str = "save_loadout,server_mute,resume_match,keeps_dropped";
 
 /// The JSON of a server mute message, for the engine; None when unreadable.
 fn mute_text(payload: &[u8]) -> Option<String> {

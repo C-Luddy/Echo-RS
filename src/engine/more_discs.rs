@@ -381,6 +381,18 @@ mod tests {
         assert_eq!(s.team_max(), 3, "the map's own team size");
     }
 
+    /// Guards four a side in public arena on a map whose file says five.
+    #[test]
+    fn a_maps_team_size_is_at_most_what_the_match_allows() {
+        let level = custom_map("mpl_arena_five_a_side_test", None, |map| {
+            for mode in map["modes"].as_array_mut().unwrap() {
+                mode["team_size"] = json!(5);
+            }
+        });
+        let most = |mode: &str| Session::new(SessionInfo { lobby: Uuid::nil(), mode: symbol(mode), level }, 1).team_max();
+        assert_eq!(["echo_arena", "echo_arena_private"].map(most), [4, 5]);
+    }
+
     /// Guards the score when two discs go in at the same time: the scripts read the points of each from the last goal, so
     /// they hear of the second one frame after the first.
     #[test]
