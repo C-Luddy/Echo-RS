@@ -26,10 +26,20 @@ const PLATFORM_BOT: u64 = 6;
 const PLATFORM_DEMO: i32 = 7;
 /// A body's place goes out in 19 bits of millimetres around the middle of the level: farther away it can't be told.
 const FARTHEST: f32 = 250.0;
-/// Where a `PLAYER_STATE` has its 28 flags (EchoDecomp's `PlayerState`): stunned, and blocking with the head or a hand.
+/// Where a `PLAYER_STATE` has its 28 flags (EchoDecomp's `PlayerState`), and after them the user ids of the players his
+/// left and his right hand hold.
 const FLAGS_AT: usize = 260;
+const HELD_AT: usize = 288;
 const STUNNED: u32 = 1;
+const PUNCHES: [u32; 2] = [1 << 1, 1 << 2];
+const ON_A_WALL: [u32; 2] = [1 << 5, 1 << 6];
+const BOOSTS: u32 = 1 << 8;
+const BRAKES: u32 = 1 << 9;
+const THRUSTS: [u32; 2] = [1 << 10, 1 << 11];
 const BLOCKS: u32 = 0b0111 << 12;
+/// What scripts can ask about.
+const ASKED: u32 =
+    STUNNED | PUNCHES[0] | PUNCHES[1] | ON_A_WALL[0] | ON_A_WALL[1] | BOOSTS | BRAKES | THRUSTS[0] | THRUSTS[1] | BLOCKS;
 /// How long somebody has to have played before a script can end a public match, so that a wrong one doesn't send the
 /// matchmaker's players home again and again.
 const SHORTEST_MATCH: Duration = Duration::from_secs(15);
@@ -49,6 +59,8 @@ pub struct User {
     pub combat_body: bool,
     /// Of the flags of his last pose ([`pose_flags`]) those that are asked about.
     act: u32,
+    /// Whether his left and his right hand hold another player.
+    holds: [bool; 2],
 }
 
 impl User {
@@ -70,12 +82,16 @@ impl User {
         sides.or(matches!(self.team, TEAM_BLUE | TEAM_ORANGE).then_some(self.team))
     }
 
+    fn does(&self, what: u32) -> bool {
+        self.act & what != 0
+    }
+
     pub fn stunned(&self) -> bool {
-        self.act & STUNNED != 0
+        self.does(STUNNED)
     }
 
     pub fn blocks(&self) -> bool {
-        self.act & BLOCKS != 0
+        self.does(BLOCKS)
     }
 }
 
@@ -155,6 +171,65 @@ impl State {
 fn pose_flags(pose: &[u8]) -> u32 {
     let bytes = pose.get(FLAGS_AT / 8..FLAGS_AT / 8 + 4).and_then(|b| b.try_into().ok()).unwrap_or_default();
     u32::from_le_bytes(bytes) >> (FLAGS_AT % 8)
+}
+
+fn held_players(pose: &[u8]) -> [u32; 2] {
+    [0, 1].map(|hand| {
+        let at = HELD_AT / 8 + 4 * hand;
+        pose.get(at..at + 4).map_or(u32::MAX, |b| u32::from_le_bytes(b.try_into().expect("4")))
+    })
+}
+
+/// What a player's last pose shows him doing.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub struct Deeds {
+    act: u32,
+    holds: [bool; 2],
+}
+
+impl Deeds {
+    pub fn of(pose: &[u8]) -> Deeds {
+        Deeds { act: pose_flags(pose) & ASKED, holds: held_players(pose).map(|id| id != u32::MAX) }
+    }
+
+    /// The events for what is another now, in the original's order (`CR15RemotePlayerCS::EmitChangedDelegates`).
+    pub fn changes(self, now: Deeds, mut tell: impl FnMut(&'static str)) {
+        let mut flip = |was: bool, is: bool, on: &'static str, off: &'static str| {
+            if was != is {
+                tell(if is { on } else { off });
+            }
+        };
+        let mut switch = |what: u32, on, off| flip(self.act & what != 0, now.act & what != 0, on, off);
+        switch(BOOSTS, "delegate_OnBoostStarted", "delegate_OnBoostStopped");
+        switch(BRAKES, "delegate_OnBrakeStarted", "delegate_OnBrakeStopped");
+        switch(PUNCHES[1], "delegate_OnRightPunchPressed", "delegate_OnRightPunchReleased");
+        switch(PUNCHES[0], "delegate_OnLeftPunchPressed", "delegate_OnLeftPunchReleased");
+        switch(BLOCKS, "delegate_OnBlockPressed", "delegate_OnBlockReleased");
+        flip(self.holds[0], now.holds[0], "delegate_OnLeftHandAttachedToRemotePlayer", "delegate_OnLeftHandDetachedFromPlayer");
+        flip(self.holds[1], now.holds[1], "delegate_OnRightHandAttachedToRemotePlayer", "delegate_OnRightHandDetachedFromPlayer");
+        let walls = [
+            ("delegate_OnLeftHandAttachedToGeo", "delegate_OnLeftHandDetachedFromGeo"),
+            ("delegate_OnRightHandAttachedToGeo", "delegate_OnRightHandDetachedFromGeo"),
+        ];
+        for (hand, (on, off)) in walls.into_iter().enumerate() {
+            if !self.holds[hand] && !now.holds[hand] {
+                flip(self.act & ON_A_WALL[hand] != 0, now.act & ON_A_WALL[hand] != 0, on, off);
+            }
+        }
+        let mut switch = |what: u32, on, off| flip(self.act & what != 0, now.act & what != 0, on, off);
+        switch(THRUSTS[0], "delegate_LeftThrusterOn", "delegate_LeftThrusterOff");
+        switch(THRUSTS[1], "delegate_RightThrusterOn", "delegate_RightThrusterOff");
+    }
+}
+
+/// What a player does, by his object and by his user id.
+macro_rules! deeds {
+    ($($output:literal: $does:expr,)*) => {
+        [$(
+            HostStep::ask("R15NetPlayerExpression", $output, &["actor"], |s, c| Value::Flag(player_input(s, c, 0).is_some_and($does))),
+            HostStep::ask("R15NetPlayerByUserIdExpression", $output, &["userid"], |s, c| Value::Flag(player_input(s, c, 0).is_some_and($does))),
+        )*]
+    };
 }
 
 pub fn steps() -> Vec<HostStep<Session>> {
@@ -295,7 +370,25 @@ pub fn steps() -> Vec<HostStep<Session>> {
         HostStep::act("R15AlignmentSwitchNode", &["actor", "component"], |s, c| Act::Exit(side_of(s, c, 0, 1).map_or(0, |a| a + 1))),
         HostStep::act("R15NetChangeTeamNode", &["newteamid", "userid", "wait"], change_team).price(4),
         HostStep::act("R15NetRealignTeamsNode", &["alignments.0", "alignments.1", "alignments.used", "alignments.padding"], realign).price(16),
+        HostStep::ask("R15NetPunchExpression", "lefthandpunching", &["actor", "component"], |s, c| {
+            Value::Flag(player_input(s, c, 0).is_some_and(|u| u.does(PUNCHES[0])))
+        }),
+        HostStep::ask("R15NetPunchExpression", "righthandpunching", &["actor", "component"], |s, c| {
+            Value::Flag(player_input(s, c, 0).is_some_and(|u| u.does(PUNCHES[1])))
+        }),
     ];
+    steps.extend(deeds! {
+        "lefthandpunching": |u| u.does(PUNCHES[0]),
+        "righthandpunching": |u| u.does(PUNCHES[1]),
+        "handattachedstaticleft": |u| u.does(ON_A_WALL[0]),
+        "handattachedstaticright": |u| u.does(ON_A_WALL[1]),
+        "handattachedplayerleft": |u| u.holds[0],
+        "handattachedplayerright": |u| u.holds[1],
+        "boosting": |u| u.does(BOOSTS),
+        "braking": |u| u.does(BRAKES),
+        "leftthrusting": |u| u.does(THRUSTS[0]),
+        "rightthrusting": |u| u.does(THRUSTS[1]),
+    });
     const ASKS_KIND: [(&str, fn(&mut Session, &Call) -> Value); 13] = [
         ("social", |s, c| kind_is(s, c, Kind::SOCIAL)),
         ("arena", |s, c| kind_is(s, c, Kind::ARENA)),
@@ -734,6 +827,11 @@ impl Session {
                 continue;
             }
             let id = u32::from(p.generation.unwrap_or(p.genidx)) << 16 | slot as u32;
+            let pose = p.tape_pose.as_deref().unwrap_or_default();
+            let is_here = |held: u32| {
+                let other = self.slot_addr.get((held & 0xffff) as usize).copied().flatten().and_then(|a| self.peers.get(&a));
+                held != id && other.is_some_and(|o| o.stage == Stage::Joined && u32::from(o.generation.unwrap_or(o.genidx)) == held >> 16)
+            };
             let u = User {
                 id,
                 slot,
@@ -743,7 +841,8 @@ impl Session {
                 team_slot: p.team_slot,
                 platform: p.xpid.map_or(0, |x| x[0]),
                 combat_body: self.combat.is_some() || self.gear.stun_allowed(*addr, &[]),
-                act: p.tape_pose.as_deref().map_or(0, pose_flags) & (STUNNED | BLOCKS),
+                act: pose_flags(pose) & ASKED,
+                holds: held_players(pose).map(is_here),
             };
             *user = Some(u);
             if let Some(k) = state.by_index.get_mut(index) {

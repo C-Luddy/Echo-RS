@@ -78,7 +78,7 @@ mod steps_weapons;
 #[cfg(test)]
 mod whole_match;
 
-pub use script_events::{InLevel, Told};
+pub use script_events::{InLevel, Noticed, Told};
 
 /// The most a frame's scripts may take. The rest of their work waits for the next.
 const FRAME_TIME: Duration = Duration::from_millis(4);
@@ -132,6 +132,11 @@ pub struct Scripts {
     pub vars: NetVars,
     pub state: State,
     heard: Vec<Event>,
+    /// What the players last did, by slot, and which slots were stunned since the scripts last ran.
+    deeds: [Option<(u64, steps_players::Deeds)>; MAX_SLOTS],
+    stunned: u32,
+    /// The disc's zone for each goal.
+    disc_zones: Vec<usize>,
     /// From players' games, to be handed out a few in each frame.
     said: VecDeque<Event>,
     said_too_much: bool,
