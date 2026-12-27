@@ -408,7 +408,7 @@ No `collision`: shots aren't blocked, and objects the server moves pass through 
 
 Optional, on its own. The disc isn't here: it is in `ids`.
 
-`loose` lists objects the players can carry: `id` (not `disc`), `level` and `entry` as for the disc, `target` (optional: the object scripts know it by, a target or `actor/<hash>`; each object once, else `twice`), `places` (each `at` and `rotation`; the first is home), `hull` (points of a convex shape around the object; without it the object rests where it was let go), `home_after_ms` (300,000; in nobody's hand for this long: back home, though the last player's game still has it; 0 = never).
+`loose` lists objects the players can carry: `id` (not `disc`), `level` and `entry` as for the disc, `target` (optional: the object scripts know it by, a target or `actor/<hash>`; each object once, else `twice`), `places` (each `at` and `rotation`; the first is home), `hull` (points of a convex shape around the object; without it the object rests where it was let go), `home_after_ms` (300,000; in nobody's hand for this long: back home, though the last player's game still has it; 0 = never), `server_after_ms` (0 = never; let go of for this long, the server has it again and moves it on from where it is. For what a script flies only while no player has it: such a script waits for ever for an object whose last player stays).
 
 **`entry` is the same on PC and Quest, the level's hash isn't.** The numbers count the level's moving objects in the order of its own table, and that order is the same in the game's lobby, its arena room and the arena on both. A Quest client names a loose object by the low half of its own hash of the level, so a server MUST translate it for each level of the file, not only for the map's own.
 
@@ -526,7 +526,7 @@ What the game's rules do for each was read in their graphs; in Echo-RS it stands
 | `R15Team`, `team` | `teammembership` (`i`): bit 0 blue, bit 1 orange |
 | `R14Tag`, `tag` | `tags` (list of `s`) |
 | `R14NetDamageable` | `maxhealth`, `maxshield` (`r`): only for objects that aren't in `breakables`; a player's are the server's |
-| `R14NetGun` | `type` (`s`) |
+| `R14NetGun` | `type`, `bulletinstance` (`s`); `ownerslot`, `attachgunonplayerjoin` (`i`) |
 | `AmbientSound` | `loddistance` (`r`) |
 | `ncaPhysics` | `initmass`, `initpriority` (`r`): only where the component's flags say that they count |
 | `R14PositionConstraint` | `parenttochildoffset` (`v`) |

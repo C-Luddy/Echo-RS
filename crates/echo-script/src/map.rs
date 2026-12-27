@@ -258,7 +258,12 @@ impl<H: Host> Map<H> {
         })
     }
 
-    /// Whether any script listens for this event from this sender.
+    /// Whether a script sits on this object.
+    pub fn runs_on(&self, object: u64) -> bool {
+        self.scripts.iter().any(|script| script.actor == object)
+    }
+
+    /// Whether any script listens for this event from this sender, about whatever object.
     pub fn hears(&self, event: &Event) -> bool {
         self.shared.listeners.of(event).next().is_some()
     }

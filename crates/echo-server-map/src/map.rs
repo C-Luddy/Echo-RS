@@ -488,6 +488,8 @@ pub struct LooseObject {
     pub places: Vec<(Point, [f64; 4])>,
     pub hull: Vec<Point>,
     pub home_after_ms: u32,
+    /// 0: its last player's game keeps it.
+    pub server_after_ms: u32,
 }
 
 /// A straight way an object goes while a script has this part of it switched on (F 9.4).
@@ -1341,7 +1343,7 @@ fn objects(r: &mut Reader, v: &Value, at: &At) -> Vec<LooseObject> {
         (r.required(&o, "at", near_point), r.optional(&o, "rotation", rotation).unwrap_or(NO_ROTATION))
     };
     let loose = |r: &mut Reader, v: &Value, at: &At| {
-        let o = r.object(v, at, &["id", "level", "entry", "disc", "seen_by_zones", "target", "places", "hull", "home_after_ms"]);
+        let o = r.object(v, at, &["id", "level", "entry", "disc", "seen_by_zones", "target", "places", "hull", "home_after_ms", "server_after_ms"]);
         let disc = r.optional(&o, "disc", boolean).unwrap_or(false);
         LooseObject {
             id: r.required(&o, "id", name),
@@ -1353,6 +1355,7 @@ fn objects(r: &mut Reader, v: &Value, at: &At) -> Vec<LooseObject> {
             places: r.required(&o, "places", list(1, 32, place)),
             hull: r.optional(&o, "hull", list(4, 64, near_point)).unwrap_or_default(),
             home_after_ms: r.optional(&o, "home_after_ms", ms).unwrap_or(300_000),
+            server_after_ms: r.optional(&o, "server_after_ms", ms).unwrap_or(0),
         }
     };
     r.required(&o, "loose", list(1, 256, loose))

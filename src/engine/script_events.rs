@@ -139,6 +139,8 @@ pub fn before(s: &mut Session) {
         }
     }
     s.tell_deeds();
+    steps_guns::tell(s);
+    steps_magazines::tell(s);
     s.tell_stuns();
     s.tell_disc_zone();
 }

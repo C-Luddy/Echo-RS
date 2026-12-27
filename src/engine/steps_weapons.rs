@@ -11,7 +11,7 @@ use echo_server_map::{Field, SetValue};
 use super::steps_players::{self, User, player_input};
 use super::*;
 use crate::engine::balance;
-use crate::engine::gear::Blast;
+use crate::engine::gear::{self, Blast};
 
 /// The most explosions a map's scripts may set numbers for, and the largest number: enough for any level.
 const MOST_BLASTS: usize = 1024;
@@ -154,12 +154,21 @@ fn explode(s: &mut Session, c: &Call) -> Act {
     if s.scripts.silent {
         return Act::Done;
     }
+    let mag = s.scripts.state.magazines.told_of(object);
+    // `gear` sets these off itself, at the same moment: their damage must come once.
+    if mag.is_some_and(|mag| gear::sets_off(mag.item)) {
+        return Act::Done;
+    }
+    let at = match mag {
+        Some(mag) => s.gear.magazine_at(&mag.id),
+        None => Some(s.scripts.state.objects.place(object).at),
+    };
+    let Some(at) = at else { return Act::Done };
     let duds = &mut s.scripts.state.weapons.duds;
     if blast.near_damage <= 0.0 && stun <= 0.0 && duds.len() < 64 && !duds.contains(&(object, part)) {
         duds.push((object, part));
         warn!(script = c.script, object = format_args!("{object:016x}"), "an explosion without a damage goes off and hurts nobody: neither the map file nor a script gave it one, or it heals");
     }
-    let at = s.scripts.state.objects.place(object).at;
     let (messages, hits) = s.gear.script_blast(object, part, at, &blast, stun);
     let Some(anyone) = s.slot_addr.iter().flatten().next().copied() else { return Act::Done };
     for message in messages {
@@ -215,6 +224,11 @@ pub fn after(s: &mut Session) {
     if !s.scripts.state.weapons.loans.is_empty() && s.match_over() {
         give_back(s);
     }
+}
+
+/// The gun a player has chosen.
+pub fn weapon_of(p: &Peer) -> Option<u64> {
+    Some(Kit::of(p.equipment.as_deref()?)?.0[0])
 }
 
 fn piece(ty: u64) -> Option<usize> {
@@ -337,7 +351,7 @@ mod tests {
     fn scripts_hear_which_gear_a_player_changed() {
         let mut s = match_with(&[(0, TEAM_BLUE)]);
         let from = s.slot_addr[0].unwrap();
-        let wear =|s: &mut Session, kit| {
+        let wear = |s: &mut Session, kit| {
             let mut body = vec![0; Kit::LEN];
             Kit(kit).write(&mut body);
             s.on_equipment(from, &body);

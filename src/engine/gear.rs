@@ -870,6 +870,11 @@ pub fn handles(ty: u64) -> bool {
         || PASSED_ON.contains(&ty)
 }
 
+/// The grenades whose blast is done here, whatever a map's scripts do.
+pub fn sets_off(item: [u8; 8]) -> bool {
+    [ITEM_DET, ITEM_STUN, ITEM_DOT, ITEM_DRONE, ITEM_ARC, ITEM_BURST, ITEM_LOC].contains(&item)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum To {
     Sender,
@@ -1848,6 +1853,10 @@ impl Gear {
 
     /// Where ordnance `mag` of `thrower`'s is: its own last report, else the
     /// last position of anything they threw.
+    pub fn magazine_at(&self, mag: &[u8; 8]) -> Option<[f32; 3]> {
+        self.mag_at.get(mag).map(|(at, _)| *at)
+    }
+
     fn where_is(&self, mag: &[u8; 8], thrower: SocketAddr) -> Option<[f32; 3]> {
         self.mag_at.get(mag).map(|(p, _)| *p).or_else(|| self.thrown_at.get(&thrower).copied())
     }
