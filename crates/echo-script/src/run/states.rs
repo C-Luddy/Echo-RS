@@ -178,6 +178,7 @@ impl<H: Host> Frame<'_, H> {
                     self.fire(k, Moment::Enter)
                 }
                 _ => {
+                    let stack = self.shared.stacks.get_mut(k as usize)?;
                     stack.changed_by = None;
                     let script = stack.script as usize;
                     self.show_state(k);

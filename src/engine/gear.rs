@@ -662,7 +662,7 @@ impl Life {
 
 impl Default for Life {
     fn default() -> Self {
-        Self { health: FULL_HEALTH, core: FULL_CORE, hurt: None, dead: false, died_at: None, lost_at: None, regen_at: None, respawned: None, by: u32::MAX }
+        Self { health: FULL_HEALTH, core: FULL_CORE, hurt: None, dead: false, died_at: None, lost_at: None, regen_at: None, hit_at: None, fell_at: None, respawning: false, respawned: None, by: u32::MAX }
     }
 }
 

@@ -95,7 +95,7 @@ fn a_script_runs_stops_and_waits_for_another() {
     ];
     let caller = format!(
         r#"{{"program":1,"name":"caller","starts":[{{"on":"start","step":0}}],"steps":[{}],
-        "vars":[{{"name":"who","type":"actor","start":"0000000000000007"}}],"values":[]}}"#,
+        "vars":[{{"name":"who","type":"actor","hash":"00000000000000a1","start":"0000000000000007"}}],"values":[]}}"#,
         steps.join(","),
     );
     // It says 1 at once and 2 after 0.15 s: later than the first Stop.
@@ -103,7 +103,7 @@ fn a_script_runs_stops_and_waits_for_another() {
     let said_first = r#"{"id":"9","do":"Say","in":{"n":{"i":1}},"next":[1]}"#;
     let called = format!(
         r#"{{"program":1,"name":"called","starts":[],"run":[{{"step":0}}],"steps":[{said_first},{late},{}],
-        "vars":[{{"name":"who","type":"actor"}}],"values":[]}}"#,
+        "vars":[{{"name":"who","type":"actor","hash":"00000000000000a1"}}],"values":[]}}"#,
         say(2),
     );
     let (map, said) = play(&[caller, called], 60);
