@@ -8,7 +8,7 @@ use super::steps_objects::objects::{to_angles, turn};
 use super::steps_objects::{four, numbers, own_if_unset};
 use super::steps_players::{in_seat, player_input, side, team_size};
 use super::*;
-use crate::engine::gear::{Out, ScriptLife, To};
+use crate::engine::gear::{Harm, Out, ScriptLife, To};
 use crate::engine::replay::{Body, decode_body, decode_pose};
 
 const REMOVE_STUN: u64 = symbol("SR15RemoveStun");
@@ -208,7 +208,7 @@ fn deal_damage(s: &mut Session, c: &Call) -> Act {
     change(
         s,
         c,
-        |gear, who| gear.hurt(who, amount, part, at, source.to_le_bytes(), None),
+        |gear, who| gear.hurt(who, amount, Harm::Shot(part), at, source.to_le_bytes(), None),
         |gear, wall| match gear.barrier_life(wall) {
             Some((health, _)) if health > 0.0 => gear.script_barrier_health(wall, health - amount),
             _ => Some(Vec::new()),
@@ -344,21 +344,20 @@ mod tests {
     /// Guards a map with "free for all": shots hurt teammates while its script says so, explosions don't, and only then.
     #[test]
     fn shots_among_teammates() {
-        const SHOT: u32 = 0;
-        const EXPLOSION: u32 = 4;
+        let harms = [Harm::Shot(0), Harm::Shot(2), Harm::Shot(4), Harm::Shot(5), Harm::Blast(4)];
         let (mut s, [first, second], _) = own_map("mpl_more_friendly_fire_test");
         s.gear.teams.insert(first, 0);
         s.gear.teams.insert(second, 0);
         let hits = |s: &mut Session| {
             steps_damage::before(s);
-            [SHOT, EXPLOSION].map(|kind| !s.gear.hurt(second, 1.0, kind, [0.0; 3], [0; 8], Some(first)).is_empty())
+            harms.map(|harm| !s.gear.hurt(second, 1.0, harm, [0.0; 3], [0; 8], Some(first)).is_empty())
         };
-        assert_eq!(hits(&mut s), [false, false]);
+        assert_eq!(hits(&mut s), [false; 5]);
         run(&mut s, "R15NetEnableFriendlyFireNode", r#"{"enable": {"b": true}}"#);
         assert!(!steps_damage::settled(&s));
-        assert_eq!(hits(&mut s), [true, false]);
+        assert_eq!(hits(&mut s), [true, true, true, true, false]);
         run(&mut s, "R15NetEnableFriendlyFireNode", r#"{"enable": {"b": false}}"#);
-        assert_eq!(hits(&mut s), [false, false]);
+        assert_eq!(hits(&mut s), [false; 5]);
     }
 
     /// On a map's own object the game never leaves this step.
@@ -381,7 +380,7 @@ mod tests {
             let got = answers(s, &[q("lasthittime"), q("lastdeathtime"), q("respawning"), ("R15NetDamageableLastHitGunTypeExpression", "output", &who)]);
             (got[0].real() < 0.5, got[1].real() > 0.0, got[2], got[3])
         };
-        s.gear.hurt(second, 1000.0, 0, [0.0; 3], GUN.to_le_bytes(), Some(first));
+        s.gear.hurt(second, 1000.0, Harm::Shot(0), [0.0; 3], GUN.to_le_bytes(), Some(first));
         assert_eq!(ask(&mut s), (true, true, Value::Flag(false), Value::Symbol(GUN)));
         s.gear.script_respawn(second);
         assert_eq!(ask(&mut s), (true, true, Value::Flag(true), Value::Symbol(GUN)));

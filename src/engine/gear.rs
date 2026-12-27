@@ -147,11 +147,18 @@ const MARK_SCOUT: [u8; 8] = [0xe7, 0xda, 0xbe, 0xe8, 0x48, 0x77, 0x82, 0x03];
 /// `GameFireGun` byte 0: the weapon that fired (COMET 0x1e, METEOR 0x2d).
 const GUN_SCOUT: u8 = 0x1e;
 const GUN_ROCKET: u8 = 0x2d;
-/// `DamageableHealthBroadcast` damage kinds (u32 at 20): explosions 4, ordnance 2.
-pub(super) const HURT_EXPLOSION: u32 = 4;
+/// What hurts a player, with the body part the health broadcast names (u32 at 20). The part doesn't tell a shot from a
+/// blast: native's explosions say 4, as a shot in the torso does, and ordnance 2, as one in an arm.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Harm {
+    Shot(u32),
+    Blast(u32),
+}
+
+pub(super) const HURT_EXPLOSION: Harm = Harm::Blast(4);
 /// A shot's body part for the head (`multiplier`'s markers).
 const PART_HEAD: u32 = 5;
-const HURT_ORDNANCE: u32 = 2;
+const HURT_ORDNANCE: Harm = Harm::Blast(2);
 /// DETONATOR damage (native: 65 on a dummy, killed a player at 27).
 const DET_DAMAGE: f32 = 65.0;
 /// Native's reach, to a body part's surface. Its smallest hit on a player is
@@ -2626,13 +2633,16 @@ impl Gear {
         }
     }
 
-    pub(super) fn hurt(&mut self, who: SocketAddr, amount: f32, kind: u32, pos: [f32; 3], cause: [u8; 8], by: Option<SocketAddr>) -> Vec<Out> {
+    pub(super) fn hurt(&mut self, who: SocketAddr, amount: f32, harm: Harm, pos: [f32; 3], cause: [u8; 8], by: Option<SocketAddr>) -> Vec<Out> {
         let dir = self.shot_dir.take().unwrap_or([0.0; 3]);
         // The id is the same for every player; a client's own messages only confirm it.
         let owner = self.bubble_owner.get(&who).copied().unwrap_or(DAMAGEABLE);
         let slot = self.slot_of(&who);
         let killer = by.map_or(slot, |a| self.slot_of(&a));
-        let blast = matches!(kind, HURT_EXPLOSION | HURT_ORDNANCE);
+        let (blast, part) = match harm {
+            Harm::Shot(part) => (false, part),
+            Harm::Blast(part) => (true, part),
+        };
         let team_shot = self.team_shots && !blast && self.teams.get(&who).is_some_and(|t| *t <= 1);
         if !team_shot && !self.may_hurt(by, who) {
             self.tally.entry(who).or_default().dropped_team += 1;
@@ -2650,12 +2660,12 @@ impl Gear {
             self.tally.entry(who).or_default().dropped_spawning += 1;
             return Vec::new();
         }
-        // A shot's damage comes from the shooter's game, which has counted these already.
-        let amount = if blast && !self.changes.is_empty() {
-            let dealt = by.and_then(|a| self.changes.get(&a)).map_or(1.0, |c| c.damage);
-            amount * dealt * (1.0 - self.changes.get(&who).map_or(0.0, |c| c.resistance))
-        } else {
+        // Native's `CalculateTotalDamage`, on the server: for shots, blasts and a script's damage alike.
+        let amount = if self.changes.is_empty() {
             amount
+        } else {
+            let dealt = by.and_then(|a| self.changes.get(&a)).map_or(1.0, |c| c.damage);
+            amount * dealt * (1.0 - self.changes.get(&who).map_or(0.0, |c| c.resistance)).max(0.0)
         };
         let amount = self.after_overcharge(who, amount, now);
         let cheat = self.cheats_death(who, now);
@@ -2678,7 +2688,7 @@ impl Gear {
         let landed = off_shield + off_core;
         let shield_gone = off_shield > 0.0 && life.health <= 0.0;
         let died = life.core <= 0.0;
-        life.hurt = Some((kind, pos, cause, dir));
+        life.hurt = Some((part, pos, cause, dir));
         life.by = killer;
         life.lost_at = Some(now);
         life.hit_at = Some(now);
@@ -2690,8 +2700,7 @@ impl Gear {
             life.died_at = Some(now);
             life.fell_at = Some(now);
             tracing::info!(victim = %who, victim_slot = format_args!("{slot:#x}"), killer = ?by, killer_slot = format_args!("{killer:#x}"), cause = %hex8(cause), "player killed");
-            // Shots pass their body part as the kind (explosions 4, ordnance 2).
-            self.credits.push(Credit::Kill { by: by.filter(|a| *a != who), victim: who, head: kind == PART_HEAD && by.is_some() });
+            self.credits.push(Credit::Kill { by: by.filter(|a| *a != who), victim: who, head: harm == Harm::Shot(PART_HEAD) && by.is_some() });
             // `[id][cause][victim slot][killer slot]` (Gauss match).
             v.push(out(To::All, PLAYER_KILLED, &[owner.as_slice(), &cause, &slot.to_le_bytes(), &killer.to_le_bytes()].concat()));
         }
@@ -3013,7 +3022,7 @@ impl Gear {
                         Some(victim) => {
                             debug!(%from, %victim, amount, part, "shot hit a player");
                             self.shot_dir = Some(f3(d, 8));
-                            v.extend(self.hurt(victim, amount, part as u32, at, arr8(d, 0), Some(from)));
+                            v.extend(self.hurt(victim, amount, Harm::Shot(part as u32), at, arr8(d, 0), Some(from)));
                         }
                         None => debug!(%from, target = %hex8(target), "shot hit a player not in the area"),
                     }
@@ -5743,7 +5752,7 @@ mod tests {
         let (mut g, me, them, t0) = two_in_the_area();
         g.teams.insert(me, 0);
         g.teams.insert(them, 0);
-        let v = g.hurt(them, 60.0, 4, [0.0; 3], [1; 8], None);
+        let v = g.hurt(them, 60.0, HURT_EXPLOSION, [0.0; 3], [1; 8], None);
         assert_eq!(v.len(), 1);
         let from = g.lives[&them].lost_at.expect("hurt").max(t0) + REGEN_DELAY;
         g.on_message(me, HEAL_BUBBLE_ACTIVATE, &unhex("8ec21d00d315993fd1eb3d3fa8a2fdb10000000000000000"), from);
@@ -5767,7 +5776,7 @@ mod tests {
         let (mut g, me, them, t0) = two_in_the_area();
         g.teams.insert(me, 0);
         g.teams.insert(them, 0);
-        g.hurt(them, 100.0, 4, [0.0; 3], [1; 8], None);
+        g.hurt(them, 100.0, HURT_EXPLOSION, [0.0; 3], [1; 8], None);
         let use_it = unhex("8ec21d00d315993fd1eb3d3fa8a2fdb10000000000000000");
         g.on_message(me, HEAL_BUBBLE_ACTIVATE, &use_it, t0);
         g.on_message(them, HEAL_BUBBLE_ACTIVATE, &use_it, t0 + Duration::from_millis(5));
@@ -6483,11 +6492,11 @@ mod tests {
         assert_eq!(split_hit(20.89, 7.0, 84.0), (20.89, 7.0), "native Dyson 113.69: shield 20.89, head hit");
         assert_eq!(split_hit(0.0, 7.0, 4.0), (0.0, 4.0));
         let (mut g, me, them, _) = two_in_the_area();
-        let v = g.hurt(them, 120.0, PART_HEAD, [0.0; 3], [1; 8], Some(me));
+        let v = g.hurt(them, 120.0, Harm::Shot(PART_HEAD), [0.0; 3], [1; 8], Some(me));
         assert!(v.iter().all(|o| o.ty != PLAYER_KILLED), "a charged COMET head hit does not kill");
         let hb = v.iter().find(|o| o.ty == HEALTH_BROADCAST).expect("hurt");
         assert_eq!(&hb.body[12..20], [0f32.to_le_bytes(), 7f32.to_le_bytes()].concat().as_slice());
-        let v = g.hurt(them, 30.0, PART_HEAD, [0.0; 3], [1; 8], Some(me));
+        let v = g.hurt(them, 30.0, Harm::Shot(PART_HEAD), [0.0; 3], [1; 8], Some(me));
         assert!(v.iter().any(|o| o.ty == PLAYER_KILLED), "the next one does");
     }
 
@@ -6656,7 +6665,7 @@ mod tests {
         // broadcast each frame, 112 in 1.5 s.
         let first = g.due(t + Duration::from_millis(11_510));
         let hb = &first.iter().find(|(_, o)| o.ty == HEALTH_BROADCAST).expect("regen").1;
-        assert_eq!(&hb.body[20..24], &(HURT_EXPLOSION + 8).to_le_bytes());
+        assert_eq!(&hb.body[20..24], &12u32.to_le_bytes());
         assert_eq!(&hb.body[28..32], &[0; 4]);
         assert_eq!(&hb.body[56..64], &MARK_ROCKET);
         let mut last = Vec::new();
@@ -6666,7 +6675,7 @@ mod tests {
             if last.iter().any(|(_, o)| o.ty == HEALTH_BROADCAST) {
                 ticks += 1;
             }
-            if last.iter().any(|(_, o)| o.ty == HEALTH_BROADCAST && o.body[20..24] == HURT_EXPLOSION.to_le_bytes()) {
+            if last.iter().any(|(_, o)| o.ty == HEALTH_BROADCAST && o.body[20..24] == 4u32.to_le_bytes()) {
                 break;
             }
         }
@@ -6674,7 +6683,7 @@ mod tests {
         // The end: the hit's own record at full.
         let hb = &last.iter().find(|(_, o)| o.ty == HEALTH_BROADCAST).expect("full").1;
         assert_eq!(&hb.body[12..16], &112f32.to_le_bytes());
-        assert_eq!(&hb.body[20..24], &HURT_EXPLOSION.to_le_bytes());
+        assert_eq!(&hb.body[20..24], &4u32.to_le_bytes());
         assert!(g.due(t + Duration::from_secs(30)).iter().all(|(_, o)| o.ty != HEALTH_BROADCAST), "stops at full");
     }
 
