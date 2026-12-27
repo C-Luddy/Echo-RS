@@ -131,6 +131,7 @@ pub fn steps() -> Vec<HostStep<Session>> {
         HostStep::act("R15FrisbeeSetLightColorNode", &["actor", "component", "arg1", "arg1.x", "arg1.y", "arg1.z"], |_, _| Act::Done),
         HostStep::act("EnableIntegrationNode", &["actor", "enable"], |s, c| {
             switch_object(s, own_if_unset(c, 0), off::INTEGRATION, c.flag(1));
+            s.scripts.state.places.set_integrates(own_if_unset(c, 0), c.flag(1));
             Act::Done
         }),
     ];

@@ -568,9 +568,33 @@ impl State {
         std::mem::take(&mut self.objects.work).saturating_add(std::mem::take(&mut self.zones.work))
     }
 
-    fn put(&mut self, row: usize, place: Place, under_parent: bool) {
+    pub(super) fn put(&mut self, row: usize, place: Place, under_parent: bool) {
         let State { objects, zones, walls_changed, .. } = self;
         objects.put(row, place, under_parent, |row, o| carry(zones, walls_changed, row, o));
+    }
+
+    /// Hangs an object on another where it is now. False: it would hang on itself, or too many on one another.
+    pub(super) fn hang_on(&mut self, row: usize, parent: usize, script: usize) -> bool {
+        let State { objects, zones, walls_changed, .. } = self;
+        objects.hang(row, parent, None, Some(script), |row, o| carry(zones, walls_changed, row, o))
+    }
+
+    /// Gives an object's walls a size of their own, `about` a point of it.
+    pub(super) fn size_walls(&mut self, actor: u64, size: f32, about: V3) {
+        if let Some(row) = self.row(actor)
+            && let Some(o) = self.objects.get_mut(row)
+        {
+            o.walls_size = Some((size, about));
+            note_walls(&mut self.walls_changed, row, o);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn wall_for_tests(&mut self, actor: u64) {
+        let row = self.row_or_new(actor).unwrap();
+        let o = self.objects.get_mut(row).unwrap();
+        o.walls = (0, 1);
+        self.wall_starts = vec![o.world.frames()];
     }
 
     /// The server itself has moved this object.
@@ -934,6 +958,7 @@ pub fn walls_stand(s: &Session) -> bool {
 /// The walls of the match follow the objects that moved or were switched in the last `frames` script frames.
 pub fn after(s: &mut Session, frames: u64) {
     move_on(s, None);
+    steps_places::hold(s);
     if let Some(walls) = &mut s.gear.map_walls {
         walls.settle();
     }
@@ -943,7 +968,7 @@ pub fn after(s: &mut Session, frames: u64) {
     }
     if let Some(walls) = s.gear.map_walls.as_mut().filter(|_| !s.scripts.silent) {
         for o in walls_changed.iter().filter_map(|row| objects.get(usize::from(*row))) {
-            let (out, back) = o.world.frames();
+            let (out, back) = o.walls_place().frames();
             for w in (usize::from(o.walls.0)..).take(usize::from(o.walls.1)) {
                 if let Some((from_start, to_start)) = wall_starts.get(w) {
                     let on = o.off & (off::OBJECT | off::WALLS) == 0;

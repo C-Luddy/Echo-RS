@@ -67,6 +67,36 @@ impl Frame {
     }
 }
 
+/// What kinds of body something is, a bit for each, and which kinds it has nothing to do with. With the highest bit it is
+/// the other way round: it meets only those.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Filter {
+    pub types: u32,
+    pub excluded: u32,
+}
+
+impl Filter {
+    const ONLY: u32 = 1 << 31;
+
+    fn ignores(self, other: Filter) -> bool {
+        let named = self.excluded & other.types & !Self::ONLY != 0;
+        named == (self.excluded & Self::ONLY == 0)
+    }
+
+    /// The two go through each other: either may say so.
+    pub fn passes(self, other: Filter) -> bool {
+        self.ignores(other) || other.ignores(self)
+    }
+}
+
+/// The smallest and largest corner of the box around these points. None: there are none.
+pub fn box_around(points: impl Iterator<Item = V3>) -> Option<(V3, V3)> {
+    points.fold(None, |bounds: Option<(V3, V3)>, p| {
+        let (lo, hi) = bounds.unwrap_or((p, p));
+        Some((std::array::from_fn(|k| lo[k].min(p[k])), std::array::from_fn(|k| hi[k].max(p[k]))))
+    })
+}
+
 /// One body of an object.
 #[derive(Clone)]
 pub struct Door {
@@ -75,6 +105,7 @@ pub struct Door {
     pub on: bool,
     /// The disc and loose objects fly through it.
     objects_pass: bool,
+    filter: Filter,
     walls: Arc<Walls>,
     /// From where the file has it to where it stands now, and back.
     out: Frame,
@@ -112,7 +143,7 @@ impl Door {
         let owner = body.object.as_ref()?;
         let walls = Walls::of_bodies([body].into_iter(), [].into_iter());
         let (lo, hi) = (walls.lo, walls.hi);
-        Some(Door { actor: owner.object.actor, on: owner.on, objects_pass: body.objects_pass, walls: Arc::new(walls), out: Frame::SAME, back: Frame::SAME, lo, hi, drift: None })
+        Some(Door { actor: owner.object.actor, on: owner.on, objects_pass: body.objects_pass, filter: Filter::default(), walls: Arc::new(walls), out: Frame::SAME, back: Frame::SAME, lo, hi, drift: None })
     }
 
     /// Puts it somewhere else: `out` leads there from where the file has it, `back` the other way. With a `back` that
@@ -144,6 +175,11 @@ impl Door {
         self.put(out, back);
         let moved = (before.out != out).then_some(before);
         self.drift = moved.filter(|d| [self.lo, self.hi].iter().all(|p| body::len(d.speed(&back, *p)) < DRIFT_MAX));
+    }
+
+    /// Whether it is in the way of something with this filter, or of a shot (None).
+    fn stops(&self, body: Option<Filter>) -> bool {
+        body.is_none_or(|body| !self.objects_pass && !self.filter.passes(body))
     }
 
     /// Something in the box from `lo` to `hi` may touch it.
@@ -197,6 +233,8 @@ pub struct MapWalls {
     level: Arc<Walls>,
     /// By object: those of one object stand side by side.
     pub doors: Vec<Door>,
+    /// The main disc's.
+    disc: Filter,
 }
 
 impl MapWalls {
@@ -206,7 +244,29 @@ impl MapWalls {
         let mut doors: Vec<Door> = collision.bodies.iter().filter_map(Door::new).collect();
         doors.sort_by_key(|d| d.actor);
         let standing = doors.iter().map(|d| d.walls.triangles()).sum();
-        MapWalls { looks: LOOKS.map(Looks::new), of_scripts: false, had: LOOKS[Who::Scripts as usize], told: false, standing, drifting: false, level, doors }
+        MapWalls { looks: LOOKS.map(Looks::new), of_scripts: false, had: LOOKS[Who::Scripts as usize], told: false, standing, drifting: false, level, doors, disc: Filter::default() }
+    }
+
+    /// What an object's walls, or the main disc, go through from now on.
+    pub fn set_filter(&mut self, actor: u64, is_disc: bool, filter: Filter) {
+        if is_disc {
+            self.disc = filter;
+        }
+        self.look(self.doors.len());
+        self.doors.iter_mut().filter(|d| d.actor == actor).for_each(|d| d.filter = filter);
+    }
+
+    /// The filters are those of the map file. A door they already let the disc through needs no other reason to.
+    pub fn know_who_passes(&mut self) {
+        let disc = self.disc;
+        self.doors.iter_mut().for_each(|d| d.objects_pass &= !d.filter.passes(disc));
+    }
+
+    /// The box around all walls of an object, where they stand now.
+    pub fn box_of(&self, actor: u64) -> Option<(V3, V3)> {
+        let doors = || self.doors.iter().filter(move |d| d.actor == actor);
+        self.look(self.doors.len() + doors().map(|d| d.walls.triangles()).sum::<usize>());
+        box_around(doors().flat_map(|d| d.walls.corners().map(|p| d.out.point(p))))
     }
 
     /// Memory it takes.
@@ -299,7 +359,7 @@ impl MapWalls {
     }
 
     fn surfaces(&self, objects: bool) -> Surfaces<'_> {
-        Surfaces { level: Some(&self.level), doors: &self.doors, drifting: self.drifting, objects, looks: Some(self.looks_of(objects)) }
+        Surfaces { level: Some(&self.level), doors: &self.doors, drifting: self.drifting, objects: objects.then_some(self.disc), looks: Some(self.looks_of(objects)) }
     }
 }
 
@@ -309,8 +369,8 @@ pub struct Surfaces<'a> {
     level: Option<&'a Walls>,
     doors: &'a [Door],
     drifting: bool,
-    /// For the disc and loose objects.
-    objects: bool,
+    /// For the disc and loose objects: what they go through. None: for shots.
+    objects: Option<Filter>,
     /// The count of who searches, on a map from a file.
     looks: Option<&'a Looks>,
 }
@@ -338,6 +398,11 @@ pub fn for_objects(map: Option<&MapWalls>, level: u64) -> Surfaces<'_> {
 }
 
 impl<'a> Surfaces<'a> {
+    /// The same for something else than the main disc.
+    pub fn met_by(self, filter: Filter) -> Self {
+        Surfaces { objects: self.objects.map(|_| filter), ..self }
+    }
+
     /// Every search goes through here: it gets what may still be looked at, and leaves the rest for the next.
     fn search<T>(&self, how: impl FnOnce(&mut u32) -> T) -> T {
         self.work(MOST_LOOKS, how)
@@ -373,12 +438,12 @@ impl<'a> Surfaces<'a> {
     fn doors_near(&self, lo: V3, hi: V3, looks: &mut u32) -> impl Iterator<Item = &'a Door> + use<'a> {
         let objects = self.objects;
         let doors = if take(looks, self.doors.len() as u32) { self.doors } else { &[] };
-        doors.iter().filter(move |d| d.near(lo, hi) && !(objects && d.objects_pass))
+        doors.iter().filter(move |d| d.near(lo, hi) && d.stops(objects))
     }
 
     fn drifters(&self) -> impl Iterator<Item = (&'a Door, &'a Drift)> + use<'a> {
         let (objects, doors) = (self.objects, if self.drifting { self.doors } else { &[] });
-        doors.iter().filter(move |d| d.on && !(objects && d.objects_pass)).filter_map(|d| Some((d, d.drift.as_ref()?)))
+        doors.iter().filter(move |d| d.on && d.stops(objects)).filter_map(|d| Some((d, d.drift.as_ref()?)))
     }
 
     /// How fast the wall goes whose surface something at `p` is `deep` in.

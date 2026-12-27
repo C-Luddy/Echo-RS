@@ -846,6 +846,7 @@ pub(super) mod tests {
                 ("R15NetConfigIntExpression", "output") => "int",
                 (_, "lastgoaldiscspeed" | "distancethrown" | "goaltime") => "real",
                 (_, "lastgoaltype" | "lastpersontoscoreuserid" | "numberofusers") => "int",
+                (_, "pos.x" | "pos.y" | "rot.y" | "center.x" | "width" | "height" | "depth" | "centerofmass.x") => "real",
                 (_, "routput" | "realval" | "out_current.x" | "out_current.y" | "output.x" | "output.z") | ("realexpblend" | "R15NetServerTimeModExpression" | "R15CurrentHealthExpression" | "R15CurrentShieldExpression", _) | (_, "currenthealth" | "currentshield" | "headpos.x" | "headpos.z" | "velocity.y") => "real",
                 (_, "teamid" | "teamslot" | "blueteamcount" | "lastscorepoints" | "ioutput" | "useridx" | "intval" | "size" | "sizem1" | "maxsize") => "int",
                 ("R15NetAlignmentExpression" | "R15NetInt" | "R15NetFriendsExpression", _) | (_, "intvalue") => "int",

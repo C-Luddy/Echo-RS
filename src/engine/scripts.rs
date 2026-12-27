@@ -68,6 +68,7 @@ mod steps_objects;
 mod steps_own;
 mod steps_payload;
 mod steps_physics;
+mod steps_places;
 mod steps_players;
 mod steps_sources;
 mod steps_values;
@@ -110,6 +111,7 @@ pub struct State {
     pub(super) lobby_owner: steps_lobby_owner::State,
     more_players: steps_more_players::State,
     values: steps_values::State,
+    places: steps_places::State,
 }
 
 #[derive(Default)]
@@ -268,6 +270,7 @@ impl Host for Session {
                 steps_lobby_owner::steps(),
                 steps_more_players::steps(),
                 steps_values::steps(),
+                steps_places::steps(),
                 steps_more_match::steps(),
                 steps_core::steps(),
                 steps_actors::steps(),
@@ -368,6 +371,7 @@ impl Session {
                 self.begin_with_host_rules();
                 more_discs::start(self);
                 steps_objects::watch_discs(self);
+                steps_places::start(self);
             }
             Err(problem) => warn!(lobby = %self.info.lobby, "the map's scripts can't start: {}", one_line(&problem)),
         }
