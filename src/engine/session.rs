@@ -3767,9 +3767,16 @@ impl Session {
                 }
             }
             REPLICATED_READY => {
-                if full_sets(self.map.as_deref(), &self.info).is_none() {
+                let Some(sets) = full_sets(self.map.as_deref(), &self.info).map(<[_]>::len) else {
                     warn!(level = format_args!("{:#018x}", self.info.level), "no replicated baseline for this level; client will wait");
-                } else if let Some(p) = self.peers.get_mut(&from) {
+                    return;
+                };
+                if let Some(p) = self.peers.get_mut(&from) {
+                    // Asked again after all sets arrived: the game loaded the level anew and has only the level's own values.
+                    // Again as if lost, so at most one round per half second however often it asks.
+                    if p.rep_sent && p.rep_waiting.is_empty() {
+                        p.rep_waiting = (0..sets as u32).map(|stream| (stream, 0)).collect();
+                    }
                     p.rep_ready = true;
                 }
             }
@@ -11699,6 +11706,29 @@ mod server_mute_tests {
         confirm(&mut s, left[0]);
         assert!(out(&mut s, 1 + 3 * hz / 2).iter().all(|m| m.2 < first[0].2), "all arrived: no more full sets");
         assert!(s.peers[&a].rep_waiting.is_empty());
+    }
+
+    /// Guards against a game that asks for its variables in every frame and confirms each set at once: full sets, the
+    /// biggest messages of the match, must not go out as fast as it asks. One that asks once gets them.
+    #[test]
+    fn asking_for_the_variables_again_and_again_gets_two_rounds_a_second() {
+        let (mut s, a) = arena_with(&[(0, TEAM_BLUE)]);
+        let a = a[0];
+        let hz = frame_hz();
+        let mut sent = Vec::new();
+        for frame in 1..=2 * hz {
+            s.on_message(a, DecodedMessage { size_bytes: 0, type_: REPLICATED_READY, mailbox: 0, data: Vec::new() }, true);
+            (s.frame, s.wire_frame) = (frame, frame);
+            s.peers.get_mut(&a).unwrap().t.queued_mailbox.clear();
+            s.replicate();
+            let p = s.peers.get_mut(&a).unwrap();
+            // Both streams go out only in a round of full sets.
+            if p.t.queued_mailbox.iter().filter(|m| m.0 == REPLICATED_VARS).count() == 2 {
+                sent.push(frame);
+                p.rep_waiting.clear();
+            }
+        }
+        assert_eq!(sent, [1, 1 + hz / 2, 1 + 2 * (hz / 2), 1 + 3 * (hz / 2)]);
     }
 
     #[test]
