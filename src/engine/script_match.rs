@@ -340,6 +340,26 @@ mod tests {
         assert_eq!(s.peers[&puncher].stats.get(Stat::Stuns), 1, "neither himself nor the same punch twice");
     }
 
+    /// Guards the announcer's and the scoreboard's scripts: they wait for the disc to come where a goal gives other points.
+    #[test]
+    fn the_disc_says_when_it_counts_differently() {
+        let mut s = private_match("arena_script_zones");
+        let changed = |s: &mut Session| {
+            let disc = s.map.as_ref().unwrap().disc().unwrap();
+            let told = s.told_to_scripts();
+            let zones: Vec<_> = told.iter().filter(|e| e.name == symbol("delegate_OnPointScoreZoneChanged")).collect();
+            assert!(zones.iter().all(|e| (e.object, e.module) == (disc, symbol("R14Flag"))));
+            zones.len()
+        };
+        let mut stamp = 0;
+        throws(&mut s, 0, 0, 1000, &mut stamp);
+        changed(&mut s);
+        assert_eq!(changed(&mut s), 0, "it stays");
+        throws(&mut s, 0, 34_000, 34_500, &mut stamp);
+        assert_eq!(changed(&mut s), 1, "near one goal, as far from the other as before");
+        assert_eq!(changed(&mut s), 0);
+    }
+
     /// Slot `shooter` has the disc in his hand at `from` (mm along z) and throws it 15 m/s toward `to`, as his game sends it.
     fn throws(s: &mut Session, shooter: u16, from: i32, to: i32, stamp: &mut u32) {
         let addr = s.slot_addr[usize::from(shooter)].unwrap();

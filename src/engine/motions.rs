@@ -35,29 +35,30 @@ struct Motion {
 }
 
 impl Motion {
-    /// Goes on for `seconds`. Where its object is now and how far it turned, if it moved, and whether that was the end.
-    fn go(&mut self, seconds: f64) -> (Option<(V3, f32)>, bool) {
+    /// Goes on for `seconds`. Where its object is now and how far it turned, if it moved, whether that was the end, and
+    /// where it turned round.
+    fn go(&mut self, seconds: f64) -> (Option<(V3, f32)>, bool, Option<Turned>) {
         if self.still_waits > 0.0 {
             self.still_waits = (self.still_waits - seconds).max(0.0);
         } else {
             self.done += if self.back { -seconds } else { seconds } * self.pace;
         }
-        let mut ended = false;
+        let (mut ended, mut turned) = (false, None);
         if self.done > 1.0 {
             match self.repeat {
                 Repeat::Once => (self.done, ended) = (1.0, true),
-                Repeat::BackAndForth => (self.done, self.back) = (1.0, true),
+                Repeat::BackAndForth => (self.done, self.back, turned) = (1.0, true, Some(Turned::AtTheEnd)),
                 Repeat::Again => (self.done, self.still_waits) = (0.0, self.wait),
             }
         } else if self.done < 0.0 {
-            (self.done, self.back, self.still_waits) = (0.0, false, self.wait);
+            (self.done, self.back, self.still_waits, turned) = (0.0, false, self.wait, Some(Turned::AtTheStart));
         }
         if self.done == self.shown && self.turns == 0.0 {
-            return (None, ended);
+            return (None, ended, turned);
         }
         self.shown = self.done;
         let at = std::array::from_fn(|k| self.from[k] + self.way[k] * self.done as f32);
-        (Some((at, self.turns * seconds as f32)), ended)
+        (Some((at, self.turns * seconds as f32)), ended, turned)
     }
 }
 
@@ -77,6 +78,14 @@ pub struct Step {
     /// Where it is now, and how it turned.
     pub went: Option<(V3, objects::Turn)>,
     pub ended: bool,
+    pub turned: Option<Turned>,
+}
+
+/// Where a motion that goes back and forth has just turned round.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Turned {
+    AtTheStart,
+    AtTheEnd,
 }
 
 impl Motions {
@@ -175,13 +184,13 @@ impl Motions {
             if frames == 0 || is_off(m.row.into()) {
                 return true;
             }
-            let (went, ended) = m.go(frames as f64 / hz as f64);
+            let (went, ended, turned) = m.go(frames as f64 / hz as f64);
             if ended {
                 (m.running, m.done, m.shown, m.still_waits) = (false, 0.0, 0.0, 0.0);
             }
-            if went.is_some() || ended {
+            if went.is_some() || ended || turned.is_some() {
                 let went = went.map(|(at, angle)| (at, about(m.axis, angle)));
-                tell(Step { row: m.row.into(), actor: m.actor, part: m.part, went, ended });
+                tell(Step { row: m.row.into(), actor: m.actor, part: m.part, went, ended, turned });
             }
             !ended
         });

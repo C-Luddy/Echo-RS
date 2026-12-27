@@ -311,6 +311,59 @@ mod tests {
         assert_eq!(hands.map(|h| asks(&mut s, 0, [7, 1], h)), [false; 2], "nobody in slot 7, and himself");
     }
 
+    /// Guards maps whose scripts wait for what a player does: they never heard of it. Once for each change, about him and the
+    /// part of him it belongs to.
+    #[test]
+    fn what_a_player_begins_and_stops_is_told() {
+        let (mut s, players, _) = own_map("mpl_begins_test");
+        s.peers.get_mut(&players[1]).unwrap().equipment = Some(Default::default());
+        s.told_to_scripts();
+        let who = s.scripts.deeds[1].map(|(actor, _)| actor);
+        assert_eq!(who, None, "no pose yet");
+        let mut stamp = 0u64;
+        let mut pose = |s: &mut Session, flags: u32, left: u32| {
+            stamp += 1;
+            let mut pose = vec![0; 64];
+            pose[..4].copy_from_slice(&1u32.to_le_bytes());
+            pose[8..16].copy_from_slice(&stamp.to_le_bytes());
+            pose[32..36].copy_from_slice(&(flags << 4).to_le_bytes());
+            pose[36..40].copy_from_slice(&left.to_le_bytes());
+            pose[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
+            s.on_mailbox(players[1], PLAYER_STATE, 1, &pose);
+            let told = s.told_to_scripts();
+            let part = symbol("R14RemotePlayer");
+            assert!(told.iter().all(|e| (e.object, e.module, e.sender) == (player_actor(1, 0), part, Event::NOBODY)), "{told:x?}");
+            told.iter().map(|e| e.name).collect::<Vec<_>>()
+        };
+        let names = |names: &[&str]| names.iter().map(|name| symbol(name)).collect::<Vec<_>>();
+        let nobody = u32::MAX;
+        assert_eq!(pose(&mut s, 0, nobody), [0u64; 0]);
+        let all = 1 << 1 | 1 << 2 | 1 << 5 | 1 << 8 | 1 << 9 | 1 << 10 | 1 << 11 | 1 << 13;
+        let begins = [
+            "delegate_OnBoostStarted",
+            "delegate_OnBrakeStarted",
+            "delegate_OnRightPunchPressed",
+            "delegate_OnLeftPunchPressed",
+            "delegate_OnBlockPressed",
+            "delegate_OnLeftHandAttachedToGeo",
+            "delegate_LeftThrusterOn",
+            "delegate_RightThrusterOn",
+        ];
+        assert_eq!(pose(&mut s, all, nobody), names(&begins));
+        assert_eq!(pose(&mut s, all, nobody), [0u64; 0], "still the same");
+        let ends = names(&["delegate_OnBoostStopped", "delegate_OnLeftHandAttachedToRemotePlayer"]);
+        assert_eq!(pose(&mut s, all & !(1 << 8), 0), ends);
+        assert_eq!(pose(&mut s, all & !(1 << 8 | 1 << 5), 0), [0u64; 0], "a wall doesn't count while he holds somebody");
+        assert_eq!(pose(&mut s, all & !(1 << 8 | 1 << 5), nobody), names(&["delegate_OnLeftHandDetachedFromPlayer"]));
+
+        let stun = [1u32, 0, 1.0f32.to_bits(), 0].map(u32::to_le_bytes).concat();
+        s.note_stun(&stun);
+        s.note_stun(&stun);
+        s.note_stun(&[7, 0, 0, 0]);
+        let told: Vec<_> = s.told_to_scripts().iter().map(|e| (e.name, e.object, e.module)).collect();
+        assert_eq!(told, ["delegate_OnHit", "delegate_OnStun"].map(|name| (symbol(name), player_actor(1, 0), symbol("R14NetPunchable"))));
+    }
+
     /// Guards a map with "free for all": shots hurt teammates while its script says so, explosions don't, and only then.
     #[test]
     fn shots_among_teammates() {

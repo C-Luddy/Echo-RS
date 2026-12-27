@@ -3460,6 +3460,9 @@ impl Session {
             }
             self.fixture_stand_freed(index);
         }
+        if o.ty == STUN {
+            self.note_stun(&o.body);
+        }
         match o.to {
             To::Sender => self.reliable_to(from, o.ty, &o.body),
             To::Others => self.relay_reliable(from, o.ty, &o.body, false),
@@ -3823,6 +3826,7 @@ impl Session {
             }
             STUN if reliable => {
                 self.on_stun(from, d);
+                self.note_stun(d);
                 // `[victim slot u16][gen u16]..`
                 let victim = (d.len() >= 2).then(|| usize::from(u16_at(d, 0)));
                 self.relay_reliable_about(from, ty, d, false, victim);
@@ -12218,7 +12222,9 @@ mod server_mute_tests {
         s.peers.get_mut(&a).unwrap().equipment = Some(Default::default());
         assert!(s.told_to_scripts().is_empty(), "known already");
         s.peers.get_mut(&a).unwrap().team = TEAM_ORANGE;
-        hears(&mut s, "delegate_onlobbymemberteamchanged");
+        let told: Vec<_> = s.told_to_scripts().iter().map(|e| (e.name, e.object, e.sender)).collect();
+        let both = ["delegate_onlobbymemberteamchanged", "delegate_onlobbymemberalignmentchanged"];
+        assert_eq!(told, both.map(|name| (crate::sns::symbol(name), actor, actor)), "in the original's order");
         s.drop_peer(a, None);
         hears(&mut s, "delegate_onlobbymemberleft");
     }

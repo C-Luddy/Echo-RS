@@ -8,6 +8,7 @@ use super::*;
 const JOINED: u64 = symbol("delegate_onlobbymemberjoined");
 const LEFT: u64 = symbol("delegate_onlobbymemberleft");
 const TEAM_CHANGED: u64 = symbol("delegate_onlobbymemberteamchanged");
+const ALIGNMENT_CHANGED: u64 = symbol("delegate_onlobbymemberalignmentchanged");
 const SPAWNED: u64 = symbol("delegate_onlobbymemberspawned");
 const ACTOR_CHANGED: u64 = symbol("delegate_onlobbymemberactorchanged");
 const GRAB: u64 = symbol("delegate_OnNetTouchGrab");
@@ -25,6 +26,9 @@ const PUNCHED: u64 = symbol("nevt_player_punched");
 
 // The parts of an object these events come from.
 const TOUCH: u64 = symbol("R14NetTouchInteract");
+const REMOTE_PLAYER: u64 = symbol("R14RemotePlayer");
+const PUNCHABLE: u64 = symbol("R14NetPunchable");
+const FLAG: u64 = symbol("R14Flag");
 const GLOBAL_VARS: u64 = symbol("global_vars");
 /// The object that has the shared variables.
 const VARS_OBJECT: u64 = symbol("mp_echovr_actor");
@@ -127,12 +131,16 @@ pub fn before(s: &mut Session) {
         }
         if known.team != now.team {
             tell(TEAM_CHANGED);
+            tell(ALIGNMENT_CHANGED);
         }
         // Told again when an assumed one really comes: what they did to him before was lost.
         if now.in_level > known.in_level {
             tell(SPAWNED);
         }
     }
+    s.tell_deeds();
+    s.tell_stuns();
+    s.tell_disc_zone();
 }
 
 impl Session {
@@ -157,7 +165,66 @@ impl Session {
         }
     }
 
-    /// The player is out of his slot when the scripts hear it.
+    /// Compared once a frame: a player's game sends about one pose in each, and can't fill the scripts' events with more.
+    fn tell_deeds(&mut self) {
+        for slot in 0..MAX_SLOTS {
+            let player = self.slot_addr[slot].and_then(|addr| self.peers.get(&addr));
+            let now = player.and_then(|p| {
+                let plays = p.told.is_some_and(|t| t.spawned()) && !matches!(p.team, TEAM_SPECTATOR | TEAM_MODERATOR);
+                let pose = p.tape_pose.as_deref().filter(|_| plays)?;
+                Some((player_actor(slot, p.generation.unwrap_or(p.genidx)), steps_players::Deeds::of(pose)))
+            });
+            let was = std::mem::replace(&mut self.scripts.deeds[slot], now);
+            let Some((actor, does)) = now else { continue };
+            let did = was.filter(|(before, _)| *before == actor).map(|(_, did)| did).unwrap_or_default();
+            did.changes(does, |name| self.tell_scripts(Event { module: REMOTE_PLAYER, ..Event::about(symbol(name), actor) }));
+        }
+    }
+
+    /// `body`: a stun as it goes out to the players, `[victim's user id u32]..`.
+    pub(in crate::engine::session) fn note_stun(&mut self, body: &[u8]) {
+        let Some(victim) = body.first_chunk().map(|id| u32::from_le_bytes(*id)) else { return };
+        if self.scripts.on
+            && let Some(slot) = self.player_slot(self.actor_of(victim))
+        {
+            self.scripts.stunned |= 1 << slot;
+        }
+    }
+
+    /// Each player at most once a frame, however many punches his attackers' games report.
+    fn tell_stuns(&mut self) {
+        let stunned = std::mem::take(&mut self.scripts.stunned);
+        for slot in (0..MAX_SLOTS).filter(|slot| stunned & 1 << slot != 0) {
+            let Some(p) = self.slot_addr[slot].and_then(|addr| self.peers.get(&addr)) else { continue };
+            let actor = player_actor(slot, p.generation.unwrap_or(p.genidx));
+            for name in [symbol("delegate_OnHit"), symbol("delegate_OnStun")] {
+                self.tell_scripts(Event { module: PUNCHABLE, ..Event::about(name, actor) });
+            }
+        }
+    }
+
+    /// The disc came where a goal gives other points (`CR15FlagCS::Update`), one event for each such goal.
+    fn tell_disc_zone(&mut self) {
+        if !self.scripts.on || !self.follows_disc {
+            return;
+        }
+        let Some(disc) = self.map.as_ref().and_then(|m| m.disc()) else { return };
+        let at = self.disc_body().p.map(|m| (m * 1000.0) as i32);
+        let mut zones = std::mem::take(&mut self.scripts.disc_zones);
+        let known = zones.len() == self.arena.goals.len();
+        zones.resize(self.arena.goals.len(), 0);
+        let mut changed = 0;
+        for (zone, goal) in zones.iter_mut().zip(self.arena.goals.iter()) {
+            let now = goal.throw_from(at).zone;
+            changed += usize::from(known && std::mem::replace(zone, now) != now);
+            *zone = now;
+        }
+        self.scripts.disc_zones = zones;
+        for _ in 0..changed {
+            self.tell_scripts(Event { module: FLAG, ..Event::about(symbol("delegate_OnPointScoreZoneChanged"), disc) });
+        }
+    }
+
     /// Only while a match is played, as in the original (`CR15NetGameplay::UpdateTrackingStatsArena`, `Stun`).
     pub(in crate::engine::session) fn tell_noticed(&mut self, what: Noticed, team: u8) {
         if self.script_points && self.script_plays()
@@ -167,6 +234,7 @@ impl Session {
         }
     }
 
+    /// The player is out of his slot when the scripts hear it.
     pub(in crate::engine::session) fn tell_left(&mut self, told: Option<Told>) {
         self.scripts.players_changed = true;
         if let Some(Told { actor, .. }) = told {

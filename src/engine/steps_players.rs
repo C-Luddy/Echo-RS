@@ -177,6 +177,48 @@ fn held_players(pose: &[u8]) -> [u32; 2] {
     })
 }
 
+/// What a player's last pose shows him doing.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub struct Deeds {
+    act: u32,
+    holds: [bool; 2],
+}
+
+impl Deeds {
+    pub fn of(pose: &[u8]) -> Deeds {
+        Deeds { act: pose_flags(pose) & ASKED, holds: held_players(pose).map(|id| id != u32::MAX) }
+    }
+
+    /// The events for what is another now, in the original's order (`CR15RemotePlayerCS::EmitChangedDelegates`).
+    pub fn changes(self, now: Deeds, mut tell: impl FnMut(&'static str)) {
+        let mut flip = |was: bool, is: bool, on: &'static str, off: &'static str| {
+            if was != is {
+                tell(if is { on } else { off });
+            }
+        };
+        let mut switch = |what: u32, on, off| flip(self.act & what != 0, now.act & what != 0, on, off);
+        switch(BOOSTS, "delegate_OnBoostStarted", "delegate_OnBoostStopped");
+        switch(BRAKES, "delegate_OnBrakeStarted", "delegate_OnBrakeStopped");
+        switch(PUNCHES[1], "delegate_OnRightPunchPressed", "delegate_OnRightPunchReleased");
+        switch(PUNCHES[0], "delegate_OnLeftPunchPressed", "delegate_OnLeftPunchReleased");
+        switch(BLOCKS, "delegate_OnBlockPressed", "delegate_OnBlockReleased");
+        flip(self.holds[0], now.holds[0], "delegate_OnLeftHandAttachedToRemotePlayer", "delegate_OnLeftHandDetachedFromPlayer");
+        flip(self.holds[1], now.holds[1], "delegate_OnRightHandAttachedToRemotePlayer", "delegate_OnRightHandDetachedFromPlayer");
+        let walls = [
+            ("delegate_OnLeftHandAttachedToGeo", "delegate_OnLeftHandDetachedFromGeo"),
+            ("delegate_OnRightHandAttachedToGeo", "delegate_OnRightHandDetachedFromGeo"),
+        ];
+        for (hand, (on, off)) in walls.into_iter().enumerate() {
+            if !self.holds[hand] && !now.holds[hand] {
+                flip(self.act & ON_A_WALL[hand] != 0, now.act & ON_A_WALL[hand] != 0, on, off);
+            }
+        }
+        let mut switch = |what: u32, on, off| flip(self.act & what != 0, now.act & what != 0, on, off);
+        switch(THRUSTS[0], "delegate_LeftThrusterOn", "delegate_LeftThrusterOff");
+        switch(THRUSTS[1], "delegate_RightThrusterOn", "delegate_RightThrusterOff");
+    }
+}
+
 /// What a player does, by his object and by his user id.
 macro_rules! deeds {
     ($($output:literal: $does:expr,)*) => {

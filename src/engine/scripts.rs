@@ -126,6 +126,11 @@ pub struct Scripts {
     pub vars: NetVars,
     pub state: State,
     heard: Vec<Event>,
+    /// What the players last did, by slot, and which slots were stunned since the scripts last ran.
+    deeds: [Option<(u64, steps_players::Deeds)>; MAX_SLOTS],
+    stunned: u32,
+    /// The disc's zone for each goal.
+    disc_zones: Vec<usize>,
     /// From players' games, to be handed out a few in each frame.
     said: VecDeque<Event>,
     said_too_much: bool,

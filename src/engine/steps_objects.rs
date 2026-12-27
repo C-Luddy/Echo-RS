@@ -94,6 +94,12 @@ struct Said {
 /// What every ordinary zone says, before its own event.
 const ENTERED: u64 = symbol("delegate_OnEnter");
 const LEFT: u64 = symbol("delegate_OnExit");
+/// A motion came to its end, or turned round.
+const ONE_WAY_END: u64 = symbol("delegate_OneWayEnd");
+const BOUNCE_BEGIN: u64 = symbol("delegate_BounceBegin");
+const BOUNCE_END: u64 = symbol("delegate_BounceEnd");
+const ENABLED: u64 = symbol("delegate_onactorenabled");
+const TELEPORTED: u64 = symbol("delegate_onactorteleported");
 /// What a zone made for players says. Only such an event tells who it was.
 const PLAYER_ENTERED: u64 = symbol("delegate_PlayerEntered");
 const PLAYER_LEFT: u64 = symbol("delegate_PlayerExited");
@@ -898,7 +904,7 @@ pub(super) fn move_on(s: &mut Session, of: Option<u64>) {
     // The map file is checked against this limit; its scripts can hang more on what moves.
     let mut moved = 0;
     // One object's motions may take turns within a frame, so the steps are gone through one after the other.
-    let mut steps = Vec::with_capacity(8);
+    let (mut steps, mut said) = (Vec::with_capacity(8), Vec::new());
     let is_off = |row| objects.get(row).is_none_or(|o| o.off & off::OBJECT != 0);
     motions.go(scripts.frames, frame_hz(), of, is_off, |step| steps.push(step));
     for step in steps {
@@ -910,11 +916,19 @@ pub(super) fn move_on(s: &mut Session, of: Option<u64>) {
             });
         }
         if step.ended {
+            said.push((ONE_WAY_END, step.actor, step.part));
             objects.switch_part(step.actor, step.part, false);
+        }
+        if let Some(turned) = step.turned {
+            let name = if turned == motions::Turned::AtTheEnd { BOUNCE_END } else { BOUNCE_BEGIN };
+            said.push((name, step.actor, step.part));
         }
     }
     if moved > echo_server_map::limits::MOVED_BY_MOTIONS && !std::mem::replace(told_of_motions, true) {
         warn!(lobby = %s.info.lobby, moved, "scripts hung too much on the objects that move: the rest of the map's motions stand still on the server (said once)");
+    }
+    for (name, object, module) in said {
+        s.tell_scripts(Event { name, object, module, sender: Event::NOBODY });
     }
 }
 
@@ -1068,6 +1082,7 @@ fn teleport(s: &mut Session, c: &Call) -> Act {
     }
     if let Some(place) = s.put_object(actor, false, |place| (place.at, place.turn) = (at, turn)) {
         s.flying_teleport(actor, place.at, place.turn);
+        s.tell_scripts(Event::about(TELEPORTED, actor));
     }
     Act::Done
 }
@@ -1157,6 +1172,9 @@ pub(super) fn switch_object(s: &mut Session, actor: u64, reason: u8, on: bool) {
     let after = s.scripts.state.objects.off(actor);
     if (before ^ after) & off::OBJECT != 0 {
         s.flying_switch(actor, on);
+        if on {
+            s.tell_scripts(Event::about(ENABLED, actor));
+        }
     }
     let holds = off::PHYSICS | off::INTEGRATION | if s.is_disc(actor) { off::OBJECT } else { 0 };
     if (before & holds == 0) != (after & holds == 0) {
@@ -1317,7 +1335,7 @@ pub mod tests {
 
     /// The plates' own events since the last look. Before each comes the one that every zone sends.
     fn heard(s: &mut Session) -> Vec<u64> {
-        let events: Vec<_> = s.scripts.heard.drain(..).collect();
+        let events: Vec<_> = s.scripts.heard.drain(..).filter(|e| e.name != ENABLED).collect();
         let of_plates = |object: u64| [BLUE_PLATE, ORANGE_PLATE].contains(&format!("{object:016x}").as_str());
         let like_the_game = |e: &Event| of_plates(e.object) && (e.module, e.sender) == (PART, Event::NOBODY);
         assert!(events.iter().all(like_the_game), "whose zone it is and which part of it, not who came");
@@ -1430,7 +1448,7 @@ pub mod tests {
         assert_eq!((is_on(s, PART), is_on(s, OTHER)), (Value::Flag(true), Value::Flag(false)));
         run(s, "EnableComponentNode", &format!("{}, enable b true", named(OTHER)));
         before(s);
-        let events: Vec<_> = s.scripts.heard.drain(..).map(|e| (e.name, e.module)).collect();
+        let events: Vec<_> = s.scripts.heard.drain(..).filter(|e| e.name != ENABLED).map(|e| (e.name, e.module)).collect();
         assert_eq!((events, is_on(s, OTHER)), (vec![(ENTERED, OTHER), (IN, OTHER)], Value::Flag(true)));
         // The object off and on again keeps what is off of its components.
         run(s, "EnableComponentNode", &format!("{}, enable b false", named(PART)));
@@ -1540,6 +1558,44 @@ pub mod tests {
         s.scripts.silent = true;
         switch(s, false);
         assert!(shut(s, 30.0));
+    }
+
+    /// Guards doors, lifts and boxes on a path whose script waits until they are there: it was never told.
+    #[test]
+    fn a_motion_says_that_it_is_there() {
+        let s = &mut yard(&[]);
+        let door = u64::from_str_radix(DOOR, 16).unwrap();
+        let motion = |part, repeat| echo_server_map::Motion {
+            target: "door".into(),
+            object: echo_server_map::MapObject { actor: door, level: 0, handle: None },
+            part,
+            from: [0.0; 3],
+            to: [1.0, 0.0, 0.0],
+            speed_mps: 1.0,
+            repeat,
+            wait_ms: 0,
+            spin: [0.0; 3],
+            on: true,
+        };
+        let state = &mut s.scripts.state.objects;
+        let row = state.row(door).unwrap();
+        state.motions = Motions::new(&[motion(1, echo_server_map::Repeat::Once), motion(2, echo_server_map::Repeat::BackAndForth)], |_| Some(row));
+        s.scripts.heard.clear();
+        let mut told = |halves: u64| {
+            s.scripts.frames = halves * frame_hz() / 2;
+            move_on(s, None);
+            s.scripts.heard.drain(..).map(|e| (e.name, e.object, e.module)).collect::<Vec<_>>()
+        };
+        assert_eq!(told(1), []);
+        assert_eq!(told(3), [(ONE_WAY_END, door, 1), (BOUNCE_END, door, 2)]);
+        assert_eq!(told(4), []);
+        assert_eq!(told(6), [(BOUNCE_BEGIN, door, 2)]);
+        run(s, "EnableActorNode", &format!("actor s {DOOR}, enable b false"));
+        run(s, "EnableActorNode", &format!("actor s {DOOR}, enable b true"));
+        run(s, "EnableActorNode", &format!("actor s {DOOR}, enable b true"));
+        run(s, "TeleportNode", &format!("actor s {DOOR}, mode i 2, position v [0;3;0]"));
+        let told: Vec<_> = s.scripts.heard.drain(..).map(|e| (e.name, e.object, e.module)).collect();
+        assert_eq!(told, [(ENABLED, door, Event::NOBODY), (TELEPORTED, door, Event::NOBODY)], "on once, then somewhere else");
     }
 
     /// Guards the server's frame: scripts can hang more on moving objects than a map file may, and then some stand still.
