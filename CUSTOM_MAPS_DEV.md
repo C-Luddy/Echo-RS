@@ -48,11 +48,7 @@ Nothing here is made for one map or one mode. The arena, combat and lobby files 
 
 ### Changes that don't need a map file
 - Matches on levels that aren't the game's own give no wins, statistics or XP, unless `--custom-map-rewards` is set.
-- **Memory:** every player who ever logged in kept about 27 KB in memory. Now it is under 0.4 KB for a new player. The account files stay as they were.
-- A player who left is forgotten in the list of platform ids after two minutes.
-- An account file that can't be read is kept as `<name>.json.unreadable`. Before, the player's next login wrote a new account over it.
-- Two changes of one account at the same instant are saved in the right order.
-- On Windows the server opens its UDP game ports for itself alone.
+- An own goal tells the speed and distance of its throw, and gives the points of the place it came from.
 
 How often and how the server sends its messages is `beta`'s (v0.9.2), for custom maps too: a variable goes out when it changes and again until the player has confirmed it.
 So is the size of teams: four at most in a public arena (v0.9.0). A map's `team_size` can only make it smaller.

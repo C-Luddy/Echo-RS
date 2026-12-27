@@ -133,6 +133,7 @@ fn bodies(b: &[u8]) -> Vec<Vec<Tri>> {
     }
     out
 }
+
 fn key(p: [f32; 3]) -> (i32, i32, i32) {
     ((p[0] / CELL).floor() as i32, (p[1] / CELL).floor() as i32, (p[2] / CELL).floor() as i32)
 }

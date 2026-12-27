@@ -13,7 +13,6 @@ mod account;
 mod decap;
 mod engine;
 mod lobby;
-mod packed;
 mod pool;
 mod probe;
 mod services;

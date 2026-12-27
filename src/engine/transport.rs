@@ -612,8 +612,7 @@ impl Transport {
     }
 
     pub fn queue_reliable(&mut self, ty: u64, data: &[u8]) {
-        if let Some(now) = super::script_gate::running()
-        {
+        if let Some(now) = super::script_gate::running() {
             if !self.from_scripts.takes(now, ty, data, self.queued_reliable.len()) {
                 return;
             }

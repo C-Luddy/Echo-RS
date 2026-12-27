@@ -271,8 +271,6 @@ fn bind_udp(addr: SocketAddr) -> std::io::Result<tokio::net::UdpSocket> {
         if dual {
             s.set_only_v6(false)?;
         }
-        #[cfg(windows)]
-        set_exclusive(&s)?;
         s.set_nonblocking(true)?;
         s.bind(&at.into())?;
         tokio::net::UdpSocket::from_std(s.into())
@@ -286,18 +284,6 @@ fn bind_udp(addr: SocketAddr) -> std::io::Result<tokio::net::UdpSocket> {
         }
     }
     open(Domain::for_address(addr), addr, false)
-}
-
-/// Windows lets another program open the same port on one address (127.0.0.1)
-/// and hands it all our packets, with no error here. An exclusive port is refused to it.
-#[cfg(windows)]
-fn set_exclusive(socket: &socket2::Socket) -> std::io::Result<()> {
-    use std::os::windows::io::AsRawSocket;
-    use windows_sys::Win32::Networking::WinSock::{SO_EXCLUSIVEADDRUSE, SOCKET, SOL_SOCKET, setsockopt};
-    let on: i32 = 1;
-    // SAFETY: valid socket handle, 4-byte option value.
-    let rc = unsafe { setsockopt(socket.as_raw_socket() as SOCKET, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (&on as *const i32).cast(), 4) };
-    if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
 }
 
 /// Windows turns an ICMP "port unreachable" (a player whose client already
@@ -330,20 +316,3 @@ fn disable_udp_connreset(socket: &tokio::net::UdpSocket) {
 
 #[cfg(not(windows))]
 fn disable_udp_connreset(_socket: &tokio::net::UdpSocket) {}
-
-#[cfg(all(test, windows))]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn no_other_program_can_open_our_game_port() {
-        let ours = bind_udp("0.0.0.0:0".parse().unwrap()).unwrap();
-        let port = ours.local_addr().unwrap().port();
-        assert!(std::net::UdpSocket::bind(("127.0.0.1", port)).is_err(), "it would take our packets");
-        assert!(bind_udp(SocketAddr::from(([0, 0, 0, 0], port))).is_err(), "a second server takes the next port");
-        std::net::UdpSocket::bind("127.0.0.1:0").unwrap().send_to(b"hi", ("127.0.0.1", port)).unwrap();
-        let mut buf = [0; 8];
-        let heard = tokio::time::timeout(Duration::from_secs(5), ours.recv_from(&mut buf)).await;
-        assert_eq!(heard.expect("still heard").unwrap().0, 2);
-    }
-}
