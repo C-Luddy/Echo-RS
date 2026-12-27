@@ -303,13 +303,38 @@ impl Zones {
         if let Some(position) = position {
             zone.form = position.at(&place);
         }
-        if !zone.roams {
-            zone.roams = true;
-            for slices in [(zone.players, &mut self.for_players), (zone.discs, &mut self.for_discs)].into_iter().filter_map(|(noticed, s)| noticed.then_some(s)) {
-                slices.roaming.push(z as u16);
+        self.roam(z);
+    }
+
+    /// Zone `z` has changed its place or size: the slices don't know it any more.
+    fn roam(&mut self, z: usize) {
+        self.changed = true;
+        let Some(zone) = self.zones.get_mut(z).filter(|zone| !zone.roams) else { return };
+        zone.roams = true;
+        for slices in [(zone.players, &mut self.for_players), (zone.discs, &mut self.for_discs)].into_iter().filter_map(|(noticed, s)| noticed.then_some(s)) {
+            slices.roaming.push(z as u16);
+        }
+    }
+
+    /// Gives the balls among these zones another radius: those of the component `which` picks that say one of `events`.
+    pub fn set_radius(&mut self, zones: Range<usize>, which: impl Fn(u64) -> bool, events: [u64; 2], to: f32) {
+        self.work = self.work.saturating_add(zones.len() as u32);
+        for z in zones {
+            let Some(zone) = self.zones.get_mut(z) else { return };
+            let says = |w: &Whole| [w.enter, w.leave].iter().flatten().any(|e| events.contains(e));
+            if !self.whole.get(usize::from(zone.whole)).is_some_and(|w| which(w.component) && says(w)) {
+                continue;
+            }
+            let mut is_ball = false;
+            for form in zone.positions.iter_mut().chain([&mut zone.form]) {
+                if let Form::Ball { radius, .. } = form {
+                    (*radius, is_ball) = (to, true);
+                }
+            }
+            if is_ball {
+                self.roam(z);
             }
         }
-        self.changed = true;
     }
 
     /// Whether `p` is in zone `z` now.

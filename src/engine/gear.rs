@@ -60,6 +60,8 @@ pub const ABILITY_ACTIVATE: u64 = h("SR15NetAbilityActivate");
 pub const ABILITY_COOLDOWN: u64 = h("SR15NetAbilityCooldown");
 pub const HEAL_BUBBLE_PARAMS: u64 = h("SR15NetHealBubbleParamUpdate");
 pub const HEAL_BUBBLE_ACTIVATE: u64 = h("SR15NetGameActivateHealBubbleMsg");
+pub const PROPERTY_MODIFIERS_ADD: u64 = h("SR15NetPropertyModifiersAdd");
+pub const SENSOR_TRIGGERED: u64 = h("SR15NetGameplaySensorTriggered");
 pub const SPAWN_MAGAZINE: u64 = h("SR15NetGameSpawnMagazine");
 pub const MAGAZINE_STATE: u64 = h("SR15NetGameSetMagazineState");
 pub const DESTROY_MAGAZINE: u64 = h("SR15NetGameDestroyMagazine");
@@ -146,7 +148,7 @@ const MARK_SCOUT: [u8; 8] = [0xe7, 0xda, 0xbe, 0xe8, 0x48, 0x77, 0x82, 0x03];
 const GUN_SCOUT: u8 = 0x1e;
 const GUN_ROCKET: u8 = 0x2d;
 /// `DamageableHealthBroadcast` damage kinds (u32 at 20): explosions 4, ordnance 2.
-const HURT_EXPLOSION: u32 = 4;
+pub(super) const HURT_EXPLOSION: u32 = 4;
 /// A shot's body part for the head (`multiplier`'s markers).
 const PART_HEAD: u32 = 5;
 const HURT_ORDNANCE: u32 = 2;
@@ -995,7 +997,27 @@ const MOST_TOLD: usize = 256;
 /// of them get through the scripts' gate.
 const SCRIPT_TURNS_A_SECOND: u16 = 128;
 
+/// What a map's scripts changed about a player.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Changes {
+    /// Factor for the damage he does.
+    pub damage: f32,
+    /// The share of the damage to him that is taken off.
+    pub resistance: f32,
+    /// Factor for his healing.
+    pub heal: f32,
+    /// As `immune` names it.
+    pub immune: [Option<&'static str>; 5],
+}
+
+impl Default for Changes {
+    fn default() -> Changes {
+        Changes { damage: 1.0, resistance: 0.0, heal: 1.0, immune: [None; 5] }
+    }
+}
+
 pub struct Gear {
+    pub changes: HashMap<SocketAddr, Changes>,
     /// Damage and kills since the session last took them (match stats).
     pub credits: Vec<Credit>,
     /// For a map's scripts, since they last ran.
@@ -1214,6 +1236,7 @@ impl Gear {
             drone_rays: HashMap::new(),
             drains: Vec::new(),
             matrices: Vec::new(),
+            changes: HashMap::new(),
             oc_heals: Vec::new(),
             oc_linked: HashMap::new(),
             mines: Vec::new(),
@@ -1567,6 +1590,9 @@ impl Gear {
     /// (shots), `exp_imm` (explosions, ordnance), `stun_imm`; and
     /// `disable_objectives` keeps its user off the objective.
     pub fn immune(&self, who: &SocketAddr, what: &str) -> bool {
+        if self.changes.get(who).is_some_and(|c| c.immune.contains(&Some(what))) {
+            return true;
+        }
         if !self.phased(who) {
             return false;
         }
@@ -1647,7 +1673,23 @@ impl Gear {
         self.bodies.get(&who).is_some_and(|(_, p)| in_brawler_room(*p))
     }
 
-    /// The player's last body position, if known.
+    /// The space every message of the level's own objects begins with.
+    pub fn space(&self) -> [u8; 8] {
+        self.space
+    }
+
+    /// How messages name a player's body.
+    pub fn net_id(&self, who: &SocketAddr) -> [u8; 8] {
+        self.id_of(who, self.slot_of(who) as u16)
+    }
+
+    #[cfg(test)]
+    pub fn put_body(&mut self, who: SocketAddr, at: [f32; 3]) {
+        let slot = self.slot_of(&who) as u16;
+        self.bodies.insert(who, (slot, at));
+        self.inside.push(who);
+    }
+
     pub fn body_pos(&self, who: SocketAddr) -> Option<[f32; 3]> {
         self.bodies.get(&who).map(|(_, p)| *p)
     }
@@ -1762,6 +1804,7 @@ impl Gear {
         self.held.remove(&who);
         self.drains.retain(|d| d.who != who);
         self.matrices.retain(|m| m.who != who);
+        self.changes.remove(&who);
         self.oc_heals.retain(|h| h.who != who);
         self.oc_linked.retain(|t, u| *t != who && *u != who);
         self.mines.retain(|m| m.thrower != who);
@@ -2595,6 +2638,13 @@ impl Gear {
             self.tally.entry(who).or_default().dropped_spawning += 1;
             return Vec::new();
         }
+        // A shot's damage comes from the shooter's game, which has counted these already.
+        let amount = if blast && !self.changes.is_empty() {
+            let dealt = by.and_then(|a| self.changes.get(&a)).map_or(1.0, |c| c.damage);
+            amount * dealt * (1.0 - self.changes.get(&who).map_or(0.0, |c| c.resistance))
+        } else {
+            amount
+        };
         let amount = self.after_overcharge(who, amount, now);
         let cheat = self.cheats_death(who, now);
         let life = self.lives.entry(who).or_default();
@@ -3314,6 +3364,7 @@ impl Gear {
         if life.dead || life.full() {
             return None;
         }
+        let amount = amount * self.changes.get(&who).map_or(1.0, |c| c.heal);
         // The health under the shield comes back first, then the shield.
         let to_core = amount.min(FULL_CORE - life.core).max(0.0);
         let to_shield = (amount - to_core).min(FULL_HEALTH - life.health).max(0.0);
@@ -3937,7 +3988,7 @@ impl Gear {
                 continue;
             }
             let frames = if life.regen_at.is_some() { (now.saturating_duration_since(since).as_secs_f64() / dt.as_secs_f64()).round().max(1.0) as u32 } else { 1 };
-            let gain = REGEN_PER_SEC * dt.as_secs_f32() * frames as f32;
+            let gain = REGEN_PER_SEC * dt.as_secs_f32() * frames as f32 * self.changes.get(who).map_or(1.0, |c| c.heal);
             // Native: the health under the shield fills alongside the shield.
             life.core = (life.core + gain).min(FULL_CORE);
             life.health = (life.health + gain).min(FULL_HEALTH);

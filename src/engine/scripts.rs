@@ -61,6 +61,9 @@ mod steps_more_players;
 mod steps_capture;
 mod steps_core;
 pub(super) mod steps_damage;
+mod steps_heal;
+mod steps_modifiers;
+mod steps_sensors;
 mod steps_elsewhere;
 mod steps_expr;
 mod steps_objective;
@@ -107,6 +110,9 @@ pub struct State {
     discs: more_discs::State,
     combat: combat_script::State,
     capture: steps_capture::State,
+    heal: steps_heal::State,
+    modifiers: steps_modifiers::State,
+    sensors: steps_sensors::State,
     payload: steps_payload::State,
     pub(super) lobby_owner: steps_lobby_owner::State,
     more_players: steps_more_players::State,
@@ -266,6 +272,9 @@ impl Host for Session {
                 steps_weapons::steps(),
                 steps_objective::steps(),
                 steps_capture::steps(),
+                steps_heal::steps(),
+                steps_modifiers::steps(),
+                steps_sensors::steps(),
                 steps_payload::steps(),
                 steps_lobby_owner::steps(),
                 steps_more_players::steps(),
@@ -353,6 +362,7 @@ impl Session {
             bits: steps_bits::State::of_file(file.map()),
             lists: steps_lists::State::of_file(file.map()),
             expr: steps_expr::State::of_file(file.map()),
+            sensors: steps_sensors::State::of_file(&file.map().scripts.values),
             ..State::default()
         };
         let map = Map::new(rows, seed, Limits::default()).map_err(|p| p.text);
@@ -541,6 +551,9 @@ impl Session {
         steps_weapons::before(self);
         steps_objective::before(self);
         steps_capture::before(self);
+        steps_modifiers::before(self);
+        steps_heal::before(self);
+        steps_sensors::before(self);
         steps_payload::before(self);
         let work = self.extra_work();
         map.charge(work, || self.scripts.state.objects.objects.who_hung_most());
@@ -617,6 +630,9 @@ impl Session {
             && steps_players::settled(self)
             && steps_physics::settled(self)
             && steps_weapons::settled(self)
+            && steps_modifiers::settled(self)
+            && steps_heal::settled(self)
+            && steps_sensors::settled(self)
             && steps_lobby_owner::settled(self)
             && steps_objects::walls_stand(self)
     }

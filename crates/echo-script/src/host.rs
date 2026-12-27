@@ -85,6 +85,8 @@ pub enum Act {
     Done,
     /// Go on by this exit.
     Exit(u8),
+    /// Go on by exit 0 with this number in the script's own variable of that name hash, if it has one.
+    Set(u64, i32),
     /// Not finished: ask again next frame.
     Wait,
     /// One of the server's own limits is reached and the step was dropped. Goes on by exit 0. No fault: ordinary scripts

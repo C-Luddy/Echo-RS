@@ -44,6 +44,21 @@ pub enum Field {
     CentreOfMass,
     BoxLow,
     BoxHigh,
+    BubbleHeal,
+    BubbleDuration,
+    BubbleRadius,
+    BubbleOwnFactor,
+    SensorStays,
+    SensorNear,
+    SensorFar,
+    SensorGrows,
+    SocketLinked,
+    SocketFreed,
+    PlugLinked,
+    PlugFreed,
+    NetSocket,
+    NetPlug,
+    Output,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -68,7 +83,7 @@ impl Holds {
 }
 
 /// The component's type as scripts name it, its field's name in the game, and what that holds.
-const FIELDS: [(Field, &str, &str, Holds); 32] = [
+const FIELDS: &[(Field, &str, &str, Holds)] = &[
     (Field::BlastNear, "R14NetExplosion", "neardamageradius", Holds::Real),
     (Field::BlastFar, "R14NetExplosion", "fardamageradius", Holds::Real),
     (Field::BlastNearDamage, "R14NetExplosion", "neardamage", Holds::Real),
@@ -101,6 +116,21 @@ const FIELDS: [(Field, &str, &str, Holds); 32] = [
     (Field::CentreOfMass, "ncaPhysics", "centerofmass", Holds::Vector),
     (Field::BoxLow, "ncaPhysics", "boxlow", Holds::Vector),
     (Field::BoxHigh, "ncaPhysics", "boxhigh", Holds::Vector),
+    (Field::BubbleHeal, "R14NetHealBubble", "healamount", Holds::Real),
+    (Field::BubbleDuration, "R14NetHealBubble", "duration", Holds::Real),
+    (Field::BubbleRadius, "R14NetHealBubble", "radius", Holds::Real),
+    (Field::BubbleOwnFactor, "R14NetHealBubble", "selfhealmultiplier", Holds::Real),
+    (Field::SensorStays, "R14NetSensor", "persistent", Holds::Int),
+    (Field::SensorNear, "R14NetSensor", "minradius", Holds::Real),
+    (Field::SensorFar, "R14NetSensor", "maxradius", Holds::Real),
+    (Field::SensorGrows, "R14NetSensor", "growthduration", Holds::Real),
+    (Field::SocketLinked, "R14Socket", "linkevent", Holds::Symbol),
+    (Field::SocketFreed, "R14Socket", "unlinkevent", Holds::Symbol),
+    (Field::PlugLinked, "R14SocketPlug", "linkevent", Holds::Symbol),
+    (Field::PlugFreed, "R14SocketPlug", "unlinkevent", Holds::Symbol),
+    (Field::NetSocket, "R14NetSocket", "linkevent", Holds::Symbol),
+    (Field::NetPlug, "R14NetSocketPlug", "linkevent", Holds::Symbol),
+    (Field::Output, "output", "value", Holds::Real),
 ];
 
 #[derive(Debug, Default)]
@@ -123,6 +153,11 @@ impl Values {
         self.list(object, component, field).first()
     }
 
+    /// Whether the object has a component of the kind this field belongs to, with or without a value.
+    pub fn has(&self, object: u64, field: Field) -> bool {
+        self.first.contains_key(&(object, field))
+    }
+
     /// Every object's value of this field, and the object.
     pub fn all(&self, field: Field) -> impl Iterator<Item = (u64, &[SetValue])> {
         self.held.iter().filter(move |(key, _)| key.2 == field).map(|(key, values)| (key.0, &**values))
@@ -131,6 +166,9 @@ impl Values {
     /// Every component with this field: its object, its own name and the value.
     pub fn parts(&self, field: Field) -> impl Iterator<Item = (u64, u64, &SetValue)> {
         self.held.iter().filter(move |(key, _)| key.2 == field).filter_map(|(key, values)| Some((key.0, key.1, values.first()?)))
+    /// The same with the component's own name in between.
+    pub fn parts(&self, field: Field) -> impl Iterator<Item = (u64, u64, &[SetValue])> {
+        self.held.iter().filter(move |(key, _)| key.2 == field).map(|(key, values)| (key.0, key.1, &**values))
     }
 
     fn put(&mut self, object: u64, component: u64, field: Field, values: Vec<SetValue>) {

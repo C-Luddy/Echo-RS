@@ -1522,6 +1522,12 @@ impl<H: Host> Frame<'_, H> {
                 match result {
                     Act::Done => exit(0),
                     Act::Exit(k) => exit(usize::from(k)),
+                    Act::Set(name, number) => {
+                        if let Some(k) = self.program.variables.iter().position(|v| v.hash == name && name != 0) {
+                            self.script.assign(k, Value::Int(number), Text::EMPTY);
+                        }
+                        exit(0)
+                    }
                     Act::Wait => self.sleep(0),
                     dropped @ (Act::Dropped | Act::NotSent) => {
                         if !std::mem::replace(&mut self.script.told_dropped, true) {
