@@ -3311,8 +3311,9 @@ impl Gear {
 
     /// NEUTRONs whose charge is up: every enemy within `radius` of where the
     /// wall was placed (to the body's line) is stunned, as a STUN FIELD stuns,
-    /// its owner too, and a training dummy (native Combustion 2026-11-16: a war
-    /// room's, 0.7 m from the wall with its user 4 m away by then).
+    /// and a training dummy (native Combustion 2026-11-16: a war room's, 0.7 m
+    /// from the wall with its user 4 m away by then). Never its user: it is
+    /// EchoCombat's own tac mod, not the game's STUN FIELD (the host's word).
     fn neutron_blasts(&mut self, now: Instant, ready: &mut Vec<(SocketAddr, Out)>) {
         if self.neutrons.is_empty() {
             return;
@@ -3330,7 +3331,7 @@ impl Gear {
             let hits: Vec<Hit> = self
                 .victims_reach(at, radius, Some(n.thrower), false, 0.0, Aim::Any)
                 .into_iter()
-                .filter(|h| h.3.is_none_or(|a| self.alive(a) && !self.immune(&a, "stun_imm")))
+                .filter(|h| h.3.is_none_or(|a| a != n.thrower && self.alive(a) && !self.immune(&a, "stun_imm")))
                 .collect();
             debug!(thrower = %n.thrower, ?at, stunned = hits.len(), "NEUTRON went off");
             if hits.is_empty() {
@@ -3339,7 +3340,7 @@ impl Gear {
             for h in hits {
                 ready.push((n.thrower, out(To::All, EXPLOSION_PLAYER_DAMAGE, &player_damage(&space, EX_STUN, h.1, h.0, n.actor))));
                 if let Some(o) = self.stun_out(&space, &h, point_setting("stun_duration", 1.25), n.thrower, now) {
-                    if h.3.is_some_and(|a| a != n.thrower) {
+                    if h.3.is_some() {
                         self.credits.push(Credit::Stun { by: n.thrower });
                     }
                     ready.push((n.thrower, o));
@@ -6015,9 +6016,12 @@ mod tests {
         let stuns = |v: &[(SocketAddr, Out)]| v.iter().filter(|(_, o)| o.ty == STUN_PLAYER_MSG).count();
         assert_eq!(stuns(&g.due(t0 + Duration::from_secs(1))), 0, "still charging");
         let v = g.due(t0 + Duration::from_millis(1300));
-        assert_eq!(stuns(&v), 2, "the enemy, and its user standing in it");
+        assert_eq!(stuns(&v), 1, "the enemy, not its user standing in it");
+        let hit: Vec<&[u8]> = v.iter().filter(|(_, o)| o.ty == EXPLOSION_PLAYER_DAMAGE).map(|(_, o)| &o.body[32..40]).collect();
+        assert!(hit.contains(&player_id(1, 0).as_slice()), "{hit:02x?}");
+        assert!(hit.iter().all(|h| *h == player_id(1, 0) || *h == NO_PLAYER), "the enemy and a dummy, not its user: {hit:02x?}");
         assert!(v.iter().any(|(_, o)| o.ty == EXPLOSION_PLAYER_DAMAGE && o.body[8..16] == EX_STUN));
-        assert_eq!(g.credits, vec![Credit::Stun { by: me }], "none for its user's own");
+        assert_eq!(g.credits, vec![Credit::Stun { by: me }]);
         assert!(g.neutrons.is_empty());
         // It goes off where it was placed, wherever its user is by then.
         let far = |x: f32| {

@@ -3,6 +3,12 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.9.4 (2026-12-27)
+
+### Fixed
+- CIRCUIT BREAKER no longer stuns the player who used it. 0.9.1 made it do so by
+  mistake; it stuns enemies and training dummies only.
+
 ## 0.9.3 (2026-12-27)
 
 ### Fixed

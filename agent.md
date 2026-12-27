@@ -1062,7 +1062,8 @@ Everything below is read from echovr.exe (EchoDecomp) or the recordings, not cho
   ARC MINE 0x550 stun, nearest only, players only, chain; the chain explosion on every player's body 0x15d0, own team's
   nearest, 4 m, 1.25 s later; INSTANT REPAIR 0x3380. Nobody already stunned or down is stunned.
   NEUTRON / CIRCUIT BREAKER is the wall's own copy of the STUN FIELD explosion (EchoCombat `fix_point.py`): centred on the
-  wall as placed, owner and dummies too (netrec-combustion-20261116-server 274.526, the only one recorded).
+  wall as placed, dummies too (netrec-combustion-20261116-server 274.526, the only one recorded). It must NEVER stun its
+  user (host, 2026-12-27): it is EchoCombat's own item, the STUN FIELD's owner flag is not for it.
   Ours differs once, on the host's wish: dummies set ARC MINEs off and are stunned by them.
 - **`GameFireGun` byte 0** = 15 x weapon + the shooter's slot (assault 0, blaster 1, COMET 2, METEOR 3, magnum 4, SMG 5,
   chain 6, rifle 7). Comparing it with slot 0's value made every other slot's COMET a METEOR.
