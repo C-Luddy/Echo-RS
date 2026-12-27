@@ -485,8 +485,8 @@ mod tests {
         let mut s = playing();
         s.told_to_scripts();
         let addr = s.slot_addr[0].unwrap();
-        s.gear.hurt(addr, 1_000.0, 0, [0.0; 3], [0; 8], None);
-        s.gear.hurt(addr, 1_000.0, 0, [0.0; 3], [0; 8], None);
+        s.gear.hurt(addr, 1_000.0, crate::engine::gear::Harm::Shot(0), [0.0; 3], [0; 8], None);
+        s.gear.hurt(addr, 1_000.0, crate::engine::gear::Harm::Shot(0), [0.0; 3], [0; 8], None);
         s.gear.on_message(addr, PLAYER_RESPAWN, &[0; 16], Instant::now());
         s.gear.due(Instant::now() + Duration::from_secs(60));
         assert!(s.goal_takes(1, [0; 3]));

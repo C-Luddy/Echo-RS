@@ -1943,8 +1943,9 @@ pub mod tests {
         close(ask(s, "rotation", "RotationFromAngleAxisExpression", "rotation", "angle r 90, axis v [0;2;0]"), &[0.0, half, 0.0, half]);
         close(ask(s, "rotation", "BuildRotationExpression", "rotation", "forward v [1;0;0], up v [0;1;0]"), &[0.0, half, 0.0, half]);
         close(ask(s, "real3", "RotationToEulerExpression", "euler", "rotation v [0;0.70710678;0;0.70710678]"), &[0.0, 90.0, 0.0]);
-        close(ask(s, "real3", "ForwardToEulerOrientationExpression", "output", "forward v [1;0;0]"), &[0.0, 90.0, 0.0]);
-        close(ask(s, "real3", "ForwardToEulerOrientationExpression", "output", "forward v [0;0;1]"), &[0.0, 180.0, 0.0]);
+        close(ask(s, "real3", "ForwardToEulerOrientationExpression", "output", "forward v [1;0;0]"), &[90f32.to_radians(), 0.0, 0.0]);
+        close(ask(s, "real3", "ForwardToEulerOrientationExpression", "output", "forward v [0;1;1]"), &[0.0, -45f32.to_radians(), 0.0]);
+        close(ask(s, "real3", "ForwardToEulerOrientationExpression", "output", "forward v [0;0;1]"), &[180f32.to_radians(), 0.0, 0.0]);
         let (step, turned) = ("in v [0;0;0;1], target v [0;0.70710678;0;0.70710678], step r 30", 15f32.to_radians());
         close(ask(s, "rotation", "RotationStepToTargetExpression", "result", step), &[0.0, turned.sin(), 0.0, turned.cos()]);
     }

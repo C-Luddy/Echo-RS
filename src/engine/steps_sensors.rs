@@ -233,6 +233,7 @@ mod tests {
             row(OBJECT, "R14NetSensor", "eye", fields),
             row(OBJECT, "R15Team", "side", json!({"teammembership": {"i": 1}})),
         ]));
+        s.scripts.map = None;
         for (slot, x) in [(0, 1.0), (1, 6.0)] {
             let who = s.slot_addr[slot].unwrap();
             s.gear.put_body(who, [x, 0.0, 0.0]);
@@ -271,6 +272,7 @@ mod tests {
             row(OBJECT, "R14Socket", "socket", json!({"unlinkevent": {"s": format!("{done:016x}")}})),
             row(OTHER, "R14SocketPlug", "plug", json!({"linkevent": {"s": format!("{done:016x}")}})),
         ]));
+        s.scripts.map = None;
         let step = |on: bool| format!(r#"{{"socketactor": {{"s": "{OBJECT:016x}"}}, "socketplugactor": {{"s": "{OTHER:016x}"}}, "link": {{"b": {on}}}}}"#);
         let ask = |s: &mut Session| answers(s, &[("R15IsSocketPlugLinkedExpression", "output", &format!(r#"{{"actor": {{"s": "{OTHER:016x}"}}}}"#))])[0].int();
         run(&mut s, "R15LinkSocketNode", &step(true));

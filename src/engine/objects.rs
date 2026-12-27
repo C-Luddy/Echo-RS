@@ -102,13 +102,19 @@ pub fn to_angles(q: Turn) -> V3 {
     [up.asin(), about_y, about_z].map(f32::to_degrees)
 }
 
-/// The angles of the shortest turn from +z to `forward`. Straight along +z the game answers for the way back.
+/// The shortest turn from +z to `forward` as the game gives it: in radians, and about y first, then x, then z.
+/// Straight along +z it answers for the way back.
 pub fn angles_towards(forward: V3) -> V3 {
-    let Some(way) = unit(forward) else { return [0.0; 3] };
-    let turned = way[2].abs() < 1.0;
-    let axis = unit(cross([0.0, 0.0, 1.0], way)).filter(|_| turned).unwrap_or([0.0, 1.0, 0.0]);
-    let angle = if turned { way[2].acos() } else { std::f32::consts::PI };
-    to_angles(about(axis, angle))
+    let Some(mut way) = unit(forward) else { return [0.0; 3] };
+    if way[2] == 1.0 {
+        way = way.map(|x| -x);
+    }
+    let across = cross([0.0, 0.0, 1.0], way);
+    // The game's limit. A direction this near to +z, but not on it, is 53 degrees off there too.
+    let axis = if dot(across, across) <= 4.768_371_6e-7 { [0.0, 1.0, 0.0] } else { across };
+    let twice_w = (2.0 + 2.0 * way[2].max(-0.99999)).sqrt();
+    let [x, y, z] = to_angles([axis[0] / twice_w, axis[1] / twice_w, axis[2] / twice_w, twice_w / 2.0]).map(f32::to_radians);
+    [y, x, z]
 }
 
 /// The turn that points +z along `forward` with +y as near to `up` as it gets.

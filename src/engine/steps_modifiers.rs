@@ -242,13 +242,43 @@ mod tests {
         assert_eq!(s.scripts.state.modifiers.all.iter().map(|m| m.id).collect::<Vec<_>>(), [1, 2]);
     }
 
+    /// The same shot in a leg, an arm, the torso and the head, and a blast. Only the blast asks for immunity to blasts.
+    #[test]
+    fn every_body_part_takes_a_shot_alike() {
+        use crate::engine::gear::{HURT_EXPLOSION, Harm};
+        const PARTS: [Harm; 5] = [Harm::Shot(0), Harm::Shot(2), Harm::Shot(4), Harm::Shot(5), HURT_EXPLOSION];
+        let taken = |changes: &[(usize, &str, f32)], immune: Option<&str>| {
+            PARTS.map(|harm| {
+                let mut s = match_with(&[(0, TEAM_BLUE), (1, TEAM_ORANGE)]);
+                let [by, who] = [0, 1].map(|slot| s.slot_addr[slot].unwrap());
+                for (slot, ty, value) in changes {
+                    let inputs = format!(r#"{{"actor": {{"s": "{:016x}"}}, "modtype": {{"s": "{:016x}"}}, "val": {{"r": {value:.2}}}}}"#, actor(*slot), symbol(ty));
+                    run(&mut s, "R15NetPropertyModifierAddNode", &inputs);
+                }
+                if let Some(tag) = immune {
+                    let inputs = format!(r#"{{"actor": {{"s": "{:016x}"}}, "modifiername": {{"s": "{:016x}"}}, "duration": {{"r": 3.0}}}}"#, actor(1), symbol(tag));
+                    run(&mut s, "R15NetAddModifierTagNode", &inputs);
+                }
+                let life = |s: &Session| s.gear.script_life(&who).health + s.gear.script_life(&who).shield;
+                let full = life(&s);
+                s.gear.hurt(who, 20.0, harm, [0.0; 3], [0; 8], Some(by));
+                full - life(&s)
+            })
+        };
+        assert_eq!(taken(&[], None), [20.0; 5]);
+        assert_eq!(taken(&[(1, "Damage Resistance", 0.25)], None), [15.0; 5]);
+        assert_eq!(taken(&[(0, "Damage Mod", 2.0)], None), [40.0; 5]);
+        assert_eq!(taken(&[], Some("Explosion Immunity")), [20.0, 20.0, 20.0, 20.0, 0.0]);
+        assert_eq!(taken(&[], Some("Wraith")), [0.0, 0.0, 0.0, 0.0, 20.0]);
+    }
+
     #[test]
     fn values_add_up_change_the_rules_and_end() {
         let mut s = match_with(&[(0, TEAM_BLUE), (1, TEAM_ORANGE)]);
         let began = Instant::now();
         s.scripts.clock = Some(began);
         let who = s.slot_addr[0].unwrap();
-        let on = |ty: &str, rest: &str| format!(r#"{{"actor": {{"s": "{:016x}"}}, "modtype": {{"s": "{:016x}"}}, "modifier": {{"s": "{:016x}"}}{rest}}}"#, actor(0), symbol(ty), symbol(ty));
+        let on = |ty: &str, rest: &str| format!(r#"{{"actor": {{"s": "{:016x}"}}, "modtype": {{"s": "{:016x}"}}{rest}}}"#, actor(0), symbol(ty));
         let ask = |s: &mut Session| {
             let q = on("Damage Mod", r#", "defaultval": {"r": 7.0}"#);
             answers(s, &[("R15NetPropertyModifierValueExpression", "output", &q)])[0].real()

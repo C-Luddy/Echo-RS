@@ -360,6 +360,7 @@ mod tests {
             row(OBJECT, "R14NetHealBubble", "bubble", fields),
             row(OBJECT, "R15Team", "side", json!({"teammembership": {"i": 1}})),
         ]));
+        s.scripts.map = None;
         let who = [s.slot_addr[0].unwrap(), s.slot_addr[1].unwrap()];
         for a in who {
             s.gear.put_body(a, [1.0, 0.0, 0.0]);
