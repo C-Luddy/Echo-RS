@@ -25,6 +25,8 @@ pub struct State {
     /// The disc and the loose objects no player may take: those with a priority above his.
     out_of_reach: Vec<u64>,
     pub(super) sent: Option<Sent>,
+    /// In which frame scripts last put bodies somewhere at once, and which.
+    warped: (u64, Vec<u64>),
 }
 
 /// What a script has sent somewhere by its speed: where to, how it moved before, and in which frame.
@@ -47,10 +49,23 @@ fn keep_apart(s: &mut Session, c: &Call, apart: bool) -> Act {
     if kept { Act::Done } else { Act::Dropped }
 }
 
+/// Its body didn't move there, it was put there. Known until the next frame, as in the game until its physics go on.
+pub(super) fn note_warp(s: &mut Session, actor: u64) {
+    let frame = s.scripts.frames;
+    let warped = &mut s.scripts.state.physics.warped;
+    if warped.0 != frame {
+        *warped = (frame, Vec::new());
+    }
+    if warped.1.len() < MOST_WARPED && !warped.1.contains(&actor) {
+        warped.1.push(actor);
+    }
+}
+
 /// The game puts the body where its object has been set. Here the two are never apart, except that something that flies
 /// is sent to a new place by its speed: it is put there at once, and flies on as before.
 fn warp_in_place(s: &mut Session, c: &Call) -> Act {
     let (actor, frame) = (own_if_unset(c, 0), s.scripts.frames);
+    note_warp(s, actor);
     if let Some(sent) = s.scripts.state.physics.sent.take_if(|sent| sent.actor == actor && sent.frame == frame) {
         s.flying_put(actor, sent.to);
         s.flying_throw(actor, sent.speed, sent.spin);
@@ -65,6 +80,8 @@ const DISC_SPEED_MAX: f32 = 78.0;
 const DISC_SPIN_MAX: f32 = 140.0;
 /// What a player's grab has in the game. It is refused for an object with more.
 const HAND_PRIORITY: f32 = 5.0;
+/// Bodies a frame that are remembered as put somewhere at once.
+const MOST_WARPED: usize = 256;
 /// Objects whose priority a script may ask for after it was set.
 const MOST_PRIORITIES: usize = 1024;
 
@@ -141,6 +158,10 @@ pub fn steps() -> Vec<HostStep<Session>> {
         HostStep::act("R15NetResetTimeSinceHeldNode", &["actorname", "componentname"], |s, c| {
             s.flying_untouched(own_if_unset(c, 0));
             Act::Done
+        }),
+        HostStep::ask("PhysicsExpression", "warped", SPEED_OF, |s, c| {
+            let (frame, bodies) = &s.scripts.state.physics.warped;
+            Value::Flag(*frame == s.scripts.frames && bodies.contains(&own_if_unset(c, 0)))
         }),
         HostStep::ask("R15HeldObjectActorNodeIdExpression", "actornodeid", &["playeractor", "armidx"], held_by),
         // A question about the player at this computer: a server has none.

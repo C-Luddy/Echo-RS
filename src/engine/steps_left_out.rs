@@ -230,7 +230,6 @@ pub const ACTS: &[&str] = &[
     "R15NetTetherDeactivateNode",
     "R15NetTetherReattachNode",
     // Only a payload has a mover, and it sets the mover's speed anew each frame before the mover reads it.
-    "R15NetTrackMoverSetSpeedNode",
     // Both only go into how the player who holds the platform moves.
     "R15PlatformSetAddedBoostNode",
     "R15PlatformSetBoostModifierNode",

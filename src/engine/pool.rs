@@ -124,6 +124,7 @@ pub fn steps() -> Vec<HostStep<Session>> {
         HostStep::act("R15NetPooledActorCreateNode", CREATE, create).price(8),
         // It goes through all that were created, and all their walls.
         HostStep::act("R15NetPooledActorDestroyNode", &["actorname", "componentname"], destroy).price(32),
+        HostStep::act("FreePooledActorNode", &["scriptactor"], free).price(32),
     ]
 }
 
@@ -201,6 +202,17 @@ fn destroy(s: &mut Session, c: &Call) -> Act {
         for to in s.peer_addrs() {
             s.reliable_to(to, ACTOR_DESTROY, &body);
         }
+    }
+    Act::Done
+}
+
+/// The server's own copy goes. As in the game nobody is told: each player's game frees his copy by the same step.
+fn free(s: &mut Session, c: &Call) -> Act {
+    let object = own_if_unset(c, 0);
+    let kept = &mut s.scripts.state.physics.pool.kept;
+    if let Some(k) = kept.iter().position(|o| o.id == object) {
+        kept.remove(k);
+        s.take_walls_of(&[object]);
     }
     Act::Done
 }

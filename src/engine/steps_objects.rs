@@ -33,6 +33,8 @@ use zones::{Crossing, Zones};
 const TRANSFORM: u64 = 0xabfe_651c_8d26_0515;
 const PHYSICS_PART: u64 = 0x5b8c_c538_e22a_d937;
 const TRIGGER: u64 = 0x85d4_5832_e4bd_b196;
+/// The plain zone's component, which the step `EnableEvent` is about.
+const EVENT_VOLUME: u64 = symbol("ncaEvent");
 const VOLUME_QUERY: u64 = 0x56e2_37cf_e345_ffb5;
 const CAPTURE_VOLUME: u64 = 0x5330_0ae1_bcf9_9b89;
 /// `CPlatformCR` and `CR15PlatformCR`.
@@ -345,6 +347,12 @@ pub fn steps() -> Vec<HostStep<Session>> {
         }),
         HostStep::act("EnableComponentNode", SWITCH, switch_part),
         HostStep::act("EnableScriptActorComponentNode", SWITCH, switch_part),
+        // Scripts call the game's `EnableComponent` by this name too, and mean a zone unless they say otherwise.
+        HostStep::act("EnableEventNode", SWITCH, |s, c| {
+            let ty = if is_nobody(c.symbol(2)) { EVENT_VOLUME } else { c.symbol(2) };
+            switch_parts(s, own_if_unset(c, 0), c.symbol(1), ty, c.flag(3));
+            Act::Done
+        }),
         HostStep::act("R15NetRemoteVolumeQuerySetRadiusNode", &["actor", "component", "arg1"], |s, c| {
             let radius = c.real(2);
             if !radius.is_nan() {
@@ -1121,7 +1129,7 @@ impl Session {
 
     /// Changes an object's place in the world or under its parent. Returns the new one in the world; the disc and loose
     /// objects are the caller's to move.
-    fn put_object(&mut self, actor: u64, under_parent: bool, change: impl FnOnce(&mut Place)) -> Option<Place> {
+    pub(super) fn put_object(&mut self, actor: u64, under_parent: bool, change: impl FnOnce(&mut Place)) -> Option<Place> {
         // A player's body is moved by his own game alone.
         if slot_in(actor).is_some() {
             return None;
@@ -1189,6 +1197,7 @@ fn teleport(s: &mut Session, c: &Call) -> Act {
     }
     if let Some(place) = s.put_object(actor, false, |place| (place.at, place.turn) = (at, turn)) {
         s.flying_teleport(actor, place.at, place.turn);
+        steps_physics::note_warp(s, actor);
         s.tell_scripts(Event::about(TELEPORTED, actor));
     }
     Act::Done
@@ -1263,7 +1272,7 @@ pub(super) fn switch_parts(s: &mut Session, actor: u64, part: u64, ty: u64, on: 
     }
     match if is_nobody(ty) { part } else { ty } {
         PHYSICS_PART => switch_object(s, actor, off::WALLS | off::PHYSICS, on),
-        TRIGGER | VOLUME_QUERY | CAPTURE_VOLUME => {
+        TRIGGER | EVENT_VOLUME | VOLUME_QUERY | CAPTURE_VOLUME => {
             // Older files don't name a zone's component.
             let any = is_nobody(ty) || is_nobody(part);
             s.scripts.state.objects.switch_zones(actor, |name| any || is_nobody(name) || name == part, on);
@@ -1489,6 +1498,66 @@ pub mod tests {
         before(s);
         assert_eq!(heard(s), [OUT; 2], "one walked out, one left the game");
         assert_eq!(count(s, BLUE_PLATE), Value::Int(0));
+    }
+
+    /// `EnableEvent` without a type or a name means the object's zone.
+    #[test]
+    fn enable_event_switches_a_zone() {
+        let s = &mut yard(&[(0, TEAM_BLUE)]);
+        walk(s, 0, 0.0);
+        before(s);
+        assert_eq!(heard(s), [IN]);
+        run(s, "EnableEventNode", &format!("actor s {BLUE_PLATE}, enable b false"));
+        before(s);
+        assert_eq!(heard(s), [OUT]);
+        run(s, "EnableEventNode", &format!("actor s {BLUE_PLATE}, enable b true"));
+        before(s);
+        assert_eq!(heard(s), [IN]);
+    }
+
+    /// A name that stands for an object means another one after the step, for the steps behind it too.
+    #[test]
+    fn a_name_stands_for_another_object() {
+        let s = &mut yard(&[]);
+        let [blue, orange] = [BLUE_PLATE, ORANGE_PLATE].map(|plate| u64::from_str_radix(plate, 16).unwrap());
+        let steps = |alias: &str| {
+            let set = inputs(&format!("actor s {alias}, aliasedactor s {ORANGE_PLATE}"));
+            let off = inputs(&format!("actor s {alias}, enable b false"));
+            format!(r#"{{"id":"1","do":"ActorAliasSetActorNode","in":{set},"next":[1]}},{{"id":"2","do":"EnableActorNode","in":{off},"next":[]}}"#)
+        };
+        let needs = r#""ActorAliasSetActorNode","EnableActorNode""#;
+        s.scripts.state.aliases = vec![(0xa11a5, Event::NOBODY)];
+        play_steps(s, needs, "", &steps("00000000000a11a5"), "");
+        let is_off = |s: &Session, object| s.scripts.state.objects.is_switched_off(object);
+        assert!(is_off(s, orange));
+        run(s, "EnableActorNode", &format!("actor s {ORANGE_PLATE}, enable b true"));
+        play_steps(s, needs, "", &steps(BLUE_PLATE), "");
+        assert!(is_off(s, blue) && !is_off(s, orange), "an object of its own is no such name");
+    }
+
+    #[test]
+    fn a_body_is_warped_until_the_next_frame() {
+        let s = &mut yard(&[]);
+        let warped = |s: &mut Session| ask(s, "bool", "PhysicsExpression", "warped", &format!("actor s {BLUE_PLATE}"));
+        assert_eq!(warped(s), Value::Flag(false));
+        run(s, "PhysicsWarpInPlaceNode", &format!("actor s {BLUE_PLATE}"));
+        assert_eq!(warped(s), Value::Flag(true));
+        s.scripts.frames += 1;
+        assert_eq!(warped(s), Value::Flag(false));
+    }
+
+    /// The server forgets its copy, and players aren't told.
+    #[test]
+    fn a_pooled_object_is_freed_without_a_word() {
+        let s = &mut yard(&[(0, TEAM_BLUE)]);
+        let player = s.slot_addr[0].unwrap();
+        s.peers.get_mut(&player).unwrap().rep_ready = true;
+        run(s, "R15NetPooledActorCreateNode", &format!("createnodeid s {BLUE_PLATE}, id i 0, pos v [1;2;3]"));
+        let sent = |s: &Session, ty: u64| s.peers[&player].t.queued_reliable.iter().filter(|m| m.0 == ty).map(|m| m.1.to_vec()).collect::<Vec<_>>();
+        let object = u64::from_le_bytes(sent(s, ACTOR_CREATE)[0][48..56].try_into().unwrap());
+        assert!(steps_physics::is_pooled(s, object));
+        run(s, "FreePooledActorNode", &format!("scriptactor s {object:016x}"));
+        assert!(!steps_physics::is_pooled(s, object) && sent(s, ACTOR_DESTROY).is_empty());
     }
 
     /// An object, or its zone alone, switched off and on.

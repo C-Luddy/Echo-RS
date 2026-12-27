@@ -87,6 +87,9 @@ pub enum Act {
     Exit(u8),
     /// Go on by exit 0 with this number in the script's own variable of that name hash, if it has one.
     Set(u64, i32),
+    /// Go on by exit 0. From now on the first object is only another name for the second, in every script; for
+    /// nothing, if the second is [`Event::NOBODY`].
+    StandsFor(u64, u64),
     /// Not finished: ask again next frame.
     Wait,
     /// Not finished: ask again at this time, on the clock of [`Call::now_us`].
@@ -257,6 +260,19 @@ pub struct Call<'a> {
     pub in_step_us: i64,
     pub(crate) inputs: &'a [Value],
     pub(crate) texts: &'a [Text],
+    pub(crate) aliases: &'a [(u64, u64)],
+}
+
+/// How many names may stand for one another in a row.
+const MOST_ALIASES_IN_A_ROW: usize = 8;
+
+/// The object that is meant by this name.
+pub(crate) fn meant(aliases: &[(u64, u64)], mut object: u64) -> u64 {
+    for _ in 0..MOST_ALIASES_IN_A_ROW {
+        let Some((_, other)) = aliases.iter().find(|(alias, _)| *alias == object) else { break };
+        object = *other;
+    }
+    object
 }
 
 impl Call<'_> {
@@ -276,8 +292,9 @@ impl Call<'_> {
         self.input(k).flag()
     }
 
+    /// For the name of an object that only stands for another: that other's. [`Call::input`] has the name itself.
     pub fn symbol(&self, k: usize) -> u64 {
-        self.input(k).symbol()
+        meant(self.aliases, self.input(k).symbol())
     }
 
     pub fn vector(&self, k: usize) -> [f32; 4] {

@@ -1,6 +1,7 @@
 //! One frame of one script. Nothing here looks through a list whose length the file decides without counting it as
 //! work, and nothing goes on once the work is used up.
 
+use crate::host::meant;
 use crate::flat::{Block, Ins};
 use crate::host::{ANYTHING, Act, Call, Event, Host, OTHER_SCRIPTS, Sources};
 use crate::limits::{Limits, price};
@@ -691,6 +692,8 @@ pub(crate) struct Shared {
     pub stacks: Vec<Stack>,
     /// Their numbers, by object and component. Under another key, the scripts themselves.
     pub state_stacks: Places,
+    /// Names of objects that stand for others now: the name and the object.
+    pub aliases: Vec<(u64, u64)>,
     /// Scripts to start and stop when the frame is over.
     pub switched: Vec<Switched>,
 }
@@ -833,6 +836,7 @@ impl Shared {
             any_function,
             stacks: Vec::new(),
             state_stacks: Places::new(Vec::new()),
+            aliases: Vec::new(),
             switched: Vec::new(),
         }
     }
@@ -842,6 +846,15 @@ impl Shared {
         if let Some(due) = self.due.get_mut(script) {
             due.0 = 0;
         }
+    }
+
+    pub fn stands_for(&mut self, alias: u64, object: u64) {
+        self.aliases.retain(|known| known.0 != alias);
+        if object != 0 && object != Event::NOBODY {
+            self.aliases.push((alias, object));
+        }
+        // Any script that sleeps may have asked by this name.
+        self.due.iter_mut().for_each(|due| due.0 = 0);
     }
 
     /// The versions of these sources, added up.
@@ -1540,7 +1553,7 @@ impl<H: Host> Frame<'_, H> {
                     self.host,
                     &call(
                         self.script,
-                        self.shared.now,
+                        self.shared,
                         *row,
                         self.shared.inputs.get(from..).unwrap_or(&[]),
                         since,
@@ -1556,6 +1569,10 @@ impl<H: Host> Frame<'_, H> {
                         if let Some(k) = self.program.variables.iter().position(|v| v.hash == name && name != 0) {
                             self.script.assign(k, Value::Int(number), Text::EMPTY);
                         }
+                        exit(0)
+                    }
+                    Act::StandsFor(alias, object) => {
+                        self.shared.stands_for(alias, object);
                         exit(0)
                     }
                     Act::Wait => self.sleep(0),
@@ -1902,6 +1919,7 @@ impl<H: Host> Frame<'_, H> {
     }
 
     fn send(&mut self, event: Event) {
+        let event = Event { object: meant(&self.shared.aliases, event.object), ..event };
         self.script.turn.moved = true;
         let listeners = self.listeners(&event);
         self.script.work = self.script.work.saturating_add(listeners);
@@ -1921,7 +1939,7 @@ impl<H: Host> Frame<'_, H> {
     }
 
     fn find_variable(&self, actor: Value, component: Value, hash: Value) -> Option<Place> {
-        let actor = actor.somebody().unwrap_or(self.script.actor);
+        let actor = meant(&self.shared.aliases, actor.somebody().unwrap_or(self.script.actor));
         let variables = &self.shared.variables;
         variables.find(actor, hash.symbol(), component.somebody())
     }
@@ -2132,10 +2150,10 @@ impl<H: Host> Frame<'_, H> {
     fn ask(&mut self, node: u16, inputs: &[Value]) -> Value {
         let in_time = !self.shared.late;
         let since = self.since();
-        let now = self.shared.now;
+        let shared = &*self.shared;
         let priced = self.program.nodes.get(usize::from(node));
         self.script.turn.reads |= priced.map_or(0, |n| n.reads);
-        let asked = |row: u16| call(self.script, now, row, inputs, since, self.cause);
+        let asked = |row: u16| call(self.script, shared, row, inputs, since, self.cause);
         let value = match priced.map(|n| &n.node) {
             Some(Node::Ask(ask, row, _)) if in_time => match ask(self.host, &asked(*row)) {
                 Value::Text(_) => Value::None,
@@ -2284,7 +2302,7 @@ impl<H: Host> Frame<'_, H> {
                         self.host,
                         &call(
                             self.script,
-                            self.shared.now,
+                            self.shared,
                             *row,
                             self.shared.inputs.get(from..).unwrap_or(&[]),
                             self.since(),
@@ -2308,7 +2326,7 @@ impl<H: Host> Frame<'_, H> {
                         self.host,
                         &call(
                             self.script,
-                            self.shared.now,
+                            self.shared,
                             *row,
                             self.shared.inputs.get(from..).unwrap_or(&[]),
                             self.since(),
@@ -2465,7 +2483,7 @@ fn put<T: Copy>(list: &mut Vec<T>, k: usize, value: T, filler: T) {
 
 fn call<'a>(
     script: &'a Script,
-    now: i64,
+    shared: &'a Shared,
     row: u16,
     inputs: &'a [Value],
     since: i64,
@@ -2478,10 +2496,11 @@ fn call<'a>(
         module: script.module,
         object: cause.object,
         sender: cause.sender,
-        now_us: now,
+        now_us: shared.now,
         in_step_us: since,
         inputs,
         texts: &script.texts,
+        aliases: &shared.aliases,
     }
 }
 

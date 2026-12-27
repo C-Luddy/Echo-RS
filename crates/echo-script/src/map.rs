@@ -271,6 +271,11 @@ impl<H: Host> Map<H> {
     }
 
     /// Something happened on the server. The scripts hear it in the next frame.
+    /// See [`Act::StandsFor`](crate::Act::StandsFor): as the map begins.
+    pub fn stands_for(&mut self, alias: u64, object: u64) {
+        self.shared.stands_for(alias, object);
+    }
+
     pub fn event(&mut self, event: Event) {
         let work = self.hand_out(event, Script::event, self.limits.map_work - self.told);
         self.told += work;

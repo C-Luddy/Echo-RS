@@ -267,6 +267,20 @@ impl Loose {
         (e.sim, e.touched, e.awake_until) = (b.moving().then_some((b, now)), now, None);
     }
 
+    /// The server takes it along a way of its own: it is there now, and players' games see it move at this speed.
+    pub fn carry(&mut self, place: Place, at: [f32; 3], turn: [f32; 4], speed: [f32; 3], now: Instant) {
+        self.take(place, now);
+        let e = &mut self.groups[place.0].things[place.1].e;
+        let was = e.body();
+        e.write(&Body { p: at, q: turn, v: speed, w: [0.0; 3] });
+        (e.sim, e.touched) = (None, now);
+        if speed != [0.0; 3] {
+            e.awake_until = None;
+        } else if was.v != [0.0; 3] || (0..3).any(|k| (was.p[k] - at[k]).abs() > 0.005) {
+            e.rest(now);
+        }
+    }
+
     /// Whether it moves by itself: nothing holds it still, and it can fly.
     pub fn is_free(&self, (g, t): Place) -> bool {
         let thing = &self.groups[g].things[t];

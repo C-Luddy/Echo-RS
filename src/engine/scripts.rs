@@ -83,6 +83,7 @@ mod steps_select;
 mod steps_sources;
 mod steps_turns;
 mod steps_tethers;
+mod steps_track_movers;
 mod steps_turrets;
 mod steps_values;
 mod steps_weapons;
@@ -124,6 +125,9 @@ pub struct State {
     payload: steps_payload::State,
     lobby_member: steps_lobby_member::State,
     turrets: steps_turrets::State,
+    track_movers: steps_track_movers::State,
+    /// The map's names that only stand for objects, and what each stands for as the match begins.
+    aliases: Vec<(u64, u64)>,
     pub(super) lobby_owner: steps_lobby_owner::State,
     more_players: steps_more_players::State,
     values: steps_values::State,
@@ -333,6 +337,7 @@ impl Host for Session {
                 steps_lobby_member::steps(),
                 steps_tethers::steps(),
                 steps_turrets::steps(),
+                steps_track_movers::steps(),
                 steps_lobby_owner::steps(),
                 steps_hits::steps(),
                 steps_pushes::steps(),
@@ -425,12 +430,15 @@ impl Session {
             lists: steps_lists::State::of_file(file.map()),
             expr: steps_expr::State::of_file(file.map()),
             sensors: steps_sensors::State::of_file(&file.map().scripts.values),
+            track_movers: steps_track_movers::State::of_file(&file.map().scripts.values),
+            aliases: steps_actors::aliases(&file.map().scripts.values),
             turrets: steps_turrets::State::of_file(&file.map().scripts.values, |object| self.breakable(object)),
             ..State::default()
         };
         let map = Map::new(rows, seed, Limits::default()).map_err(|p| p.text);
         match map.and_then(|map| steps_objects::start(&mut state.objects, file.map()).map(|()| map)) {
             Ok(mut map) => {
+                state.aliases.iter().for_each(|(alias, object)| map.stands_for(*alias, *object));
                 map.owns_the_end = file.flow(self.info.mode) == Some(Flow::Scripts);
                 if map.owns_the_end {
                     state.capture = steps_capture::State::of_file(file.map(), |handle| file.object_at(handle));
@@ -620,6 +628,7 @@ impl Session {
         steps_sensors::before(self);
         steps_payload::before(self);
         steps_turrets::before(self);
+        steps_track_movers::before(self);
         let work = self.extra_work();
         map.charge(work, || self.scripts.state.objects.objects.who_hung_most());
         let at_once = script_gate::said_in_a_frame(MAX_SLOTS, hz);
@@ -707,6 +716,7 @@ impl Session {
             && steps_heal::settled(self)
             && steps_sensors::settled(self)
             && steps_turrets::settled(self)
+            && steps_track_movers::settled(self)
             && steps_lobby_owner::settled(self)
             && steps_objects::walls_stand(self)
     }

@@ -86,6 +86,12 @@ impl Session {
         self.flying_lay(actor, turn);
     }
 
+    /// A loose object that the server takes along a way.
+    pub(super) fn flying_carry(&mut self, actor: u64, at: V3, turn: Turn, speed: V3) {
+        let at = at.map(|x| x.clamp(-250.0, 250.0));
+        self.change_loose(actor, |loose, place, now| loose.carry(place, at, turn, speed, now));
+    }
+
     fn flying_lay(&mut self, actor: u64, turn: Turn) {
         if !self.is_disc(actor) {
             return self.change_loose(actor, |loose, place, now| loose.lay(place, turn, now));

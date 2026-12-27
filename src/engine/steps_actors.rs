@@ -2,6 +2,7 @@
 //! events for everything with a tag. (See `scripts` for how these files work.)
 
 use echo_script::{Act, Call, HostStep, Value};
+use echo_server_map::{Field, SetValue, Values};
 
 use super::steps_expr::is_there;
 use super::steps_objects::{four, is_nobody, move_on, numbers, own_if_unset, switch_motions, switch_parts, vector};
@@ -21,6 +22,19 @@ const QUERY: &[&str] = &[
 ];
 const POOLED_QUERY: &str = "R15NetPooledActorQueryExpression";
 
+/// The map's objects that only stand for another, and which one as the match begins.
+pub fn aliases(values: &Values) -> Vec<(u64, u64)> {
+    let object = |value: &SetValue| if let SetValue::Symbol(object) = value { *object } else { Event::NOBODY };
+    values.parts(Field::AliasOf).map(|(alias, _, value)| (alias, object(value))).collect()
+}
+
+fn set_alias(s: &mut Session, c: &Call) -> Act {
+    // The names themselves, not what they stand for now.
+    let [alias, object] = [0, 1].map(|k| c.input(k).symbol());
+    let alias = if is_nobody(alias) { c.actor } else { alias };
+    if s.scripts.state.aliases.iter().any(|known| known.0 == alias) { Act::StandsFor(alias, object) } else { Act::Done }
+}
+
 pub fn steps() -> Vec<HostStep<Session>> {
     let mut rows = vec![
         HostStep::ask("ActorExpression", "enabled", &["actor"], |s, c| {
@@ -31,6 +45,9 @@ pub fn steps() -> Vec<HostStep<Session>> {
             let own = own_if_unset(c, 0) == c.actor;
             Value::Symbol(if own { s.script_level(c.script) } else { s.info.level })
         }),
+        HostStep::act("ActorAliasSetActorNode", &["actor", "aliasedactor"], set_alias),
+        // Needs a part that no map can give an object; without it the game goes straight on, too.
+        HostStep::act("SyncNode", &["actor"], |_, _| Act::Done),
         HostStep::act("EnableComponentsNode", &["actor", "type", "enable"], switch_kind).price(4),
         HostStep::ask("FirstEnabledComponentExpression", "valid", OF_KIND, |s, c| Value::Flag(first_enabled(s, c).is_some())),
         HostStep::ask("FirstEnabledComponentExpression", "componentname", OF_KIND, |s, c| {
