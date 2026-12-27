@@ -542,6 +542,48 @@ const STATION_SLOTS: u32 = 15;
 struct Dummy {
     code: u32,
     parts: Vec<DummyPart>,
+    path: Option<DummyPath>,
+}
+
+/// The round a lobby dummy walks (eight of the thirteen do): the level's
+/// mover script (6f6afc66bee5d2a6) puts it between two of `points` by the
+/// server's clock alone, so every game and the server have it in one place.
+struct DummyPath {
+    /// Where the level (and `DummyPart`) has it.
+    rest: [f32; 3],
+    /// Seconds from one point to the next, however far apart.
+    leg: f32,
+    /// To the last point and back the same way, or on from the last to the first.
+    back: bool,
+    points: Vec<[f32; 3]>,
+}
+
+impl DummyPath {
+    /// How far from `rest` it is at the session time `us`. The script starts
+    /// a leg on: at 0 it is on its way from the second point (native server
+    /// recording 2026-11-18: 18 hits on two of them, all on their boxes with
+    /// the shooter's 0.18 s, up to 2.2 m from where they rest).
+    fn shift(&self, us: u64) -> [f32; 3] {
+        let n = self.points.len();
+        let round = if self.back { 2 * (n - 1) } else { n };
+        // The script's modulus in whole µs (0x00da1fb0).
+        let secs = (us % ((round as f32 * self.leg * 1e6) as u64).max(1)) as f32 * 1e-6;
+        let legs = (secs / self.leg).max(0.0);
+        let point = |i: usize| {
+            let i = i % round;
+            self.points[if i < n { i } else { round - i }]
+        };
+        let (from, to, k) = (point(legs as usize + 1), point(legs as usize + 2), legs.fract());
+        std::array::from_fn(|i| from[i] + (to[i] - from[i]) * k - self.rest[i])
+    }
+}
+
+impl Dummy {
+    /// Its parts where they are at the session time `us`.
+    fn parts_at(&self, us: u64) -> impl Iterator<Item = DummyPart> + '_ {
+        let by = self.path.as_ref().map_or([0.0; 3], |p| p.shift(us));
+        self.parts.iter().map(move |p| DummyPart { low: std::array::from_fn(|k| p.low[k] + by[k]), high: std::array::from_fn(|k| p.high[k] + by[k]), limb: p.limb })
+    }
 }
 
 /// One of a dummy's 16 bodies: the box around it (lowest and highest corner).
@@ -593,10 +635,16 @@ enum Aim {
 fn dummies(war_room: bool) -> &'static [Dummy] {
     static ALL: OnceLock<[Vec<Dummy>; 2]> = OnceLock::new();
     &ALL.get_or_init(|| {
-        let mut all = [Vec::new(), Vec::new()];
+        let mut all: [Vec<Dummy>; 2] = [Vec::new(), Vec::new()];
         for line in include_str!("data/dummies.txt").lines().filter(|l| !l.starts_with('#')) {
             let f: Vec<&str> = line.split_whitespace().collect();
             let c: Vec<f32> = f[3..].iter().map(|x| x.parse().expect("a number")).collect();
+            if f[2] == "path" {
+                let points: Vec<[f32; 3]> = c[5..].chunks_exact(3).map(|p| [p[0], p[1], p[2]]).collect();
+                let dummy = all[0].last_mut().expect("its parts first");
+                dummy.path = Some(DummyPath { leg: c[0], back: c[1] == 2.0, rest: [c[2], c[3], c[4]], points });
+                continue;
+            }
             let (code, part): (u32, usize) = (f[1].parse().expect("slot"), f[2].parse().expect("part"));
             let limb = match part {
                 0..=2 => Limb::LeftArm,
@@ -608,7 +656,7 @@ fn dummies(war_room: bool) -> &'static [Dummy] {
             };
             let list: &mut Vec<Dummy> = &mut all[usize::from(f[0] == "war_room")];
             if part == 0 {
-                list.push(Dummy { code, parts: Vec::new() });
+                list.push(Dummy { code, parts: Vec::new(), path: None });
             }
             list.last_mut().expect("part 0 first").parts.push(DummyPart { low: [c[0], c[1], c[2]], high: [c[3], c[4], c[5]], limb });
         }
@@ -1134,6 +1182,9 @@ pub struct Gear {
     space: [u8; 8],
     /// A combat match: everyone is in combat, and the server respawns the dead.
     in_match: bool,
+    /// The session's time as games know it (µs), which places the lobby's
+    /// walking dummies.
+    pub time_us: u64,
 }
 
 fn arr8(d: &[u8], o: usize) -> [u8; 8] {
@@ -1223,6 +1274,7 @@ impl Gear {
             link_use: HashMap::new(),
             space: AREA,
             in_match: false,
+            time_us: 0,
         }
     }
 
@@ -1475,7 +1527,9 @@ impl Gear {
 
     /// Whether the level's own walls stand between `a` and `b`.
     fn level_blocked(&self, a: [f32; 3], b: [f32; 3], skip: f32) -> bool {
-        super::walls::of(u64::from_le_bytes(self.space)).is_some_and(|w| w.blocked(a, b, skip))
+        // The lobby's combat room goes by its area here, not its level.
+        let level = if self.space == AREA { super::msg::LEVEL_SOCIAL } else { u64::from_le_bytes(self.space) };
+        super::walls::of(level).is_some_and(|w| w.blocked(a, b, skip))
     }
 
     /// Whether level geometry or a standing barrier stands between `a` and `b`
@@ -1759,7 +1813,7 @@ impl Gear {
 
     /// `table`'s multiplier for the part of dummy `code` whose middle is `at`.
     fn dummy_part_mult(&self, code: u32, at: [f32; 3], table: &str) -> f32 {
-        let limb = dummies(self.in_match).iter().find(|d| d.code == code & !WAR_ROOM_CODE).and_then(|d| d.parts.iter().find(|p| p.middle() == at)).map_or(Limb::Torso, |p| p.limb);
+        let limb = dummies(self.in_match).iter().find(|d| d.code == code & !WAR_ROOM_CODE).and_then(|d| d.parts_at(self.time_us).find(|p| p.middle() == at)).map_or(Limb::Torso, |p| p.limb);
         let part = match limb {
             Limb::Torso => "torso",
             Limb::Head => "head",
@@ -1801,7 +1855,7 @@ impl Gear {
         // one hurt most, the first in the level's order if they are alike.
         for dummy in dummies(self.in_match) {
             let mut best: Option<(Limb, [f32; 3], f32)> = None;
-            for part in &dummy.parts {
+            for part in dummy.parts_at(self.time_us) {
                 let vital = matches!(part.limb, Limb::Torso | Limb::Head);
                 if (aim == Aim::TorsoAndHead && !vital) || part.gap(at) > radius {
                     continue;
@@ -3023,7 +3077,7 @@ impl Gear {
                         // the DET's last position report, how old it is, and
                         // whether it came after the DET was spawned (else the
                         // position is an earlier throw's).
-                        let nearest = dummies(self.in_match).iter().flat_map(|d| &d.parts).map(|p| p.gap(at)).fold(f32::INFINITY, f32::min);
+                        let nearest = dummies(self.in_match).iter().flat_map(|d| d.parts_at(self.time_us)).map(|p| p.gap(at)).fold(f32::INFINITY, f32::min);
                         debug!(
                             %thrower,
                             own_reports = self.mag_at.contains_key(&id),
@@ -6091,6 +6145,81 @@ mod tests {
             let off = dummy.parts.iter().map(|p| dist(p.middle(), at)).fold(f32::INFINITY, f32::min);
             assert!(off < 0.001, "{code:#x}: {off}");
         }
+    }
+
+    /// The lobby's walking dummies are where native's were: every shot that
+    /// hit two of them (native server recording 2026-11-18; the server's time
+    /// as it passed the hit on, µs, and where it hit) is on them 0.2 s
+    /// before, the shooter's way to the server and back.
+    #[test]
+    fn walking_dummies_are_where_native_had_them() {
+        let walking: Vec<u32> = dummies(false).iter().filter(|d| d.path.is_some()).map(|d| d.code).collect();
+        assert_eq!(walking, (14..=21).collect::<Vec<_>>());
+        assert!(dummies(true).iter().all(|d| d.path.is_none()));
+        let mut resting = 0.0f32;
+        for (code, us, at) in [
+            (14, 569595496, [59.5077, 3.1573, -10.9798]),
+            (14, 569745496, [59.2624, 3.1628, -10.3798]),
+            (14, 569987496, [59.0794, 3.0908, -9.8027]),
+            (14, 570045496, [59.0248, 3.1275, -9.5590]),
+            (14, 570429496, [59.0105, 3.2813, -9.2396]),
+            (14, 574103796, [59.0488, 3.4532, -8.8940]),
+            (14, 574245996, [59.0345, 3.4488, -8.8737]),
+            (17, 587414396, [50.3788, 3.6233, 0.4551]),
+            (17, 587689996, [50.7379, 3.2713, 1.0750]),
+            (17, 587831796, [51.1299, 3.1753, 1.0422]),
+            (17, 587965096, [51.3497, 3.2907, 1.0730]),
+            (17, 588106196, [51.5828, 3.3468, 1.1548]),
+            (17, 588248096, [51.6341, 3.3962, 1.1592]),
+            (17, 588398296, [51.6363, 3.2994, 0.8974]),
+            (17, 588914896, [51.7162, 1.5753, 1.9256]),
+            (17, 589064696, [51.5509, 1.3846, 1.4584]),
+            (17, 589197696, [51.5338, 1.5181, 1.2460]),
+            (17, 591065396, [54.2684, 3.1393, 1.9548]),
+        ] {
+            let dummy = dummies(false).iter().find(|d| d.code == code).expect("code");
+            let off = dummy.parts_at(us - 200_000).map(|p| p.gap(at)).fold(f32::INFINITY, f32::min);
+            assert!(off < 0.1, "{code} at {us}: {off} m off");
+            resting = resting.max(dummy.parts.iter().map(|p| p.gap(at)).fold(f32::INFINITY, f32::min));
+        }
+        assert!(resting > 2.0, "far from where they rest: {resting}");
+    }
+
+    /// A blast, a STUN FIELD and a DOT FIELD reach a walking dummy where it is
+    /// at the session's time, not where it rests, and a METEOR's damage still
+    /// knows the part.
+    #[test]
+    fn blasts_follow_a_walking_dummy() {
+        let (mut g, me, _, _) = two_in_the_area();
+        let d = dummies(false).iter().find(|d| d.code == 19).expect("19");
+        for us in [1_000_000, 5_500_000, 30_300_000] {
+            g.time_us = us;
+            let chest = d.parts_at(us).nth(15).expect("chest").middle();
+            for aim in [Aim::Any, Aim::Vitals, Aim::TorsoAndHead] {
+                let hit = g.victims_reach(chest, 0.05, Some(me), false, 0.0, aim).into_iter().find(|h| h.4 == 19).expect("reached");
+                assert_eq!(g.dummy_part_mult(19, hit.1, "meteor"), 1.0);
+            }
+            assert!(!g.victims_reach(d.parts[15].middle(), 0.05, Some(me), false, 0.0, Aim::Any).iter().any(|h| h.4 == 19), "it left its rest place");
+        }
+    }
+
+    /// The lobby's walls stop its blasts too (the area is not a level's name:
+    /// they had none), save the DOT FIELD's.
+    #[test]
+    fn lobby_walls_stop_blasts() {
+        let g = Gear::new();
+        assert_eq!(g.space, AREA);
+        let w = super::super::walls::of(super::super::msg::LEVEL_SOCIAL).expect("walls");
+        let (d, p) = dummies(false).iter().flat_map(|d| d.parts.iter().map(move |p| (d.code, *p))).find_map(|(code, p)| {
+            let c = p.middle();
+            (0..64).find_map(|i| {
+                let a = i as f32 * 0.098_17;
+                let at = [c[0] + 2.4 * a.cos(), c[1], c[2] + 2.4 * a.sin()];
+                (dummies(false).iter().any(|d| d.code == code && d.path.is_none()) && dummies(false).iter().filter(|d| d.code == code).flat_map(|d| &d.parts).all(|q| w.blocked(at, q.middle(), 0.0))).then_some((code, at))
+            })
+        }).expect("a wall by a dummy");
+        let on = |through: bool| g.victims_reach(p, 2.5, None, through, 0.0, Aim::Any).iter().any(|h| h.4 == d);
+        assert!(on(true) && !on(false));
     }
 
     /// Native's METEORs on dummy 0x0d (2026-11-16 and 2026-12-08): 20 on a

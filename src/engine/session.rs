@@ -3469,6 +3469,7 @@ impl Session {
             },
             SENSOR_PING if reliable => self.relay_team(from, ty, d),
             _ if reliable && super::gear::handles(ty) => {
+                self.gear.time_us = self.clock().1;
                 let outs = self.gear.on_message(from, ty, d, Instant::now());
                 for o in outs {
                     self.send_gear(from, o);
@@ -5282,6 +5283,7 @@ impl Session {
         self.watch_spectators(Instant::now());
         self.watch_map_switch(Instant::now());
         self.save_loadouts();
+        self.gear.time_us = self.clock().1;
         for (from, o) in self.gear.due(Instant::now()) {
             self.send_gear(from, o);
         }

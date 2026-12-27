@@ -413,6 +413,7 @@ impl VeilNet {
             rate: self.rate,
             payload_speed: self.payload_speed,
             paused: self.enabled && self.private && self.paused != PAUSE_OFF,
+            chassis: self.enabled && self.combat_private && self.chassis,
         }
     }
 
@@ -588,6 +589,7 @@ medigun=0"));
         v.handle(a(1), b'C', WANT_CHASSIS | 1, now, &mut out);
         v.handle(a(1), b'C', WANT_RATE | 8 << 8, now, &mut out);
         assert_eq!(v.rules_word(), 1 | 1 << 2 | 8 << 8 | 4 << 16);
+        assert!(v.rules().chassis, "the match holds the game's own flag for it");
         assert!(out.iter().any(|(to, d)| *to == a(2) && parse(d) == Some((b'G', v.rules_word()))));
         // A new session puts them back.
         v.sync_session(Some((Uuid::new_v4(), MODE_COMBAT_PRIVATE, LEVEL_GAUSS)));

@@ -3,6 +3,19 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.9.3 (2026-12-27)
+
+### Fixed
+- Eight of the lobby's thirteen training dummies walk a round, and the server had
+  them standing still: blasts, STUN FIELDs, DOT FIELDs and ARC MINEs hit the spot
+  they started from, up to 12 m off. The server now has them where the game does.
+- The lobby's walls stop blasts and stuns there, as in the game. They did not.
+- After REMATCH (or a restart) in a private Combat match the podium's button stayed
+  on PAUSE. It is TEAM READY again.
+- SERIES-10 ONLY also sets the game's own standard body rule, as EchoCombat's server
+  does. Games without EchoCombat's own swap follow it from the next time a body is
+  put on.
+
 ## 0.9.2 (2026-12-27)
 
 ### Fixed

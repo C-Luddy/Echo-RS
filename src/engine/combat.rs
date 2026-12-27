@@ -545,9 +545,19 @@ const NOBODY: u16 = 0xffff;
 /// The match's sub-phase symbol: before the team room, in it, a payload's
 /// round start (war room count), the round itself.
 const VAR_SUBPHASE: u64 = 0x9de6_06e4_96ce_e8a3;
+/// `spawn_access`' `pre_match`, native's again after a reset (its script's
+/// 0xdb50 and 0x18680). Before the first team room it was never set.
+const SUB_PRE_MATCH: u64 = 0x6f63_37a4_3f13_6354;
 const SUB_TEAM_ROOM: u64 = 0xd503_9cdb_4e56_22f9;
 const SUB_ROUND_START: u64 = 0x541c_3aa0_6a22_8bee;
 const SUB_PLAYING: u64 = 0x1509_ee27_4504_1c7e;
+/// `net_standard_chassis`: every game's own swap of the players' bodies for
+/// the standard one, as they are next put on (0x00d0d170). EchoCombat's server
+/// holds it while SERIES-10 ONLY is on, and its games then show the S10; a
+/// Combat match has no such var before.
+const VAR_STANDARD_CHASSIS: u64 = 0x29e2_61a1_df77_4dd3;
+/// The rest of a flag's record, as native's private arena match sends this one.
+const FLAG_SET: u64 = 0xffff_ffff_0500;
 /// 1 until the round begins (and again in the next round's team room).
 const VAR_TEAM_ROOM: u64 = 0x1694_0a2d_58ba_1e0a;
 /// 1 from a round's end until 4 s into the next team room (and after the match).
@@ -1155,6 +1165,8 @@ pub struct Combat {
     restart_req: [bool; 2],
     /// Seconds until a rematch or restart goes back to waiting for ready.
     restarting: Option<f32>,
+    /// SERIES-10 ONLY has been on, so its flag is sent (0 once it is off).
+    chassis_flag: bool,
     /// The match-load events went out (a private match waiting for ready).
     loaded: bool,
     /// Private payload: the half (1, 2) and the first attackers' furthest
@@ -1184,11 +1196,13 @@ pub struct EchoRules {
     pub rate: u8,
     pub payload_speed: u8,
     pub paused: bool,
+    /// SERIES-10 ONLY.
+    pub chassis: bool,
 }
 
 impl Default for EchoRules {
     fn default() -> Self {
-        Self { rate: 4, payload_speed: 4, paused: false }
+        Self { rate: 4, payload_speed: 4, paused: false, chassis: false }
     }
 }
 
@@ -1247,6 +1261,7 @@ impl Combat {
             starting: None,
             restart_req: [false; 2],
             restarting: None,
+            chassis_flag: false,
             loaded: false,
             half: 1,
             to_beat: None,
@@ -1319,6 +1334,9 @@ impl Combat {
             v.push((VAR_ORANGE_READY, Val::Lo8(u8::from(self.ready[1]))));
             v.push((VAR_RESTART_REQUEST[0], Val::Lo8(u8::from(self.restart_req[0]))));
             v.push((VAR_RESTART_REQUEST[1], Val::Lo8(u8::from(self.restart_req[1]))));
+            if self.chassis_flag {
+                v.push((VAR_STANDARD_CHASSIS, Val::Raw(FLAG_SET | u64::from(self.ec.chassis))));
+            }
             if self.capture.is_some() {
                 v.push((VAR_MS_BLUE, Val::Lo32(self.start_score[0])));
                 v.push((VAR_MS_RED, Val::Lo32(self.start_score[1])));
@@ -1527,6 +1545,9 @@ impl Combat {
     pub fn set_echocombat(&mut self, ec: EchoRules) -> Vec<Out> {
         let was = self.paused();
         self.ec = ec;
+        if ec.chassis {
+            self.chassis_flag = true;
+        }
         let now = self.paused();
         let mut out = Vec::new();
         if now && !was {
@@ -1628,7 +1649,10 @@ impl Combat {
         }
         self.state = if self.private { ST_WAIT_FOR_READY } else { ST_PRE_MATCH };
         self.countdown = f(&self.rules, "/round_rules/pre_match_wait_time", 30.0);
-        self.subphase = None;
+        // Games keep the last value they were sent: left out here, the spawn
+        // orbs went on as in a live match, and with them EchoCombat's podium
+        // showed PAUSE after a rematch, never TEAM READY.
+        self.subphase = Some(SUB_PRE_MATCH);
         self.team_room = true;
         self.round_over = false;
         self.last_round_winner = None;
@@ -3892,7 +3916,7 @@ mod tests {
         let read = |d: &[u8], at: usize, n: usize| (0..n).fold(0u32, |v, k| v | u32::from(d[(at + k) >> 3] >> ((at + k) & 7) & 1) << k);
         for (mut c, index) in [(playing(gauss()), 0), (playing(fission()), 3)] {
             c.set_private();
-            c.set_echocombat(EchoRules { rate: 4, payload_speed: 16, paused: false });
+            c.set_echocombat(EchoRules { rate: 4, payload_speed: 16, paused: false, ..EchoRules::default() });
             let r = PHYS_HEAD_BITS + index * PHYS_RECORD_BITS;
             let state = |c: &Combat| {
                 let d = c.payload_physics(1).expect("physics");
@@ -4099,6 +4123,24 @@ mod tests {
         assert!(won, "one point short at the start: the round is soon over");
     }
 
+    /// SERIES-10 ONLY also holds the game's own `net_standard_chassis`, as
+    /// EchoCombat's server does; a match that never had it on sends nothing.
+    #[test]
+    fn series_10_only_holds_the_games_own_flag() {
+        let mut c = playing(gauss());
+        c.set_private();
+        c.set_echocombat(EchoRules::default());
+        assert_eq!(var(&c, VAR_STANDARD_CHASSIS), None);
+        c.set_echocombat(EchoRules { chassis: true, ..EchoRules::default() });
+        assert_eq!(var(&c, VAR_STANDARD_CHASSIS), Some(Val::Raw(0xffff_ffff_0501)));
+        c.set_echocombat(EchoRules::default());
+        assert_eq!(var(&c, VAR_STANDARD_CHASSIS), Some(Val::Raw(0xffff_ffff_0500)), "off again");
+        // Public matches have no RULES.
+        let mut c = playing(gauss());
+        c.set_echocombat(EchoRules { chassis: true, ..EchoRules::default() });
+        assert_eq!(var(&c, VAR_STANDARD_CHASSIS), None);
+    }
+
     /// EchoCombat PAUSE: the cease fire on, the point neutral (its points
     /// kept), every clock still.
     /// POINT RATE scales the points.
@@ -4118,20 +4160,20 @@ mod tests {
         let after = c.capture.as_ref().map(|p| p.points[1]).expect("points");
         assert!((after - before - 2.0).abs() < 0.05, "x2: {before} -> {after}");
         let clock = c.clock;
-        let v = c.set_echocombat(EchoRules { rate: 8, payload_speed: 4, paused: true });
+        let v = c.set_echocombat(EchoRules { rate: 8, payload_speed: 4, paused: true, ..EchoRules::default() });
         assert!(v.iter().any(|o| matches!(o, Out::Reliable(CAPTURE_RESET, _))));
         assert_eq!(c.capture.as_ref().map(|p| p.possession), Some(NEUTRAL));
         assert_eq!(var(&c, VAR_ROUND_OVER), Some(Val::Lo32(1)), "cease fire");
         run(&mut c, 30.0, &[orange]);
         assert_eq!(c.clock, clock);
         assert_eq!(c.capture.as_ref().map(|p| p.points[1]), Some(after));
-        c.set_echocombat(EchoRules { rate: 8, payload_speed: 4, paused: false });
+        c.set_echocombat(EchoRules { rate: 8, payload_speed: 4, paused: false, ..EchoRules::default() });
         assert_eq!(var(&c, VAR_ROUND_OVER), Some(Val::Lo32(0)));
         run(&mut c, 1.0, &[orange]);
         assert!(c.clock < clock);
         // A public match takes none of it.
         let mut c = capture_map(LEVEL_DYSON);
-        c.set_echocombat(EchoRules { rate: 8, payload_speed: 4, paused: true });
+        c.set_echocombat(EchoRules { rate: 8, payload_speed: 4, paused: true, ..EchoRules::default() });
         assert!(!c.paused());
     }
 
@@ -4150,13 +4192,13 @@ mod tests {
         let mut c2 = playing(fission());
         c2.set_private();
         c2.phase = Phase::Playing;
-        c2.set_echocombat(EchoRules { rate: 4, payload_speed: 8, paused: false });
+        c2.set_echocombat(EchoRules { rate: 4, payload_speed: 8, paused: false, ..EchoRules::default() });
         let me = on_payload(&mut c2, 1);
         run(&mut c2, 1.5, &[me]);
         let d2 = c2.payload_dist().expect("dist");
         assert!((d2 - 2.0 * d1).abs() < 0.05, "x2: {d1} -> {d2}");
         // Paused: it stands still.
-        c2.set_echocombat(EchoRules { rate: 4, payload_speed: 8, paused: true });
+        c2.set_echocombat(EchoRules { rate: 4, payload_speed: 8, paused: true, ..EchoRules::default() });
         let me = on_payload(&mut c2, 1);
         run(&mut c2, 3.0, &[me]);
         assert_eq!(c2.payload_dist(), Some(d2));
@@ -4185,6 +4227,7 @@ mod tests {
         assert_eq!(c.phase, Phase::Waiting);
         assert_eq!(c.state, ST_WAIT_FOR_READY);
         assert!(c.winner.is_none());
+        assert_eq!(var(&c, VAR_SUBPHASE), Some(Val::Raw(SUB_PRE_MATCH)), "TEAM READY, not PAUSE");
         assert_eq!(c.payload_dist(), Some(0.0));
         assert_eq!(c.team_ready(0), Some(true), "ready again");
         // The lobby button.
