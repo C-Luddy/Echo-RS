@@ -8626,11 +8626,6 @@ impl Session {
                 let mut body = delta(&base[0], &tracked_now);
                 stamp(&mut body, server_frame);
                 p.t.queue_mailbox(REPLICATED_VARS, key_replicated(0, frame, slot), &body);
-                if !tracked1.is_empty() && base.len() > 1 {
-                    let mut body = delta(&base[1], &tracked1);
-                    stamp(&mut body, server_frame);
-                    p.t.queue_mailbox(REPLICATED_VARS, key_replicated(1, frame, slot), &body);
-                }
                 p.rep_seq += 1;
             } else if let Some(vars) = &combat_changed {
                 let mut vars = vars.clone();
@@ -8691,6 +8686,12 @@ impl Session {
                 stamp(&mut body, server_frame);
                 p.t.queue_mailbox(REPLICATED_VARS, key_replicated(0, frame, slot), &body);
                 p.rep_seq += 1;
+            }
+            // The second set (what a RULES screen shows), in any kind of match: only while something in it changes.
+            if !full && !tracked1.is_empty() && base.len() > 1 {
+                let mut body = delta(&base[1], &tracked1);
+                stamp(&mut body, server_frame);
+                p.t.queue_mailbox(REPLICATED_VARS, key_replicated(1, frame, slot), &body);
             }
         }
     }

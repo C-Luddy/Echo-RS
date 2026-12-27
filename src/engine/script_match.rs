@@ -416,6 +416,72 @@ mod tests {
         assert_eq!(sent(&s), 1);
     }
 
+    /// What the first player is sent of a variable of the second set in the next frame.
+    fn shown_next(s: &mut Session, var: u64) -> Option<u32> {
+        let player = s.slot_addr[0].unwrap();
+        s.peers.get_mut(&player).unwrap().t.queued_mailbox.clear();
+        s.frame += 1;
+        s.next_script_frame();
+        s.replicate();
+        let mail = &s.peers[&player].t.queued_mailbox;
+        mail.iter().filter(|m| m.0 == REPLICATED_VARS).find_map(|m| msg::var_raw(&m.2, var)).map(|v| v as u32)
+    }
+
+    /// Bug: on a map file the RULES screen stood still. A press counted, but nobody was sent the number it shows.
+    #[test]
+    fn the_rules_screen_shows_a_press_at_once_by_scripts_and_by_built_in_rules() {
+        let press = |s: &mut Session, page: u32, row: u32| {
+            let body: Vec<u8> = [0, 1, 0, 0, page, row].iter().flat_map(|v: &u32| v.to_le_bytes()).collect();
+            s.on_rules_press(s.slot_addr[0].unwrap(), &body, true);
+        };
+        let by_scripts = private_match("arena_rules_screen_scripts");
+        let mut built_in = private_match("arena_rules_screen_built_in");
+        built_in.arena_level = true;
+        built_in.script_points = false;
+        for mut s in [by_scripts, built_in] {
+            let row = &RULES[rules::ROW_CATAPULT_TIME];
+            for p in s.peers.values_mut() {
+                p.rep_ready = true;
+            }
+            assert!(shown_next(&mut s, row.var).is_some(), "the full set");
+            for p in s.peers.values_mut() {
+                p.rep_waiting.clear();
+            }
+            assert_eq!(shown_next(&mut s, row.var), None, "nothing changed");
+            for state in [ST_PRE_MATCH, ST_PLAYING, ST_PRE_MATCH] {
+                if s.script_points {
+                    set(&mut s, VAR_GAME_STATE, state);
+                }
+                let before = s.arena.rules.v[rules::ROW_CATAPULT_TIME] as u32;
+                press(&mut s, row.page, row.row);
+                assert_eq!(shown_next(&mut s, row.var), Some(before + 1));
+                assert_eq!(shown_next(&mut s, row.var), Some(before + 1), "again, for a lost packet");
+            }
+            for _ in 0..=frame_hz() {
+                shown_next(&mut s, row.var);
+            }
+            assert_eq!(shown_next(&mut s, row.var), None, "and then no more");
+        }
+    }
+
+    /// Guards maps whose own script writes a variable of the second set, in arena matches and in others.
+    #[test]
+    fn a_scripts_own_variable_of_the_second_set_reaches_the_games() {
+        const OWN: u64 = symbol("my_second_set_value");
+        for (name, gametype) in [("second_set_arena", "echo_arena_private"), ("second_set_combat", "echo_combat_private")] {
+            let mut s = match_with(name, gametype, |json| {
+                let own = json!({"key": format!("{OWN:016x}"), "type": "int", "writer": "mode", "start": 0});
+                json["vars"]["streams"][1].as_array_mut().unwrap().push(own);
+            });
+            for p in s.peers.values_mut() {
+                p.rep_ready = true;
+            }
+            assert_eq!(shown_next(&mut s, OWN), Some(0), "the full set");
+            set(&mut s, OWN, 7);
+            assert_eq!(shown_next(&mut s, OWN), Some(7));
+        }
+    }
+
     /// Guards a maker whose script sets a row of the RULES screen itself: the server writes over it only once a player has
     /// chosen, and a press counts from the script's value.
     #[test]
