@@ -129,18 +129,26 @@ impl Session {
     }
 
     /// Before each match the script goes back to the values of the game's balance file, which has only some of the host's
-    /// rules. The RULES screen shows this match's own, so those hold.
-    fn keep_host_rules(&mut self) {
+    /// rules. The players' changes end with the match, as in the original: their games' RULES screens go back too.
+    fn begin_rules_screen(&mut self) {
         let waits = self.arena.private && self.holds(&self.script_match.rules_screen) == Some(true);
-        if std::mem::replace(&mut self.scripts.state.own.knows_rules, waits) || !waits {
+        let own = &mut self.scripts.state.own;
+        if std::mem::replace(&mut own.knows_rules, waits) || !waits {
             return;
         }
+        let another_match = std::mem::replace(&mut own.had_rules_screen, true);
         for (i, rule) in RULES.iter().enumerate() {
+            let start = self.private_defaults.v[i];
+            let taken_back = another_match && self.arena.rules.set(i, start);
             let now = self.arena.rules.v[i];
-            let chosen = now != self.private_defaults.v[i];
             // A script's own variable changes by the players' choice alone.
-            if chosen || now != rule.default && self.scripts.vars.get(rule.var).is_none() {
+            if taken_back || now != start || now != rule.default && self.scripts.vars.get(rule.var).is_none() {
                 self.tell_scripts_of_rule(i);
+            }
+        }
+        if another_match {
+            for p in self.peers.values_mut() {
+                p.rep_sent = false;
             }
         }
     }
@@ -210,7 +218,7 @@ impl Session {
         if !over {
             self.let_scored_disc_go();
         }
-        self.keep_host_rules();
+        self.begin_rules_screen();
     }
 
     /// These fill the scoreboard. In the original the program sends them; the script does so only after it has reset them.
@@ -666,6 +674,9 @@ mod tests {
             for state in [ST_PRE_MATCH, ST_PLAYING, ST_PRE_MATCH] {
                 if s.script_points {
                     set(&mut s, VAR_GAME_STATE, state);
+                    // The rules screen of another match: everyone gets the full set again.
+                    shown_next(&mut s, row.var);
+                    s.peers.values_mut().for_each(|p| p.rep_waiting.clear());
                 }
                 let before = s.arena.rules.v[rules::ROW_CATAPULT_TIME] as u32;
                 press(&mut s, row.page, row.row);
@@ -677,6 +688,53 @@ mod tests {
             }
             assert_eq!(shown_next(&mut s, row.var), None, "and then no more");
         }
+    }
+
+    /// Bug: after a restart the games' screens showed the starting rules, but the match kept the players'. The next press
+    /// counted from a number nobody saw.
+    #[test]
+    fn after_a_restart_the_screen_and_the_match_have_the_same_rules() {
+        const ROWS: [usize; 3] = [0, rules::ROW_ROUND_COUNT, rules::ROW_MERCY_ON];
+        let mut s = private_match("arena_rules_after_restart");
+        let press = |s: &mut Session, i: usize| {
+            let body: Vec<u8> = [0, 1, 0, 0, RULES[i].page, RULES[i].row].iter().flat_map(|v: &u32| v.to_le_bytes()).collect();
+            s.on_rules_press(s.slot_addr[0].unwrap(), &body, false);
+        };
+        // What this player's game shows after the next frame's full set, and what the server counts from.
+        let same = |s: &mut Session, slot: usize, want: [i32; 3]| {
+            let addr = s.slot_addr[slot].unwrap();
+            s.peers.get_mut(&addr).unwrap().t.queued_mailbox.clear();
+            s.frame += 1;
+            s.next_script_frame();
+            s.replicate();
+            let mail = &s.peers[&addr].t.queued_mailbox;
+            let shown = ROWS.map(|i| {
+                let raw = mail.iter().filter(|m| m.0 == REPLICATED_VARS).find_map(|m| msg::var_raw(&m.2, RULES[i].var)).expect("in the full set");
+                if RULES[i].boolean { i32::from(raw as u8) } else { raw as i32 }
+            });
+            assert_eq!((shown, ROWS.map(|i| s.arena.rules.v[i])), (want, want));
+        };
+        let start = ROWS.map(|i| RULES[i].default);
+        let changed = [start[0] - 1, start[1] - 1, 0];
+        set(&mut s, VAR_GAME_STATE, ST_PRE_MATCH);
+        s.next_script_frame();
+        s.peers.values_mut().for_each(|p| p.rep_ready = true);
+        same(&mut s, 0, start);
+        ROWS.iter().for_each(|&i| press(&mut s, i));
+        set(&mut s, VAR_GAME_STATE, ST_PLAYING);
+        same(&mut s, 0, changed);
+
+        let late = s.slot_addr[1].unwrap();
+        s.peers.values_mut().for_each(|p| p.rep_waiting.clear());
+        s.on_message(late, DecodedMessage { size_bytes: 0, type_: msg::REPLICATED_READY, mailbox: 0, data: Vec::new() }, true);
+        s.frame += frame_hz() / 2;
+        same(&mut s, 1, changed);
+
+        set(&mut s, VAR_GAME_STATE, ST_PRE_MATCH);
+        s.next_script_frame();
+        same(&mut s, 0, start);
+        press(&mut s, 0);
+        same(&mut s, 0, [start[0] - 1, start[1], start[2]]);
     }
 
     /// Guards maps whose own script writes a variable of the second set, in arena matches and in others.
@@ -721,7 +779,8 @@ mod tests {
         set(&mut s, row, 7);
         assert_eq!(next_match(&mut s), Some(7));
         s.host_rule(rules::API_NAMES[rules::ROW_CATAPULT_TIME], 5).unwrap();
-        assert_eq!(next_match(&mut s), Some(5));
+        assert_eq!(s.scripts.vars.get(row).map(|v| v as u32), Some(5));
+        assert_eq!(next_match(&mut s), Some(9), "the choice ends with its match");
         set(&mut s, row, 20);
         s.take_rule_of_scripts(rules::ROW_CATAPULT_TIME);
         assert_eq!(s.arena.rules.v[rules::ROW_CATAPULT_TIME], 20);
@@ -749,7 +808,8 @@ mod tests {
         }
         assert_eq!(begin(&mut s), 1, "the host's");
         s.arena.rules.set(rules::ROW_GOAL_STOPS_TIME, 0);
-        assert_eq!(begin(&mut s), 1, "a player took it back");
+        assert_eq!(begin(&mut s), 1, "the host's again, after a player's choice");
+        assert_eq!(s.arena.rules.v[rules::ROW_GOAL_STOPS_TIME], 1);
         s.arena.private = false;
         assert_eq!(begin(&mut s), 0);
     }
