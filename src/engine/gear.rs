@@ -148,7 +148,7 @@ const MARK_SCOUT: [u8; 8] = [0xe7, 0xda, 0xbe, 0xe8, 0x48, 0x77, 0x82, 0x03];
 const GUN_SCOUT: u8 = 0x1e;
 const GUN_ROCKET: u8 = 0x2d;
 /// `DamageableHealthBroadcast` damage kinds (u32 at 20): explosions 4, ordnance 2.
-const HURT_EXPLOSION: u32 = 4;
+pub(super) const HURT_EXPLOSION: u32 = 4;
 /// A shot's body part for the head (`multiplier`'s markers).
 const PART_HEAD: u32 = 5;
 const HURT_ORDNANCE: u32 = 2;
@@ -1673,7 +1673,6 @@ impl Gear {
         self.bodies.get(&who).is_some_and(|(_, p)| in_brawler_room(*p))
     }
 
-    /// The player's last body position, if known.
     /// The space every message of the level's own objects begins with.
     pub fn space(&self) -> [u8; 8] {
         self.space

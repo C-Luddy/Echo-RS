@@ -117,9 +117,9 @@ fn add(s: &mut Session, c: &Call, ty: u64, value: f32, how: i32, seconds: Option
     let id = state.last_id;
     state.all.push(Modifier { object, part, id, ty, value, how, ends, owner });
     // In the original one without an end stays with whoever runs the script, too.
-    if let Some(seconds) = seconds.filter(|_| network && !s.scripts.silent) {
+    let player = slot_in(object).and_then(|slot| *s.slot_addr.get(slot)?);
+    if let (Some(seconds), Some(player)) = (seconds.filter(|_| network && !s.scripts.silent), player) {
         let net_id = |s: &Session, a: Option<SocketAddr>| a.map_or([0xff; 8], |a| s.gear.net_id(&a));
-        let target = slot_in(object).map_or(object.to_le_bytes(), |slot| net_id(s, s.slot_addr.get(slot).copied().flatten()));
         let mut body = vec![0; 32];
         body.extend_from_slice(&value.to_le_bytes());
         body.extend_from_slice(&how.to_le_bytes());
@@ -128,11 +128,9 @@ fn add(s: &mut Session, c: &Call, ty: u64, value: f32, how: i32, seconds: Option
         body.extend_from_slice(&net_id(s, owner.map(|o| o.0)));
         body.extend_from_slice(&(id as u64).to_le_bytes());
         body.extend_from_slice(&ty.to_le_bytes());
-        body.extend_from_slice(&target);
+        body.extend_from_slice(&net_id(s, Some(player)));
         body.extend_from_slice(&s.gear.space());
-        if let Some(anyone) = s.slot_addr.iter().flatten().next().copied() {
-            s.send_gear(anyone, Out::new(To::All, PROPERTY_MODIFIERS_ADD, body));
-        }
+        s.send_gear(player, Out::new(To::All, PROPERTY_MODIFIERS_ADD, body));
     }
     s.tell_scripts(Event { module: part, ..Event::about(ADDED, object) });
     give_to_rules(s, object);
@@ -192,6 +190,45 @@ pub fn before(s: &mut Session) {
 mod tests {
     use super::super::steps_players::tests::{actor, answers, match_with, run};
     use super::*;
+
+    /// The names as the game itself has them, by their hashes.
+    #[test]
+    fn the_names_are_the_games_own() {
+        let game = [
+            ("Damage Mod", 0x8dfc_1120_355e_a10c),
+            ("Damage Resistance", 0x6d25_483a_ece7_e70b),
+            ("Heal Mod", 0x3ee8_951b_69f2_8b62),
+            ("Wraith", 0x41d2_d02f_1b2a_1316),
+            ("Stun Immunity", 0x7782_2505_56b5_6f25),
+            ("Scan Immunity", 0x121c_264b_deaa_1ae3),
+            ("Explosion Immunity", 0x80b9_82a6_a216_490f),
+            ("Disable Objectives", 0x0673_a431_88ec_b475),
+        ];
+        for (name, hash) in game {
+            assert_eq!(symbol(name), hash, "{name}");
+        }
+        assert!([DAMAGE, RESISTANCE, HEAL].into_iter().chain(TAGS.map(|t| t.0)).all(|ty| game.iter().any(|g| g.1 == ty)));
+    }
+
+    /// 20 of an explosion, doubled by the one and a quarter taken off by the other; then half as much healing.
+    #[test]
+    fn damage_and_healing_go_by_them() {
+        let mut s = match_with(&[(0, TEAM_BLUE), (1, TEAM_ORANGE)]);
+        let [by, who] = [0, 1].map(|slot| s.slot_addr[slot].unwrap());
+        for (slot, ty, value) in [(0, "Damage Mod", 2.0), (1, "Damage Resistance", 0.25), (1, "Heal Mod", 0.5)] {
+            let inputs = format!(r#"{{"actor": {{"s": "{:016x}"}}, "modtype": {{"s": "{:016x}"}}, "val": {{"r": {value:.2}}}}}"#, actor(slot), symbol(ty));
+            run(&mut s, "R15NetPropertyModifierAddNode", &inputs);
+        }
+        let all = |s: &Session| {
+            let life = s.gear.script_life(&who);
+            life.health + life.shield
+        };
+        let full = all(&s);
+        s.gear.hurt(who, 20.0, crate::engine::gear::HURT_EXPLOSION, [0.0; 3], [0; 8], Some(by));
+        assert_eq!(all(&s), full - 30.0);
+        s.gear.script_heal(who, 10.0, None);
+        assert_eq!(all(&s), full - 25.0);
+    }
 
     #[test]
     fn values_add_up_change_the_rules_and_end() {

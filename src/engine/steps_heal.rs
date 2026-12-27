@@ -115,6 +115,8 @@ fn of_level(s: &Session, (object, part): (u64, u64)) -> Numbers {
 fn change(s: &mut Session, key: (u64, u64), how: impl FnOnce(&mut Bubble)) -> Act {
     let place = match s.scripts.state.heal.bubbles.iter().position(|b| b.key == key) {
         Some(place) => place,
+        // The game does nothing either for an object without a bubble.
+        None if !steps_values::values(s).is_some_and(|v| v.has(key.0, Field::BubbleRadius)) => return Act::Done,
         None if s.scripts.state.heal.bubbles.len() >= MOST_BUBBLES => return Act::Dropped,
         None => {
             let (numbers, last) = (of_level(s, key), s.scripts.frame_time());
@@ -143,7 +145,7 @@ fn set(s: &mut Session, c: &Call, how: impl FnOnce(&mut Numbers, f32)) -> Act {
 fn activate(s: &mut Session, c: &Call) -> Act {
     let (key, now) = (key(c), s.scripts.frame_time());
     let done = change(s, key, |b| (b.since, b.last, b.healed) = (Some(now), now, 0.0));
-    if done == Act::Done {
+    if done == Act::Done && find(s, key).is_some() {
         tell_numbers(s, key);
         // A player's own bubble is his game's to announce.
         if slot_in(key.0).is_none() {
@@ -312,6 +314,16 @@ mod tests {
         format!(r#"{{"actor": {{"s": "{OBJECT:016x}"}}, "component": {{"s": "{:016x}"}}{rest}}}"#, symbol("bubble"))
     }
 
+    #[test]
+    fn an_object_without_a_bubble_stays_without() {
+        let mut s = match_with_values("mpl_values_no_bubble", json!([row(OBJECT, "R15Team", "side", json!({"teammembership": {"i": 1}}))]));
+        step(&mut s, "R15NetHealBubbleSetMaxHealingNode", &on(r#", "arg1": {"r": 15.0}"#));
+        step(&mut s, "R15NetHealBubbleActivateNode", &on(""));
+        let who = s.slot_addr[0].unwrap();
+        assert!(s.scripts.state.heal.bubbles.is_empty());
+        assert!(!s.peers[&who].t.queued_reliable.iter().any(|m| [HEAL_BUBBLE_PARAMS, HEAL_BUBBLE_ACTIVATE].contains(&m.0)));
+    }
+
     /// 40 over 4 seconds for the blue player inside, nothing for the orange one beside him, and it stops at its limit.
     #[test]
     fn a_bubble_heals_its_side_over_its_time() {
@@ -323,8 +335,12 @@ mod tests {
         let who = [s.slot_addr[0].unwrap(), s.slot_addr[1].unwrap()];
         for a in who {
             s.gear.put_body(a, [1.0, 0.0, 0.0]);
-            s.gear.script_set_health(a, 30.0);
         }
+        for (a, by) in [(who[0], who[1]), (who[1], who[0])] {
+            s.gear.hurt(a, 60.0, crate::engine::gear::HURT_EXPLOSION, [0.0; 3], [0; 8], Some(by));
+        }
+        let life = |s: &Session| who.map(|a| s.gear.script_life(&a)).map(|life| life.health + life.shield);
+        let hurt = life(&s);
         let began = Instant::now();
         s.scripts.clock = Some(began);
         let sent = |s: &Session| s.peers[&who[0]].t.queued_reliable.iter().filter(|m| [HEAL_BUBBLE_PARAMS, HEAL_BUBBLE_ACTIVATE].contains(&m.0)).map(|m| m.1.len()).collect::<Vec<_>>();
@@ -333,14 +349,15 @@ mod tests {
         let to = |s: &mut Session, ms: u64| {
             s.scripts.clock = Some(began + Duration::from_millis(ms));
             before(s);
-            who.map(|a| s.gear.script_life(&a).health.round())
+            let now = life(s);
+            [0, 1].map(|k| (now[k] - hurt[k]).round())
         };
-        assert_eq!(to(&mut s, 1000), [40.0, 30.0]);
+        assert_eq!(to(&mut s, 1000), [10.0, 0.0]);
         let slot = |s: &mut Session| answers(s, &[("R15NetHealBubbleSlotActiveExpression", "isactive", &on(r#", "slot": {"i": 0}"#).replace("actor", "selfactor"))])[0].flag();
         assert!(slot(&mut s));
         step(&mut s, "R15NetHealBubbleSetMaxHealingNode", &on(r#", "arg1": {"r": 15.0}"#));
-        assert_eq!(to(&mut s, 3000), [45.0, 30.0]);
-        assert_eq!(to(&mut s, 9000), [45.0, 30.0]);
+        assert_eq!(to(&mut s, 3000), [15.0, 0.0]);
+        assert_eq!(to(&mut s, 9000), [15.0, 0.0]);
         assert!(settled(&s) && !slot(&mut s));
         assert!(s.scripts.heard.iter().any(|e| e.name == OFF && e.object == OBJECT && e.module == symbol("bubble")));
     }

@@ -120,6 +120,11 @@ impl Values {
         self.list(object, component, field).first()
     }
 
+    /// Whether the object has a component of the kind this field belongs to, with or without a value.
+    pub fn has(&self, object: u64, field: Field) -> bool {
+        self.first.contains_key(&(object, field))
+    }
+
     /// Every object's value of this field, and the object.
     pub fn all(&self, field: Field) -> impl Iterator<Item = (u64, &[SetValue])> {
         self.held.iter().filter(move |(key, _)| key.2 == field).map(|(key, values)| (key.0, &**values))

@@ -842,7 +842,7 @@ pub(super) mod tests {
                 ("R15NetCaptureVolumeAlignmentConversionTimeExpression" | "R15NetPayloadDistAlongTrackExpression", _) => "real",
                 ("R15NetCaptureVolumeNumClaimsExpression", _) => "int",
                 ("R15MaxHealthExpression" | "R15MaxShieldExpression", _) | (_, "maxhealth" | "maxshield" | "priority" | "mass" | "output.y" | "loddistance") => "real",
-                ("SinDegreesExpression" | "CosDegreesExpression", _) => "real",
+                ("SinDegreesExpression" | "CosDegreesExpression" | "R15NetPropertyModifierValueExpression", _) => "real",
                 ("R15NetConfigIntExpression", "output") => "int",
                 (_, "lastgoaldiscspeed" | "distancethrown" | "goaltime") => "real",
                 (_, "lastgoaltype" | "lastpersontoscoreuserid" | "numberofusers") => "int",

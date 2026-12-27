@@ -117,6 +117,10 @@ fn radius(s: &Session, object: u64, part: u64, stays: bool, since: Option<Instan
 
 fn ping(s: &mut Session, c: &Call) -> Act {
     let ((object, part), now) = (part_in(c, 0, 1), s.scripts.frame_time());
+    // The game does nothing either for an object without a sensor.
+    if !has(s, object, Field::SensorFar) {
+        return Act::Done;
+    }
     let sensors = &mut s.scripts.state.sensors.sensors;
     match sensors.iter().position(|x| (x.object, x.part) == (object, part)) {
         Some(k) => sensors[k].since = Some(now),
@@ -175,12 +179,19 @@ fn reached(s: &mut Session, object: u64, radius: f32) -> u32 {
     slots.filter(|(_, who)| who.is_some_and(near)).fold(0, |bits, (slot, _)| bits | 1 << slot)
 }
 
-/// Puts a plug into a socket or takes it out. A socket or plug that is taken stays as it is.
+fn has(s: &Session, object: u64, field: Field) -> bool {
+    steps_values::values(s).is_some_and(|v| v.has(object, field))
+}
+
+/// Puts a plug into a socket or takes it out. A socket or plug that is taken stays as it is. To take it out, one of the
+/// two is enough.
 fn link(s: &mut Session, c: &Call) -> Act {
-    let (socket, plug) = (part_in(c, 0, 1), part_in(c, 2, 3));
+    let (mut socket, mut plug) = (part_in(c, 0, 1), part_in(c, 2, 3));
+    let is_socket = has(s, socket.0, Field::SocketLinked);
+    let is_pair = is_socket && has(s, plug.0, Field::PlugLinked);
     let links = &mut s.scripts.state.sensors.links;
     if c.flag(4) {
-        if links.iter().any(|l| l.plug == plug || l.socket == socket) {
+        if !is_pair || links.iter().any(|l| l.plug == plug || l.socket == socket) {
             return Act::Done;
         }
         if links.len() >= MOST_LINKS {
@@ -190,8 +201,9 @@ fn link(s: &mut Session, c: &Call) -> Act {
         let place = s.scripts.state.objects.place(socket.0);
         s.scripts.state.objects.stand(plug.0, place.at, place.turn);
     } else {
-        let Some(k) = links.iter().position(|l| l.plug == plug && l.socket == socket) else { return Act::Done };
-        links.swap_remove(k);
+        let Some(k) = links.iter().position(|l| if is_socket { l.socket == socket } else { l.plug == plug }) else { return Act::Done };
+        let link = links.swap_remove(k);
+        (socket, plug) = (link.socket, link.plug);
     }
     let fields = if c.flag(4) { [Field::SocketLinked, Field::PlugLinked] } else { [Field::SocketFreed, Field::PlugFreed] };
     for ((object, part), field) in [socket, plug].into_iter().zip(fields) {
@@ -231,6 +243,9 @@ mod tests {
         let mut at = |ms: u64| {
             s.scripts.clock = Some(began + Duration::from_millis(ms));
             before(&mut s);
+            let who = s.slot_addr[1].unwrap();
+            let far = s.scripts.state.sensors.sensors.iter().map(|x| (x.seen, x.since.is_some(), radius(&s, x.object, x.part, x.stays, x.since))).collect::<Vec<_>>();
+            eprintln!("TRACE {far:?} {:?} team {:?} immune {} place {:?}", s.gear.body_pos(who), s.gear.teams.get(&who), s.gear.immune(&who, "scan_imm"), s.scripts.state.objects.place(OBJECT).at);
             [0, 1].map(|slot| {
                 let q = format!(r#"{{"actor": {{"s": "{:016x}"}}}}"#, actor(slot));
                 answers(&mut s, &[("R15NetSensorTargetIsDetectedExpression", "output", &q)])[0].flag()
@@ -245,7 +260,10 @@ mod tests {
     #[test]
     fn a_plug_goes_into_one_socket_and_out() {
         let done = symbol("plugged_in_here");
-        let mut s = match_with_values("mpl_values_socket", json!([row(OTHER, "R14SocketPlug", "plug", json!({"linkevent": {"s": format!("{done:016x}")}}))]));
+        let mut s = match_with_values("mpl_values_socket", json!([
+            row(OBJECT, "R14Socket", "socket", json!({"unlinkevent": {"s": format!("{done:016x}")}})),
+            row(OTHER, "R14SocketPlug", "plug", json!({"linkevent": {"s": format!("{done:016x}")}})),
+        ]));
         let step = |on: bool| format!(r#"{{"socketactor": {{"s": "{OBJECT:016x}"}}, "socketplugactor": {{"s": "{OTHER:016x}"}}, "link": {{"b": {on}}}}}"#);
         let ask = |s: &mut Session| answers(s, &[("R15IsSocketPlugLinkedExpression", "output", &format!(r#"{{"actor": {{"s": "{OTHER:016x}"}}}}"#))])[0].int();
         run(&mut s, "R15LinkSocketNode", &step(true));

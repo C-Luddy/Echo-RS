@@ -213,6 +213,17 @@ pub const ACTS: &[&str] = &[
     "R15NetRequestConnectedObjectTeleportNode",
     // Only the player's own game looks at it, before it asks for an object; the server's answer doesn't.
     "R15NetTouchInteractSetStealNode",
+    // The link flag is read only on a player's own machine, when it looks for a socket near the plug in his hand; the
+    // other flag says whether his hand finds a plug that is in. The server takes over the link his game reports.
+    "R15EnableNetSocketLinksNode",
+    "R15EnableSocketLinksNode",
+    // No level of the game has a tether, so the step finds none there either.
+    "R15NetTetherActivateNode",
+    "R15NetTetherClearTargetNode",
+    "R15NetTetherDeactivateNode",
+    "R15NetTetherReattachNode",
+    // Only a payload has a mover, and it sets the mover's speed anew each frame before the mover reads it.
+    "R15NetTrackMoverSetSpeedNode",
     // Both only go into how the player who holds the platform moves.
     "R15PlatformSetAddedBoostNode",
     "R15PlatformSetBoostModifierNode",

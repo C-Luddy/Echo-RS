@@ -328,6 +328,13 @@ pub fn steps() -> Vec<HostStep<Session>> {
         }),
         HostStep::act("EnableComponentNode", SWITCH, switch_part),
         HostStep::act("EnableScriptActorComponentNode", SWITCH, switch_part),
+        HostStep::act("R15NetRemoteVolumeQuerySetRadiusNode", &["actor", "component", "arg1"], |s, c| {
+            let radius = c.real(2);
+            if !radius.is_nan() {
+                s.scripts.state.objects.set_zone_radius(own_if_unset(c, 0), c.symbol(1), radius.clamp(0.0, 10_000.0));
+            }
+            Act::Done
+        }),
         HostStep::act("EnablePlatformNode", SWITCH, switch_part),
         HostStep::act("R15ENABLEPLATFORMNODE", SWITCH, switch_part),
         HostStep::act("R15ENABLEBUTTONINTERACTNODE", SWITCH, switch_part),
@@ -597,6 +604,13 @@ impl State {
     fn switch_zones(&mut self, actor: u64, which: impl Fn(u64) -> bool, on: bool) {
         if let Some(o) = self.row(actor).and_then(|row| self.objects.get(row)) {
             self.zones.switch_parts(o.zones(), which, on);
+        }
+    }
+
+    /// The radius of an object's player zone; a zone that is a box keeps its size.
+    fn set_zone_radius(&mut self, actor: u64, part: u64, radius: f32) {
+        if let Some(o) = self.row(actor).and_then(|row| self.objects.get(row)) {
+            self.zones.set_radius(o.zones(), |name| is_nobody(part) || name == part, [PLAYER_ENTERED, PLAYER_LEFT], radius);
         }
     }
 
@@ -1439,6 +1453,31 @@ pub mod tests {
         walk(s, 0, 1.0);
         before(s);
         assert!(s.scripts.heard.drain(..).all(|e| e.module == OTHER && [LEFT, OUT].contains(&e.name)));
+    }
+
+    /// A player zone's ball grows over a player who stands still; an ordinary zone beside it keeps its size.
+    #[test]
+    fn a_player_zone_gets_another_radius() {
+        let s = &mut yard(&[(0, TEAM_BLUE)]);
+        let mut map = map();
+        let blue = map.places.zones[1].object;
+        let ball = |events: [u64; 2]| echo_server_map::Zone {
+            positions: vec![echo_server_map::Shape::Sphere { centre: [0.0; 3], radius: 2.0 }],
+            says_enter: Some(events[0]),
+            says_leave: Some(events[1]),
+            ..box_of(blue, "ball", 0.0, PART, true)
+        };
+        map.places.zones = vec![ball([PLAYER_ENTERED, PLAYER_LEFT]), ball([IN, OUT])];
+        start(&mut s.scripts.state.objects, &map).unwrap();
+        walk(s, 0, 4.0);
+        before(s);
+        assert!(s.scripts.heard.drain(..).next().is_none());
+        for (radius, told) in [("5", PLAYER_ENTERED), ("3", PLAYER_LEFT)] {
+            run(s, "R15NetRemoteVolumeQuerySetRadiusNode", &format!("actor s {BLUE_PLATE}, component s {PART:016x}, arg1 r {radius}"));
+            before(s);
+            let names: Vec<_> = s.scripts.heard.drain(..).map(|e| e.name).collect();
+            assert!(names.contains(&told) && !names.contains(&IN), "radius {radius}: {names:x?}");
+        }
     }
 
     /// Moving, turning and hanging objects; a zone goes with its object.
