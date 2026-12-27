@@ -375,14 +375,6 @@ impl Host for Session {
         steps_sources::version(self, source)
     }
 
-    fn parts_switched(&mut self) -> u64 {
-        self.scripts.state.objects.objects.switched
-    }
-
-    fn script_is_on(&mut self, object: u64, part: u64) -> bool {
-        steps_objects::script_is_on(self, object, part)
-    }
-
     fn out_of_time(&mut self) -> bool {
         self.scripts.gate.sweep(&mut self.fleet_out);
         self.scripts.until.is_some_and(|t| self.scripts.now() >= t)

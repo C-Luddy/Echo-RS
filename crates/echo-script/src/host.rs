@@ -27,19 +27,6 @@ pub trait Host: Sized + 'static {
         let _ = event;
     }
 
-    /// How often a part of an object was switched on or off, by scripts too. Only a new count makes the map ask
-    /// [`Host::script_is_on`].
-    fn parts_switched(&mut self) -> u64 {
-        0
-    }
-
-    /// Whether `object`'s script of this name is on. One that is off stands still: it hears events and gets calls, but does
-    /// nothing until it is on again.
-    fn script_is_on(&mut self, object: u64, name: u64) -> bool {
-        let _ = (object, name);
-        true
-    }
-
     /// How often what [`HostStep::reads`] calls `source` has changed. It may count too much, never too little: a script that
     /// only asks sleeps until the count is another one.
     fn version(&mut self, source: u8) -> u64 {

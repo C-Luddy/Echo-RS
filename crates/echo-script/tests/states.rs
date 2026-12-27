@@ -9,38 +9,16 @@ const TICK: i64 = 10_000;
 #[derive(Default)]
 struct Server {
     said: Vec<i32>,
-    /// Which scripts were switched off, and how often that changed.
-    off: Vec<(u64, u64)>,
-    switched: u64,
 }
 
 impl Host for Server {
     fn steps() -> &'static [HostStep<Self>] {
         const {
-            &[
-                HostStep::act("Say", &["n"], |server: &mut Server, call: &Call| {
-                    server.said.push(call.int(0));
-                    Act::Done
-                }),
-                HostStep::act("TurnOnOrOff", &["actor", "component", "enable"], |server: &mut Server, call: &Call| {
-                    let script = (call.symbol(0), call.symbol(1));
-                    server.off.retain(|off| *off != script);
-                    if !call.flag(2) {
-                        server.off.push(script);
-                    }
-                    server.switched += 1;
-                    Act::Done
-                }),
-            ]
+            &[HostStep::act("Say", &["n"], |server: &mut Server, call: &Call| {
+                server.said.push(call.int(0));
+                Act::Done
+            })]
         }
-    }
-
-    fn parts_switched(&mut self) -> u64 {
-        self.switched
-    }
-
-    fn script_is_on(&mut self, object: u64, name: u64) -> bool {
-        !self.off.contains(&(object, name))
     }
 }
 
@@ -97,23 +75,6 @@ fn a_state_is_covered_and_comes_back() {
     assert_eq!(said[..6], [1, 4, 11, 12, 5, 99], "the first Pop expects another state and does nothing");
     assert!(said.len() > 20 && said[6..].iter().all(|n| *n == 3), "from then on the state goes on in every frame: {said:?}");
     assert_eq!(map.variable(0, "(state)"), Value::Symbol(0xa));
-}
-
-/// Bug: a script that another switched off went on. It stands still, and goes on where it was. Its waits run out meanwhile.
-#[test]
-fn a_script_that_is_switched_off_stands_still() {
-    let wait = |id: u32, time: &str, next: i32| format!(r#"{{"id":"{id}","do":"DelayNode","in":{{"time":{{"r":{time}}}}},"next":[{next}]}}"#);
-    let switch = |id: &str, on: bool, next: i32| {
-        change(id, "TurnOnOrOff", &format!(r#""actor":{{"s":"0000000000000002"}},"component":{{"s":"000000000000000a"}},"enable":{{"b":{on}}}"#), next)
-    };
-    let script = |name: &str, steps: Vec<String>| {
-        format!(r#"{{"program":1,"name":"{name}","starts":[{{"on":"start","step":0}}],"steps":[{}],"values":[]}}"#, steps.join(","))
-    };
-    let first = script("first", vec![wait(1, "0.055", 1), switch("2", false, 2), wait(3, "0.2", 3), say(50), switch("4", true, 5), say(51)]);
-    let steps = first.replace(&format!("{},{}", say(50), switch("4", true, 5)), &format!("{},{}", say(50).replace("[]", "[4]"), switch("4", true, 5)));
-    let other = script("other", vec![say(1).replace("[]", "[1]"), wait(2, "0.1", 2), say(2).replace("[]", "[3]"), wait(3, "0.1", 4), say(3)]);
-    let (_, said) = play(&[steps, other], 50);
-    assert_eq!(said, [1, 50, 51, 2, 3]);
 }
 
 /// Guards that a script's own list begins only when another script runs it, that it can be stopped and run again, and

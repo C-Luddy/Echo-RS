@@ -158,8 +158,6 @@ pub struct Map<H> {
     /// The script at which the host's time ran out. The next frame goes on there; events wait until all have had their
     /// turn, or a thread that would wait for one next could miss it.
     put_off: Option<usize>,
-    /// [`Host::parts_switched`], as of the last look.
-    parts_switched: u64,
     work: u32,
     /// The most work of this frame.
     most_work: u32,
@@ -255,7 +253,6 @@ impl<H: Host> Map<H> {
             limits,
             began: None,
             put_off: None,
-            parts_switched: 0,
             work: 0,
             most_work: 0,
             player_work: 0,
@@ -443,7 +440,6 @@ impl<H: Host> Map<H> {
             self.hand_out(sent, Script::event, u32::MAX);
         }
         self.shared.sent = all_sent;
-        self.look_what_is_on(host);
         if self.stopped {
             if let Some(script) = self.scripts.iter().find(|s| s.stopped && !s.optional) {
                 return Some(End::Script(script.id as usize));
@@ -525,10 +521,7 @@ impl<H: Host> Map<H> {
                 break;
             };
             next = k + 1;
-            if self.scripts.get(k).is_none_or(|s| s.stopped || s.off) {
-                if let Some(due) = self.shared.due.get_mut(k) {
-                    *due = (i64::MAX, Default::default());
-                }
+            if self.scripts.get(k).is_none_or(|s| s.stopped) {
                 continue;
             }
             let left = self.most_work - self.work;
@@ -567,20 +560,6 @@ impl<H: Host> Map<H> {
             {
                 script.answered(program, answer.to, outputs.as_ref());
                 self.shared.wake(id);
-            }
-        }
-    }
-
-    /// Scripts switch each other off. As in the game, that counts from the next frame on.
-    fn look_what_is_on(&mut self, host: &mut H) {
-        let switched = host.parts_switched();
-        if std::mem::replace(&mut self.parts_switched, switched) == switched {
-            return;
-        }
-        for script in &mut self.scripts {
-            let on = [script.part, script.module].into_iter().all(|name| host.script_is_on(script.actor, name));
-            if std::mem::replace(&mut script.off, !on) && on {
-                self.shared.wake(script.id as usize);
             }
         }
     }

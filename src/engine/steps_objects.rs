@@ -1273,11 +1273,6 @@ fn switch_part(s: &mut Session, c: &Call) -> Act {
     Act::Done
 }
 
-pub(super) fn script_is_on(s: &Session, object: u64, part: u64) -> bool {
-    let objects = &s.scripts.state.objects.objects;
-    objects.part_is_on(object, part) && objects.part_is_on(object, SCRIPT_PART)
-}
-
 /// For the steps that are named after one kind of part, which they mean if the script gives no type.
 fn switch_kind(s: &mut Session, c: &Call, kind: u64) -> Act {
     let ty = if is_nobody(c.symbol(2)) { kind } else { c.symbol(2) };
@@ -1650,18 +1645,6 @@ pub mod tests {
         assert_eq!(flag(s, "LevelLoadedExpression", level), Value::Flag(true));
         run(s, "LoadLevelNode", "levels.used i 1, levels.0.levelname s 8bc4e803aadc5006");
         assert_eq!(flag(s, "LevelEnabledExpression", level), Value::Flag(true));
-    }
-
-    /// Bug: a script that another had switched off went on.
-    #[test]
-    fn scripts_ask_whether_their_part_is_on() {
-        let s = &mut yard(&[]);
-        let (plate, before) = (u64::from_str_radix(BLUE_PLATE, 16).unwrap(), s.parts_switched());
-        run(s, "EnableComponentNode", &format!("actor s {BLUE_PLATE}, component s 00000000000000e4, type s {SCRIPT_PART:016x}, enable b false"));
-        assert!(s.parts_switched() != before);
-        assert_eq!([0xe4, 0xe5].map(|part| s.script_is_on(plate, part)), [false, true], "that one alone");
-        run(s, "EnableComponentsNode", &format!("actor s {BLUE_PLATE}, type s {SCRIPT_PART:016x}, enable b false"));
-        assert!(!s.script_is_on(plate, 0xe5), "all of them");
     }
 
     /// A box of a zone for players on `object`.

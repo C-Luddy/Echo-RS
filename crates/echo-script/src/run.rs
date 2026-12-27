@@ -275,8 +275,6 @@ pub(crate) struct Script {
     /// Its turns, and its work in all, since [`crate::Map::busiest`] was asked.
     pub turns: u32,
     pub worked: u64,
-    /// Its part of the object is switched off.
-    pub off: bool,
     told_dropped: bool,
     /// Since when the server drops steps of it, and when it last did.
     flood_since: i64,
@@ -346,7 +344,6 @@ impl Script {
             told_stopped: false,
             turns: 0,
             worked: 0,
-            off: false,
             told_dropped: false,
             flood_since: 0,
             flood_last: i64::MIN,
