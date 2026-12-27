@@ -29,6 +29,9 @@ use motions::Motions;
 use objects::{Objects, Place, Turn, V3, off};
 use zones::{Crossing, Zones};
 
+/// In the flags of an object's transform: it comes loose when what it hangs on is switched off.
+const DETACH_ON_PARENT_DISABLE: i32 = 0x10;
+
 /// Component types that mean something on a server, by the game's names.
 const TRANSFORM: u64 = 0xabfe_651c_8d26_0515;
 const PHYSICS_PART: u64 = 0x5b8c_c538_e22a_d937;
@@ -838,11 +841,14 @@ pub fn start(state: &mut State, map: &ServerMap) -> Result<(), String> {
     for motion in map.motions.iter().filter(|m| !m.on) {
         objects.switch_part(motion.object.actor, motion.part, false);
     }
-    let motions = Motions::new(&map.motions, |actor| objects.row(actor, None));
+    let mut motions = Motions::new(&map.motions, |actor| objects.row(actor, None));
+    motions.hang(|row| objects.above(row));
+    let flagged = map.scripts.values.parts(echo_server_map::Field::TransformFlags);
+    let loose = flagged.filter(|(.., flags)| matches!(flags, echo_server_map::SetValue::Int(flags) if flags & DETACH_ON_PARENT_DISABLE != 0)).map(|(object, ..)| object).collect();
 
     let levels = map.levels.iter().map(|l| (l.level, true)).collect();
     let walls_changed = Vec::with_capacity(walls.len());
-    *state = State { on: true, objects, motions, zones: table, disc, levels, wall_starts, walls_changed, said: Vec::with_capacity(MOST_SAID), ..State::default() };
+    *state = State { on: true, objects, motions, loose, zones: table, disc, levels, wall_starts, walls_changed, said: Vec::with_capacity(MOST_SAID), ..State::default() };
     Ok(())
 }
 
@@ -1019,8 +1025,9 @@ pub(super) fn move_on(s: &mut Session, of: Option<u64>) {
     motions.go(scripts.frames, frame_hz(), of, is_off, |step| steps.push(step));
     for step in steps {
         let goes = step.went.is_some() && moved <= echo_server_map::limits::MOVED_BY_MOTIONS;
-        if let Some(place) = objects.get(step.row).map(|o| step.place(&o.world)).filter(|_| goes) {
-            objects.put(step.row, place, false, |row, o| {
+        let now = objects.get(step.row).map(|o| if step.under_parent { o.local } else { o.world });
+        if let Some(place) = now.map(|now| step.place(&now)).filter(|_| goes) {
+            objects.put(step.row, place, step.under_parent, |row, o| {
                 moved += 1;
                 carry(zones, walls_changed, row, o);
             });
@@ -1406,7 +1413,7 @@ pub mod tests {
             wait_ms: 0,
             spin,
             on: true,
-            says: None,
+            ..Default::default()
         }).collect();
         state.motions = Motions::new(&motions, |actor| state.objects.row(actor, None));
     }
@@ -1828,6 +1835,7 @@ pub mod tests {
             spin: [0.0; 3],
             on: true,
             says: Some(LAUNCHED),
+            ..Default::default()
         };
         let state = &mut s.scripts.state.objects;
         let row = state.row(door).unwrap();
@@ -1867,9 +1875,8 @@ pub mod tests {
             speed_mps: 2.0,
             repeat: echo_server_map::Repeat::BackAndForth,
             wait_ms: 0,
-            spin: [0.0; 3],
             on: true,
-            says: None,
+            ..Default::default()
         }).collect();
         state.motions = Motions::new(&motions, |_| Some(0));
         state.objects.work = 0;
@@ -1904,9 +1911,7 @@ pub mod tests {
             speed_mps: f64::from(objects::dot(objects::sub(points[to], points[from]), objects::sub(points[to], points[from])).sqrt() / took),
             repeat: echo_server_map::Repeat::Once,
             wait_ms: 0,
-            spin: [0.0; 3],
-            on: false,
-            says: None,
+            ..Default::default()
         }).collect();
         let state = &mut s.scripts.state.objects;
         let row = state.row(door).unwrap();

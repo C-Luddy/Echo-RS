@@ -69,6 +69,9 @@ pub mod limits {
     pub const LIST_VALUES: usize = 1_024;
     pub const ALL_LIST_VALUES: usize = 4_096;
     pub const BIT_FIELDS: usize = 1_024;
+    pub const BLACKBOARDS: usize = 1_024;
+    /// Of one blackboard, and of all together.
+    pub const BOARD_VALUES: usize = 4_096;
     /// Rows of `scripts.values`, the fields of one, the values of one field, and all of a file.
     pub const VALUE_ROWS: usize = 4_096;
     pub const VALUE_FIELDS: usize = 32;

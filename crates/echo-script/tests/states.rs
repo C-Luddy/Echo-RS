@@ -111,6 +111,24 @@ fn a_script_runs_stops_and_waits_for_another() {
     assert_eq!(map.variable(1, "who"), Value::Symbol(7));
 }
 
+/// Guards that a script is found by the name of its part as well as by its hash, and so are its events.
+#[test]
+fn a_script_goes_by_the_name_of_its_part() {
+    let on = r#""actor":{"a":"0000000000000002"},"script":{"s":"00000000000000f1"}"#;
+    let caller = format!(r#"{{"program":1,"name":"caller","starts":[{{"on":"start","step":0}}],"steps":[{}],"vars":[],"values":[]}}"#, [change("1", "RunScriptNode", on, 1), say(50)].join(","));
+    let sends = r#"{"id":"3","do":"SendEventNode","in":{"name":{"s":"00000000000000e1"}},"next":[]}"#;
+    let hears = |part: &str, step: u32| format!(r#"{{"on":"event","event":"00000000000000e1","component":{{"s":"{part}"}},"step":{step}}}"#);
+    let called = format!(
+        r#"{{"program":1,"name":"called","starts":[{},{}],"run":[{{"step":0}}],"steps":[{sends},{},{}],"vars":[],"values":[]}}"#,
+        hears("00000000000000f1", 1), hears("00000000000000f2", 2), say(1), say(2),
+    );
+    let load = |text: &str| Arc::new(Program::load(text, &Limits::default()).unwrap());
+    let rows = vec![Row::new(load(&caller), 1, 9), Row::new(load(&called), 2, 10).part(0xf1)];
+    let (mut map, mut server) = (Map::new(rows, 7, Limits::default()).unwrap(), Server::default());
+    (1..5).for_each(|n| assert_eq!(map.frame(n * TICK, &mut server), None));
+    assert_eq!(server.said, [50, 1]);
+}
+
 /// Guards changes from another object's script, and that only one at a time changes a stack.
 #[test]
 fn another_script_changes_the_state_and_asks_for_it() {

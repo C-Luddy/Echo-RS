@@ -161,7 +161,7 @@ impl<H: Host> Programs<H> {
     fn row(&self, loaded: &Loaded, i: usize) -> Result<Option<Row<H>>, Problem> {
         let run = &loaded.map.scripts.run[i];
         let Some(program) = &self.programs[run.program] else { return Ok(None) };
-        let mut row = Row::new(program.clone(), run.object.actor, run.module);
+        let mut row = Row::new(program.clone(), run.object.actor, run.module).part(run.component);
         if run.optional {
             row = row.optional();
         }

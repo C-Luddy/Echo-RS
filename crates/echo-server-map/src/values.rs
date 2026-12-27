@@ -69,6 +69,8 @@ pub enum Field {
     TrackNext,
     TrackFlags,
     AliasOf,
+    /// 0x10: it comes loose when what it hangs on is switched off.
+    TransformFlags,
     TurretRange,
     /// Seconds between two shots.
     TurretRate,
@@ -158,6 +160,7 @@ const FIELDS: &[(Field, &str, &str, Holds)] = &[
     (Field::TrackNext, "R15TrackPoint", "nexttrack", Holds::Symbol),
     (Field::TrackFlags, "R15TrackPoint", "flags", Holds::Int),
     (Field::AliasOf, "ncaActorAlias", "aliasedactor", Holds::Symbol),
+    (Field::TransformFlags, "ncaTransform", "component_flags", Holds::Int),
     (Field::TurretRange, "R15NetAutoTarget", "maxtargetdistance", Holds::Real),
     (Field::TurretRate, "R15NetAutoTarget", "firerate", Holds::Real),
     (Field::TurretDamage, "R15NetAutoTarget", "damage", Holds::Real),

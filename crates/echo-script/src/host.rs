@@ -251,6 +251,8 @@ pub struct Call<'a> {
     pub actor: u64,
     /// The script's own hash.
     pub module: u64,
+    /// The name of the script's part on its object.
+    pub part: u64,
     /// The object the event was about that began this thread, or [`Event::NOBODY`].
     pub object: u64,
     /// The player that event came from, or [`Event::NOBODY`].

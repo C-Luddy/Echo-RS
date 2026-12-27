@@ -21,6 +21,12 @@ struct Motion {
     repeat: Repeat,
     /// Its own event for the end of a way that isn't repeated.
     says: Option<u64>,
+    /// `from` and `way` are to go along with what the object hangs on, and do.
+    with_parent: bool,
+    under_parent: bool,
+    turns_only: bool,
+    /// At its end it goes on standing there and says so in every frame.
+    stays_on: bool,
     wait: f64,
     axis: V3,
     /// Radians a second about `axis`.
@@ -41,7 +47,10 @@ struct Motion {
 impl Motion {
     /// Goes on for `seconds`. Where its object is now and how far it turned, if it moved, whether that was the end, and
     /// where it turned round.
-    fn go(&mut self, seconds: f64) -> (Option<(V3, f32)>, bool, Option<Turned>) {
+    fn go(&mut self, seconds: f64) -> (Option<(Option<V3>, f32)>, bool, Option<Turned>) {
+        if self.turns_only {
+            return ((self.turns != 0.0).then_some((None, self.turns * seconds as f32)), false, None);
+        }
         if self.still_waits > 0.0 {
             self.still_waits = (self.still_waits - seconds).max(0.0);
         } else if self.goes {
@@ -50,7 +59,7 @@ impl Motion {
         let (mut ended, mut turned) = (false, None);
         if self.done > 1.0 {
             match self.repeat {
-                Repeat::Once => (self.done, ended) = (1.0, true),
+                Repeat::Once => (self.done, ended) = (1.0, !self.stays_on),
                 Repeat::BackAndForth => (self.done, self.back, turned) = (1.0, true, Some(Turned::AtTheEnd)),
                 Repeat::Again => (self.done, self.still_waits) = (0.0, self.wait),
             }
@@ -64,7 +73,7 @@ impl Motion {
         }
         self.shown = self.done;
         let at = std::array::from_fn(|k| self.from[k] + self.way[k] * self.done as f32);
-        (Some((at, self.turns * seconds as f32)), ended, turned)
+        (Some((Some(at), self.turns * seconds as f32)), ended, turned)
     }
 }
 
@@ -81,10 +90,12 @@ pub struct Step {
     pub row: usize,
     pub actor: u64,
     pub part: u64,
-    /// Where it is now, and how it turned.
-    pub went: Option<(V3, objects::Turn)>,
+    /// Where it is now, if it went anywhere, and how it turned.
+    pub went: Option<(Option<V3>, objects::Turn)>,
+    /// That is under what the object hangs on, not in the level.
+    pub under_parent: bool,
     pub ended: bool,
-    /// The motion's own event for its end.
+    /// The motion's own event, if it is at its end.
     pub says: Option<u64>,
     pub turned: Option<Turned>,
 }
@@ -112,13 +123,17 @@ impl Motions {
                 pace: m.speed_mps / way.iter().map(|x| x * x).sum::<f64>().sqrt(),
                 repeat: m.repeat,
                 says: m.says,
+                with_parent: m.with_parent,
+                under_parent: false,
+                turns_only: m.turns_only,
+                stays_on: m.stays_on,
                 wait: f64::from(m.wait_ms) / 1000.0,
                 axis: spin,
                 turns: objects::dot(spin, spin).sqrt(),
                 running: m.on,
                 goes: true,
-                done: 0.0,
-                shown: 0.0,
+                done: m.begins_at,
+                shown: m.begins_at,
                 back: false,
                 still_waits: f64::from(m.wait_ms) / 1000.0,
                 frame: 0,
@@ -127,6 +142,16 @@ impl Motions {
         all.sort_by_key(|m| m.actor);
         let running = (0..).zip(&all).filter(|(_, m)| m.running).map(|(i, _)| i).collect();
         Motions { all, running }
+    }
+
+    /// Lets the ways that go along with a parent do so. `parent`: where the parent of a row's object is now.
+    pub fn hang(&mut self, parent: impl Fn(usize) -> Option<Place>) {
+        for m in self.all.iter_mut().filter(|m| m.with_parent) {
+            let Some(parent) = parent(m.row.into()) else { continue };
+            let from = parent.inward(m.from);
+            m.way = objects::sub(parent.inward(objects::add(m.from, m.way)), from);
+            (m.from, m.under_parent) = (from, true);
+        }
     }
 
     pub fn at_rest(&self) -> bool {
@@ -174,12 +199,15 @@ impl Motions {
         }
     }
 
-    /// The point of a motion's way that is nearest to `to`, and how much of the way is behind it there.
-    pub fn nearest(&self, actor: u64, part: Option<u64>, to: V3) -> Option<(f32, V3)> {
+    /// The point of a motion's way that is nearest to `to`, and how much of the way is behind it there. `parent`: as for
+    /// [`Motions::hang`].
+    pub fn nearest(&self, actor: u64, part: Option<u64>, to: V3, parent: impl Fn(usize) -> Option<Place>) -> Option<(f32, V3)> {
         let m = self.all[self.range(actor)].iter().find(|m| part.is_none_or(|part| m.part == part))?;
+        let parent = parent(m.row.into()).filter(|_| m.under_parent).unwrap_or_default();
+        let to = parent.inward(to);
         let length = objects::dot(m.way, m.way);
         let t = if length > 0.0 { (objects::dot(objects::sub(to, m.from), m.way) / length).clamp(0.0, 1.0) } else { 0.0 };
-        Some((t, objects::add(m.from, m.way.map(|x| t * x))))
+        Some((t, parent.outward(objects::add(m.from, m.way.map(|x| t * x)))))
     }
 
     fn range(&self, actor: u64) -> Range<usize> {
@@ -220,9 +248,10 @@ impl Motions {
             if ended {
                 (m.running, m.done, m.shown, m.still_waits) = (false, 0.0, 0.0, 0.0);
             }
-            if went.is_some() || ended || turned.is_some() {
+            let says = m.says.filter(|_| ended || m.stays_on && m.done >= 1.0);
+            if went.is_some() || ended || turned.is_some() || says.is_some() {
                 let went = went.map(|(at, angle)| (at, about(m.axis, angle)));
-                tell(Step { row: m.row.into(), actor: m.actor, part: m.part, went, ended, says: m.says.filter(|_| ended), turned });
+                tell(Step { row: m.row.into(), actor: m.actor, part: m.part, went, under_parent: m.under_parent, ended, says, turned });
             }
             !ended
         });
@@ -230,9 +259,9 @@ impl Motions {
 }
 
 impl Step {
-    /// The object's place after it.
+    /// The object's place after it, `now` and the answer both where `under_parent` says.
     pub fn place(&self, now: &Place) -> Place {
-        self.went.map_or(*now, |(at, turned)| Place { at, turn: objects::whole_turn(both(now.turn, turned)), ..*now })
+        self.went.map_or(*now, |(at, turned)| Place { at: at.unwrap_or(now.at), turn: objects::whole_turn(both(now.turn, turned)), ..*now })
     }
 }
 
@@ -241,9 +270,9 @@ mod tests {
     #[test]
     fn the_nearest_point_stays_on_the_way() {
         let motions = Motions::new(&[motion(7, 1, 10.0, 1.0)], |_| Some(0));
-        let near = |x: f32| motions.nearest(7, None, [x, 3.0, 0.0]);
+        let near = |x: f32| motions.nearest(7, None, [x, 3.0, 0.0], |_| None);
         assert_eq!([near(5.0), near(99.0)], [Some((0.5, [5.0, 0.0, 0.0])), Some((1.0, [10.0, 0.0, 0.0]))]);
-        assert_eq!(motions.nearest(8, None, [0.0; 3]), None);
+        assert_eq!(motions.nearest(8, None, [0.0; 3], |_| None), None);
     }
 
     use super::*;
@@ -260,8 +289,7 @@ mod tests {
             repeat: Repeat::Once,
             wait_ms: 0,
             spin: [0.0; 3],
-            on: false,
-            says: None,
+            ..Default::default()
         }
     }
 
@@ -292,7 +320,7 @@ mod tests {
         let mut x = last;
         let first = m.running.first().map_or(0, |i| m.all[usize::from(*i)].frame);
         for frame in first + 1..=(until * 120.0).round() as u64 {
-            m.go(frame, 120, None, |_| false, |step| x = step.went.map_or(x, |w| w.0[0]));
+            m.go(frame, 120, None, |_| false, |step| x = step.went.and_then(|w| w.0).map_or(x, |at| at[0]));
         }
         x
     }
@@ -325,6 +353,41 @@ mod tests {
         assert!((play(&mut both_ways, 5.0, 2.0) - 2.0).abs() < 0.06);
     }
 
+    /// Guards the four things a map can say of a motion beyond its way.
+    #[test]
+    fn a_motion_can_spin_stay_begin_later_and_go_along() {
+        const THERE: u64 = 9;
+        let one = |change: fn(&mut echo_server_map::Motion)| {
+            let mut m = echo_server_map::Motion { on: true, says: Some(THERE), ..motion(7, 1, 4.0, 2.0) };
+            change(&mut m);
+            Motions::new(&[m], |_| Some(0))
+        };
+        let steps = |m: &mut Motions, seconds: u64| {
+            let mut steps = Vec::new();
+            (1..=seconds).for_each(|k| m.go(k * 120, 120, None, |_| false, |step| steps.push(step)));
+            steps
+        };
+        let told = steps(&mut one(|m| (m.turns_only, m.spin) = (true, [0.0, 90.0, 0.0])), 5);
+        assert!(told.len() == 5 && told.iter().all(|s| s.went.is_some_and(|w| w.0.is_none()) && !s.ended && s.says.is_none()), "it only turns");
+
+        let mut stays = one(|m| m.stays_on = true);
+        let told: Vec<_> = steps(&mut stays, 5).iter().map(|s| (s.ended, s.says)).collect();
+        assert_eq!(told[2..], [(false, Some(THERE)); 3], "there after 2 s, and it goes on saying so");
+        assert!(!stays.at_rest());
+
+        let mut later = one(|m| (m.repeat, m.begins_at) = (Repeat::Again, 0.5));
+        assert!((play(&mut later, 0.5, 0.0) - 3.0).abs() < 1e-3);
+        assert!((play(&mut later, 1.5, 3.0) - 1.0).abs() < 0.05, "the next round takes the whole way");
+
+        let parent = Place { at: [1.0, 0.0, 0.0], ..Place::default() };
+        let mut along = one(|m| m.with_parent = true);
+        along.hang(|_| Some(parent));
+        let told = steps(&mut along, 1);
+        assert!(told[0].under_parent && told[0].went.unwrap().0 == Some([1.0, 0.0, 0.0]), "2 m along the level is 1 m under it");
+        let moved = Place { at: [1.0, 5.0, 0.0], ..Place::default() };
+        assert_eq!(along.nearest(7, None, [2.0, 9.0, 0.0], |_| Some(moved)), Some((0.5, [2.0, 5.0, 0.0])));
+    }
+
     /// Guards the frame: what a moving object costs, and that others of the map cost nothing.
     #[test]
     #[ignore = "a measurement"]
@@ -335,7 +398,7 @@ mod tests {
         let began = std::time::Instant::now();
         let mut sum = 0.0;
         for frame in 1..=10_000 {
-            m.go(frame, 120, None, |_| false, |s| sum += s.went.map_or(0.0, |w| w.0[0]));
+            m.go(frame, 120, None, |_| false, |s| sum += s.went.and_then(|w| w.0).map_or(0.0, |at| at[0]));
         }
         println!("{:.1} ns each ({sum})", began.elapsed().as_nanos() as f64 / 1e6);
     }

@@ -442,6 +442,7 @@ impl Session {
             aliases: steps_actors::aliases(&file.map().scripts.values),
             turrets: steps_turrets::State::of_file(&file.map().scripts.values, |object| self.breakable(object)),
             guns: steps_guns::State::of_file(&file.map().scripts.values),
+            blackboard: steps_blackboard::State::of_file(file.map()),
             ..State::default()
         };
         let map = Map::new(rows, seed, Limits::default()).map_err(|p| p.text);

@@ -109,8 +109,8 @@ impl<H: Host> Frame<'_, H> {
         let component = component.somebody();
         let found = self.shared.state_stacks.find(actor, SCRIPT, component);
         let script = found.map(|place| place.0).filter(|script| {
-            let module = self.script_number(*script).map(|s| s.module);
-            component.is_none() || component == module
+            let named = |part| self.script_number(*script).is_some_and(|s| [s.part, s.module].contains(&part));
+            component.is_none_or(named)
         });
         if what != Switch::Sub {
             if let Some(script) = script {

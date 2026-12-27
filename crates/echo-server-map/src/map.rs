@@ -493,7 +493,7 @@ pub struct LooseObject {
 }
 
 /// A straight way an object goes while a script has this part of it switched on (F 9.4).
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Motion {
     pub target: String,
     pub object: MapObject,
@@ -510,6 +510,14 @@ pub struct Motion {
     pub on: bool,
     /// The event it sends at its end, from its object and part. Only with [`Repeat::Once`].
     pub says: Option<u64>,
+    /// Its way goes along with what its object hangs on.
+    pub with_parent: bool,
+    /// It only spins: `from`, `to`, the speed, the repeat and the wait mean nothing.
+    pub turns_only: bool,
+    /// At its end it stays switched on and sends `says` in every frame. Only with [`Repeat::Once`].
+    pub stays_on: bool,
+    /// So much of its first way is behind it, 0 to 1. Not with [`Repeat::Once`].
+    pub begins_at: f64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -1365,7 +1373,7 @@ fn objects(r: &mut Reader, v: &Value, at: &At) -> Vec<LooseObject> {
 const LEAST_WAY: f64 = 1e-4;
 
 fn motion(r: &mut Reader, v: &Value, at: &At) -> Motion {
-    let o = r.object(v, at, &["target", "part", "from", "to", "speed_mps", "repeat", "wait_ms", "spin", "on", "says"]);
+    let o = r.object(v, at, &["target", "part", "from", "to", "speed_mps", "repeat", "wait_ms", "spin", "on", "says", "with_parent", "turns_only", "stays_on", "begins_at"]);
     let repeats = [("once", Repeat::Once), ("back_and_forth", Repeat::BackAndForth), ("again", Repeat::Again)];
     let motion = Motion {
         target: r.required(&o, "target", object_name),
@@ -1379,6 +1387,10 @@ fn motion(r: &mut Reader, v: &Value, at: &At) -> Motion {
         spin: r.optional(&o, "spin", vector(-36_000.0, 36_000.0)).unwrap_or_default(),
         on: r.optional(&o, "on", boolean).unwrap_or(false),
         says: r.optional(&o, "says", hash),
+        with_parent: r.optional(&o, "with_parent", boolean).unwrap_or(false),
+        turns_only: r.optional(&o, "turns_only", boolean).unwrap_or(false),
+        stays_on: r.optional(&o, "stays_on", boolean).unwrap_or(false),
+        begins_at: r.optional(&o, "begins_at", number_in(0.0, 1.0)).unwrap_or(0.0),
     };
     let way = (0..3).map(|k| (motion.to[k] - motion.from[k]).powi(2)).sum::<f64>().sqrt();
     if o.has("from") && o.has("to") && way < LEAST_WAY {

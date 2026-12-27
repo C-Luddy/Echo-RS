@@ -208,7 +208,8 @@ fn share_in_box(s: &mut Session, c: &Call) -> Option<f32> {
 }
 
 fn closest(s: &Session, c: &Call) -> (f32, V3) {
-    s.scripts.state.objects.motions.nearest(own_if_unset(c, 0), part(c, 1), vector(c, 2)).unwrap_or_default()
+    let state = &s.scripts.state.objects;
+    state.motions.nearest(own_if_unset(c, 0), part(c, 1), vector(c, 2), |row| state.objects.above(row)).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -249,6 +250,19 @@ mod tests {
         switch_object(&mut s, CARRIER, off::OBJECT, false);
         put(&mut s, CARRIER, [7.0, 0.0, 0.0]);
         assert_eq!(at(&mut s, CARRIED), [5.0, 2.0, 0.0], "it came loose");
+    }
+
+    #[test]
+    fn the_map_says_what_comes_loose() {
+        let flags = |object, flags: i32| row(object, "ncaTransform", "transform", json!({"component_flags": {"i": flags}}));
+        let mut s = match_with_values("mpl_hold_comes_loose", json!([flags(CARRIER, 0x20), flags(CARRIED, 0x10)]));
+        assert_eq!(s.scripts.state.objects.loose, [CARRIED]);
+        put(&mut s, CARRIED, [1.0, 0.0, 0.0]);
+        let place = Place { at: [0.0, 2.0, 0.0], ..Place::default() };
+        steps_objects::hang_on(&mut s, 0, CARRIED, CARRIER, Some(place));
+        switch_object(&mut s, CARRIER, off::OBJECT, false);
+        put(&mut s, CARRIER, [7.0, 0.0, 0.0]);
+        assert_eq!(at(&mut s, CARRIED), [0.0, 2.0, 0.0]);
     }
 
     #[test]

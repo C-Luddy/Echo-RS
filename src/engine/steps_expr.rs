@@ -53,7 +53,7 @@ pub fn steps() -> Vec<HostStep<Session>> {
         HostStep::ask("R15NetInstancedNetVarNameExpression", "output", &["nvname"], |s, c| {
             Value::Symbol(s.scripts.vars.of_object(s.script_handle(c.script), c.symbol(0)).unwrap_or(0))
         }),
-        HostStep::ask("ScriptComponentNameExpression", "output", &[], |_, c| Value::Symbol(c.module)),
+        HostStep::ask("ScriptComponentNameExpression", "output", &[], |_, c| Value::Symbol(c.part)),
         HostStep::ask("ActorNodeIDExpression", "nodeid", &["actor"], |_, c| Value::Symbol(own_if_unset(c, 0))),
         HostStep::ask("ActorExpression", "valid", &["actor"], |s, c| Value::Flag(is_there(s, c))),
         HostStep::ask("ComponentExistsExpression", "output", &["actor", "component", "type"], has_part),

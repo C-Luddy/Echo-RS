@@ -133,8 +133,12 @@ pub mod tests {
 
     /// A match on a map whose file has these rows in `scripts.values`.
     pub fn match_with_values(name: &str, rows: serde_json::Value) -> Session {
+        match_with_file(name, |file| file["scripts"]["values"] = rows)
+    }
+
+    pub fn match_with_file(name: &str, change: impl FnOnce(&mut serde_json::Value)) -> Session {
         let program = json!({"program": 1, "name": "t", "threads": 1, "vars": [], "functions": [], "starts": [], "steps": [], "values": []});
-        let level = map_file::tests::custom_map(name, Some(program), |file| file["scripts"]["values"] = rows);
+        let level = map_file::tests::custom_map(name, Some(program), change);
         let mut s = match_with(&[(0, TEAM_BLUE), (1, TEAM_ORANGE)]);
         s.info.level = level;
         s.map = map_file::for_match(s.info.mode, level);

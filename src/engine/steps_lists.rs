@@ -65,7 +65,7 @@ impl State {
     }
 }
 
-fn value_of_file(value: &SetValue) -> Value {
+pub(super) fn value_of_file(value: &SetValue) -> Value {
     match value {
         SetValue::Int(n) => Value::Int(*n),
         SetValue::Real(n) => Value::Real(*n),

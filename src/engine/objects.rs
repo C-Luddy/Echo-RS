@@ -490,6 +490,11 @@ impl Objects {
         self.list.get(row).map(|o| usize::from(which(o))).filter(|r| *r != usize::from(NO_ROW))
     }
 
+    /// Where the object is that this one hangs on.
+    pub fn above(&self, row: usize) -> Option<Place> {
+        self.parent(row).and_then(|p| self.get(p)).map(|p| p.world)
+    }
+
     pub fn parent(&self, row: usize) -> Option<usize> {
         self.link(row, |o| o.parent)
     }

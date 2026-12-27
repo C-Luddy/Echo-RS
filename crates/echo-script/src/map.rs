@@ -17,6 +17,7 @@ pub struct Row<H> {
     program: Arc<Program<H>>,
     actor: u64,
     module: u64,
+    part: u64,
     optional: bool,
     values: Vec<(usize, Value, Text)>,
 }
@@ -28,9 +29,16 @@ impl<H> Row<H> {
             program,
             actor,
             module,
+            part: module,
             optional: false,
             values: Vec::new(),
         }
+    }
+
+    /// What the script's part is called on its object, for steps that name it so. Without this: by its hash.
+    pub fn part(mut self, name: u64) -> Row<H> {
+        self.part = name;
+        self
     }
 
     /// The map can do without it: if it gets stopped, the match goes on.
@@ -82,7 +90,9 @@ struct Names {
 impl Names {
     fn add<H>(&mut self, script: &Script, program: &Program<H>) {
         let (id, actor, module) = (script.id, script.actor, script.module);
-        self.stacks.push(((actor, SCRIPT, module), (id, 0)));
+        // The part's name goes first: another script of the object may have it as its hash.
+        let names = [script.part, module];
+        self.stacks.extend(names.map(|name| ((actor, SCRIPT, name), (id, 0))));
         for (event, listener) in program.events() {
             match &listener.senders {
                 None => self.listeners.push(((event, None), id)),
@@ -94,13 +104,12 @@ impl Names {
         }
         for (variable, k) in program.variables.iter().zip(0u32..) {
             if variable.hash != 0 {
-                let key = (actor, variable.hash, module);
-                self.variables.push((key, (id, k)));
+                self.variables.extend(names.map(|name| ((actor, variable.hash, name), (id, k))));
             }
         }
         for (function, k) in program.functions.iter().zip(0u32..) {
             for hash in function.hashes.into_iter().filter(|h| *h != 0) {
-                self.functions.push(((actor, hash, module), (id, k)));
+                self.functions.extend(names.map(|name| ((actor, hash, name), (id, k))));
                 self.any_function.push((hash, (id, k)));
             }
         }
@@ -206,7 +215,7 @@ impl<H: Host> Map<H> {
                 .wrapping_add(u64::from(id))
                 .wrapping_mul(0x9E37_79B9_7F4A_7C15);
             let mut script = Script::new(&row.program, id, own_seed);
-            (script.actor, script.module, script.optional) = (row.actor, row.module, row.optional);
+            (script.actor, script.module, script.part, script.optional) = (row.actor, row.module, row.part, row.optional);
             for (variable, value, text) in row.values {
                 script.assign(variable, value, text);
             }

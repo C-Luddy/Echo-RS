@@ -24,6 +24,25 @@ pub struct Scripts {
     pub lists: Vec<ObjectList>,
     pub bits: Vec<BitField>,
     pub values: Values,
+    pub blackboards: Vec<Blackboard>,
+}
+
+/// Named values on an object as they are when the match begins. Scripts can't add others.
+#[derive(Debug)]
+pub struct Blackboard {
+    pub object: u64,
+    pub component: u64,
+    pub values: Vec<BoardValue>,
+}
+
+#[derive(Debug)]
+pub struct BoardValue {
+    pub name: u64,
+    /// The name hash of the type, one of `BOARD_TYPES`.
+    pub kind: u64,
+    pub start: SetValue,
+    /// Scripts can't change it.
+    pub fixed: bool,
 }
 
 /// A list as its object has it when the match begins.
@@ -47,6 +66,7 @@ pub struct BitField {
 }
 
 const LIST_TYPES: [&str; 7] = ["FLAG", "INT", "REAL", "SYMBOL", "ACTOR", "REAL2", "REAL3"];
+const BOARD_TYPES: [&str; 10] = ["FLAG", "INT", "REAL", "SYMBOL", "ACTOR", "REAL2", "REAL3", "REAL4", "ROTATION", "STRING"];
 
 fn fits(ty: &str, value: &SetValue) -> bool {
     match value {
@@ -54,8 +74,9 @@ fn fits(ty: &str, value: &SetValue) -> bool {
         SetValue::Int(_) => ty == "INT",
         SetValue::Real(_) => ty == "REAL",
         SetValue::Symbol(_) => matches!(ty, "SYMBOL" | "ACTOR"),
-        SetValue::Vector(_) => matches!(ty, "REAL2" | "REAL3"),
-        SetValue::Text(_) | SetValue::None => false,
+        SetValue::Vector(_) => matches!(ty, "REAL2" | "REAL3" | "REAL4" | "ROTATION"),
+        SetValue::Text(_) => ty == "STRING",
+        SetValue::None => false,
     }
 }
 
@@ -110,6 +131,8 @@ pub struct Run {
     pub program: usize,
     /// The script's own hash, which its events carry.
     pub module: u64,
+    /// The name of the script's part on its object.
+    pub component: u64,
     pub target: String,
     pub object: MapObject,
     pub optional: bool,
@@ -119,6 +142,9 @@ pub struct Run {
     pub set: Vec<(String, SetValue)>,
     pub(crate) program_id: String,
 }
+
+/// How a script's part is called if the level gives it no name.
+const UNNAMED_PART: u64 = 0x6aea_99ee_b2ba_b6c4;
 
 impl Run {
     pub fn runs_in(&self, gametype: &str) -> bool {
@@ -164,7 +190,7 @@ pub enum WhyMissing {
 }
 
 pub fn read(r: &mut Reader, v: &Value, at: &At) -> Scripts {
-    let o = r.object(v, at, &["programs", "run", "missing", "parts", "locals", "lists", "bits", "values"]);
+    let o = r.object(v, at, &["programs", "run", "missing", "parts", "locals", "lists", "bits", "values", "blackboards"]);
     let programs = r.optional(&o, "programs", list(0, limits::PROGRAMS, program)).unwrap_or_default();
     if programs.iter().map(|p| p.size).sum::<usize>() > limits::PROGRAMS_BYTES {
         r.problem(Code::TooBig, at, format!("the programs unpack to over {} bytes in all", limits::PROGRAMS_BYTES));
@@ -205,7 +231,32 @@ pub fn read(r: &mut Reader, v: &Value, at: &At) -> Scripts {
     if lists.iter().map(|l| l.start.len()).sum::<usize>() > limits::ALL_LIST_VALUES {
         r.problem(Code::TooBig, at, format!("the lists begin with over {} values in all", limits::ALL_LIST_VALUES));
     }
+    let board_value = |r: &mut Reader, v: &Value, at: &At| {
+        let o = r.object(v, at, &["name", "type", "start", "fixed"]);
+        let value = BoardValue {
+            name: r.required(&o, "name", hash),
+            kind: r.required(&o, "type", hash),
+            start: r.required(&o, "start", set_value),
+            fixed: r.optional(&o, "fixed", boolean).unwrap_or(false),
+        };
+        match BOARD_TYPES.iter().find(|ty| name_hash(ty) == value.kind) {
+            None => r.bad(&at.field("type"), format!("isn't the name hash of one of {}", BOARD_TYPES.join(", "))),
+            Some(ty) if !fits(ty, &value.start) => r.bad(&at.field("start"), "has another type"),
+            _ => {}
+        }
+        value
+    };
+    let blackboard = |r: &mut Reader, v: &Value, at: &At| {
+        let o = r.object(v, at, &["object", "component", "values"]);
+        let values = r.required(&o, "values", list(0, limits::BOARD_VALUES, board_value));
+        Blackboard { object: r.required(&o, "object", hash), component: r.required(&o, "component", hash), values }
+    };
+    let blackboards = r.optional(&o, "blackboards", list(0, limits::BLACKBOARDS, blackboard)).unwrap_or_default();
+    if blackboards.iter().map(|b| b.values.len()).sum::<usize>() > limits::BOARD_VALUES {
+        r.problem(Code::TooBig, at, format!("the blackboards have over {} values in all", limits::BOARD_VALUES));
+    }
     Scripts {
+        blackboards,
         lists,
         bits: r.optional(&o, "bits", list(0, limits::BIT_FIELDS, bit_field)).unwrap_or_default(),
         values: r.optional(&o, "values", values::read).unwrap_or_default(),
@@ -248,7 +299,7 @@ fn program(r: &mut Reader, v: &Value, at: &At) -> Program {
 }
 
 fn run(r: &mut Reader, v: &Value, at: &At) -> Run {
-    let o = r.object(v, at, &["program", "module", "target", "optional", "gametypes", "set"]);
+    let o = r.object(v, at, &["program", "module", "component", "target", "optional", "gametypes", "set"]);
     let set = |r: &mut Reader, v: &Value, at: &At| match v.as_object() {
         Some(values) if values.len() <= 256 => {
             values.iter().map(|(variable, v)| (variable.clone(), set_value(r, v, &at.field(variable)))).collect()
@@ -261,6 +312,7 @@ fn run(r: &mut Reader, v: &Value, at: &At) -> Run {
     Run {
         program: 0,
         module: r.required(&o, "module", hash),
+        component: r.optional(&o, "component", hash).unwrap_or(UNNAMED_PART),
         target: r.required(&o, "target", object_name),
         object: MapObject::default(),
         optional: r.optional(&o, "optional", boolean).unwrap_or_default(),

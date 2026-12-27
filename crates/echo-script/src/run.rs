@@ -222,6 +222,8 @@ pub(crate) struct Script {
     pub id: u32,
     pub actor: u64,
     pub module: u64,
+    /// The name of its part on the object.
+    pub part: u64,
     pub optional: bool,
     values: Box<[Value]>,
     /// Those of the program first, then one for every text input a function can have. This and the next lists grow up to
@@ -302,6 +304,7 @@ impl Script {
             id,
             actor: 0,
             module: 0,
+            part: 0,
             optional: false,
             values: p.values.clone(),
             texts: p.texts.to_vec(),
@@ -1090,7 +1093,7 @@ impl<H: Host> Frame<'_, H> {
                     let cause = Cause::of(event);
                     if *name == event.name
                         && self.fits(*actor, event.object, t, cause)
-                        && self.fits(*component, event.module, t, cause)
+                        && self.from_part(*component, event, t, cause)
                     {
                         if let Some(thread) = self.script.thread_mut(t) {
                             thread.count = 1;
@@ -1134,7 +1137,7 @@ impl<H: Host> Frame<'_, H> {
         let cause = Cause::of(event);
         began < start.limit
             && self.fits(start.actor, event.object, NOBODY, cause)
-            && self.fits(start.component, event.module, NOBODY, cause)
+            && self.from_part(start.component, event, NOBODY, cause)
             && (start.gate == Arg::None || {
                 self.look_from(NOBODY, cause);
                 self.get(start.gate).flag()
@@ -1148,6 +1151,16 @@ impl<H: Host> Frame<'_, H> {
             self.look_from(thread, cause);
             self.get(filter).symbol() == who
         }
+    }
+
+    /// Whether the part `filter` names is the event's. A script's events carry its hash, and its part has a name too.
+    fn from_part(&mut self, filter: Arg, event: Event, thread: u16, cause: Cause) -> bool {
+        if self.fits(filter, event.module, thread, cause) {
+            return true;
+        }
+        let part = self.get(filter).symbol();
+        let sender = self.shared.state_stacks.find(event.object, switches::SCRIPT, Some(part));
+        sender.is_some_and(|place| self.script_number(place.0).is_some_and(|s| (s.part, s.module) == (part, event.module)))
     }
 
     /// Runs a thread until it waits or ends. Loops and calls run their bodies in here too: a thread that waits for a
@@ -2494,6 +2507,7 @@ fn call<'a>(
         script: script.id as usize,
         actor: script.actor,
         module: script.module,
+        part: script.part,
         object: cause.object,
         sender: cause.sender,
         now_us: shared.now,
