@@ -230,7 +230,7 @@ impl Session {
         let assister = handle(g.assister);
         self.arena.last_goal = Some(LastGoal { team, points: g.points, scorer, assister });
         // Native tells the players itself, also in the lobby, where no script does (recording 2026-11-18).
-        self.post_score(team, &g, scorer, assister, self.started.elapsed().as_secs_f32());
+        self.post_score(team, &g, scorer, assister);
     }
 
     /// `goal` scored, whether or not the match counts it now.

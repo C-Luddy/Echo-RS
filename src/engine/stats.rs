@@ -670,11 +670,19 @@ impl DiscTracker {
             }
             return info;
         }
+        let flight = self.flight.filter(|f| f.thrower == scorer);
         if team != scoring_team {
+            // An own goal: the team scores, nobody is credited. The original (`CR15FlagBaseCS::Score`, `OnBaseEnter`)
+            // takes points, speed and distance from the throw all the same.
             info.goal_type = GOAL_SELF;
-            return info; // an own goal: the team scores, nobody is credited
+            if let Some(f) = flight {
+                info.speed = speed;
+                info.distance = len(sub(at, f.start)) / 1000.0;
+                info.points = pts(goal.zone_distance(f.start));
+            }
+            return info;
         }
-        if let Some(f) = self.flight.filter(|f| f.thrower == scorer) {
+        if let Some(f) = flight {
             info.speed = speed;
             info.distance = len(sub(at, f.start)) / 1000.0;
             let zd = goal.zone_distance(f.start);
@@ -980,6 +988,22 @@ mod tests {
         hold(&mut t, 0, 5, 1, [0, 0, 35_000], 10);
         t.goal(1_000 * MS, [0, 0, 36_000], &super::super::goal::stock()[1], 0, &super::super::balance::Scoring::default());
         assert!(t.credits.is_empty());
+    }
+
+    /// Bug: an own goal was 2 points from anywhere, at 0 m/s from 0 m.
+    #[test]
+    fn an_own_goal_counts_by_the_throw() {
+        for (from, points) in [(20_000, 3), (31_000, 2)] {
+            let mut t = DiscTracker::new();
+            hold(&mut t, 0, 5, 1, [0, 0, from], 10);
+            let steps = (36_000 - from) as usize / 500;
+            let (now, at) = fly(&mut t, 330 * MS, 5, 1, [0, 0, from], [0, 0, 500], steps);
+            t.credits.clear();
+            let goal = t.goal(now, at, &super::super::goal::stock()[1], 0, &super::super::balance::Scoring::default());
+            assert_eq!((goal.points, goal.goal_type, goal.scorer), (points, GOAL_SELF, None));
+            assert!(goal.speed > 14.0 && (goal.distance - (at[2] - from) as f32 / 1000.0).abs() < 0.6, "{goal:?}");
+            assert!(t.credits.is_empty());
+        }
     }
 }
 

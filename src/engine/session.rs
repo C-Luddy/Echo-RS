@@ -5269,8 +5269,15 @@ impl Session {
         }
     }
 
-    /// Tells everyone of a goal. Native: disc speed (m/s), release-to-goal distance (m), seconds of play this round.
-    fn post_score(&mut self, team: u8, g: &super::stats::GoalInfo, scorer: u32, assister: u32, clock: f32) {
+    /// Seconds from the last launch to a goal. The original (`CR15NetGameplay::MainLoopEnterCB`, `OnScoreCB`) notes the
+    /// server's clock at each launch; where there never is one, as in the lobby, its clock itself is what players see.
+    fn goal_time(&self) -> f32 {
+        self.arena.play_began.unwrap_or(self.started).elapsed().as_secs_f32()
+    }
+
+    /// Tells everyone of a goal: disc speed (m/s), release-to-goal distance (m), `goal_time`.
+    fn post_score(&mut self, team: u8, g: &super::stats::GoalInfo, scorer: u32, assister: u32) {
+        let time = self.goal_time();
         let mut rec = [0u8; 28];
         rec[0..2].copy_from_slice(&u16::from(team).to_le_bytes());
         rec[2..4].copy_from_slice(&(g.points as u16).to_le_bytes());
@@ -5279,7 +5286,7 @@ impl Session {
         rec[10..14].copy_from_slice(&assister.to_le_bytes());
         rec[16..20].copy_from_slice(&g.speed.to_le_bytes());
         rec[20..24].copy_from_slice(&g.distance.to_le_bytes());
-        rec[24..28].copy_from_slice(&clock.to_le_bytes());
+        rec[24..28].copy_from_slice(&time.to_le_bytes());
         for a in self.joined() {
             self.reliable_to(a, POST_SCORE, &rec);
         }
@@ -5336,7 +5343,7 @@ impl Session {
         self.arena.next_goal_call = Some(super::announcer::goal_call(g.points, g.goal_type, hat_trick));
         let scorer = g.scorer.and_then(|s| self.player_handle(s)).unwrap_or(self.arena.disc_owner);
         let assister = g.assister.and_then(|s| self.player_handle(s)).unwrap_or(u32::MAX);
-        self.post_score(scoring_team, &g, scorer, assister, self.arena.round_clock - self.arena.clock);
+        self.post_score(scoring_team, &g, scorer, assister);
         let log = self.goal_log(&g, blue_scored, (self.arena.disc_owner & 0xffff) as u16);
         self.fleet_out.push(log);
         // Native: the server takes the disc and pins it where it entered the
