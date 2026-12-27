@@ -1073,6 +1073,8 @@ struct Arena {
     last_disc: Option<(i32, i32, i32)>,
     /// The disc's last reported position, in play too (mm: x, y, depth).
     disc_at: Option<[i32; 3]>,
+    /// Where it was last in a hand (`msg::disc_last_held`).
+    disc_held: Option<[i32; 3]>,
     /// When the disc's current holder was granted it.
     granted_at: Instant,
     /// Where the disc stopped in the goal; the server holds it there until
@@ -1287,6 +1289,7 @@ impl Arena {
             rounds_played: 0,
             goal_touch: [false; 2],
             disc_at: None,
+            disc_held: None,
             granted_at: Instant::now(),
             joust_open: false,
         };
@@ -3389,8 +3392,7 @@ impl Session {
                 }
             }
             LOADOUT_NUMBER if reliable => {
-                if let (Some(p), Some(n)) = (self.peers.get_mut(&from), d.get(8..12)) {
-                    let n = u32::from_le_bytes(n.try_into().expect("4 bytes"));
+                if let (Some(p), Some(n)) = (self.peers.get_mut(&from), msg::jersey_number(d).map(u32::from)) {
                     if p.jersey.is_some_and(|old| old != n) {
                         p.jersey_edited = true;
                         p.loadout_edited(Instant::now());
@@ -4554,6 +4556,9 @@ impl Session {
     fn observe_disc(&mut self, from: SocketAddr, d: &[u8]) {
         let Some((owner, x, y, depth)) = msg::disc_transform(d) else { return };
         self.arena.disc_at = Some([x, y, depth]);
+        if let Some(at) = msg::disc_last_held(d) {
+            self.arena.disc_held = Some(at);
+        }
         if let Some(p) = self.peers.get_mut(&from) {
             p.disc_seen += 1;
             p.disc_max_depth = p.disc_max_depth.max(depth.abs());
@@ -4587,6 +4592,7 @@ impl Session {
         };
         if owner_team == TEAM_BLUE || owner_team == TEAM_ORANGE {
             let client_us = u32::from_le_bytes([d[8], d[9], d[10], d[11]]);
+            self.arena.tracker.held_at = self.arena.disc_held;
             self.arena.tracker.sample(now, Some(client_us), owner, owner_team, [x, y, depth], held, hit);
             for (slot, speed) in std::mem::take(&mut self.arena.tracker.throw_speeds) {
                 if speed > super::checks::MAX_THROW_SPEED + super::checks::THROW_SPEED_MARGIN
@@ -6455,6 +6461,11 @@ impl Session {
                 }
             };
             msg::write_disc_transform(&mut d, x, y, depth);
+            // Native keeps it while the server has the disc, through goals
+            // and launches: whoever headbutts it next sends it on.
+            if let Some(at) = self.arena.disc_held {
+                msg::write_disc_last_held(&mut d, at);
+            }
             if let Some(v) = sim_vel {
                 msg::write_disc_velocity(&mut d, v);
             }
@@ -9064,9 +9075,17 @@ mod server_mute_tests {
     fn a_save_holds_only_what_the_player_changed() {
         let (mut s, a) = arena_with(&[(0, TEAM_BLUE), (1, TEAM_ORANGE)]);
         s.on_loadout(a[0], &loadout_of(20, 50));
-        let number = |n: u32| [&0u64.to_le_bytes()[..], &n.to_le_bytes()[..]].concat();
-        hear(&mut s, a[0], LOADOUT_NUMBER, &number(7));
+        // As recorded (2026-11-16): handle, number (42 = 2a), 1 for the body's.
+        let number = |n: u8| [3, 0, 0, 0, n, 0, 0, 0, 1, 0, 0, 0];
+        assert_eq!(msg::jersey_number(&number(0x2a)), Some(42));
+        hear(&mut s, a[0], LOADOUT_NUMBER, &number(42));
+        hear(&mut s, a[0], LOADOUT_NUMBER, &number(42));
+        let mut other = number(1);
+        other[8] = 0;
+        hear(&mut s, a[0], LOADOUT_NUMBER, &other);
+        hear(&mut s, a[0], LOADOUT_NUMBER, &number(42)[..8]);
         assert!(due_saves(&mut s).is_empty(), "nothing changed yet");
+        assert_eq!(s.peers[&a[0]].jersey, Some(42));
         hear(&mut s, a[0], LOADOUT_NUMBER, &number(8));
         assert_eq!(due_saves(&mut s), [(vec![], 8)], "a new number stores no items");
         let mut edited = loadout_of(20, 50);
@@ -11493,6 +11512,45 @@ mod server_mute_tests {
         (s, a)
     }
 
+    /// Thrown from outside the bubble, headbutted in by a teammate inside it:
+    /// 3 points. And the server's own disc keeps where it was held.
+    #[test]
+    fn a_teammates_headbutt_scores_by_the_throw() {
+        for (held, want) in [(20_000, 3u16), (31_000, 2)] {
+            let (mut s, a) = arena_with(&[(0, TEAM_BLUE), (1, TEAM_BLUE), (2, TEAM_ORANGE)]);
+            s.arena.phase = Phase::Playing;
+            s.arena.goals_armed = true;
+            s.arena.server_disc = false;
+            for addr in &a {
+                let p = s.peers.get_mut(addr).unwrap();
+                p.generation = Some(0);
+                p.stage = Stage::Joined;
+            }
+            let state = |slot: u16, depth: i32, stamp: u32, st: u8| {
+                let mut d: [u8; 64] = disc_state(slot, depth, stamp).try_into().unwrap();
+                d[25] = st;
+                msg::write_disc_last_held(&mut d, [0, 0, held]);
+                d
+            };
+            s.arena.granted = 0;
+            s.observe_disc(a[0], &state(0, held, 1_000_000, 2));
+            for i in 1..5 {
+                s.observe_disc(a[0], &state(0, held + 100 * i, 1_000_000 + 16_000 * i as u32, 0));
+            }
+            s.arena.granted = 1;
+            for i in 0..30 {
+                if s.arena.frozen.is_some() {
+                    break;
+                }
+                s.observe_disc(a[1], &state(1, 34_000 + 100 * i, 1_200_000 + 16_000 * i as u32, 4));
+            }
+            assert!(s.arena.frozen.is_some(), "it went in");
+            let rec = s.peers[&a[2]].t.queued_reliable.iter().find(|m| m.0 == POST_SCORE).expect("a score").1.clone();
+            assert_eq!(u16::from_le_bytes([rec[2], rec[3]]), want, "thrown from {held}");
+            assert_eq!(s.arena.disc_held, Some([0, 0, held]));
+        }
+    }
+
     fn queued(s: &Session, at: SocketAddr, ty: u64) -> Vec<Vec<u8>> {
         s.peers[&at].t.queued_mailbox.iter().filter(|(t, _, _)| *t == ty).map(|(_, _, d)| d.clone()).collect()
     }
@@ -11823,6 +11881,12 @@ mod arena_end_tests {
         msg::write_disc_velocity(&mut d, [12.5, -3.03125, 47.0]);
         assert_eq!(msg::disc_velocity(&d), Some([12.5, -3.03125, 47.0]));
         assert_eq!(msg::disc_transform(&d), msg::disc_transform(&captured().disc_physics), "position untouched");
+        // Native's launched disc: held nowhere yet.
+        assert_eq!(msg::disc_last_held(&d), Some([0; 3]));
+        let before = d;
+        msg::write_disc_last_held(&mut d, [398, 3_669, 27_700]);
+        assert_eq!(msg::disc_last_held(&d), Some([398, 3_669, 27_700]));
+        assert_eq!((msg::disc_transform(&d), msg::disc_velocity(&d), msg::disc_turn(&d)), (msg::disc_transform(&before), msg::disc_velocity(&before), msg::disc_turn(&before)));
         msg::write_disc_velocity(&mut d, [100.0, -100.0, 0.0]);
         assert_eq!(msg::disc_velocity(&d), Some([79.96875, -48.0, 0.0]), "clamped to the field");
     }

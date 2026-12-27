@@ -287,6 +287,8 @@ read over HTTP for this: `CR15NetGame::ClientPingResponseCB`, `ClientsPingEstCB`
 - Other clients still learn a new prop / disc owner only from the owner's physics; in the
   arena the server stamps the reset count into byte 24 of forwarded disc states. The
   lobby prop layout is undecoded, so that is not done there (possible remaining "two discs").
+- `SR15NetLoadoutNumberNotification`: handle u32, number u16 at 4, u32 at 8 = 1 for the body's number (all 423 recorded),
+  0 for the profile's other one (reader 0x14017b000). `msg::jersey_number`.
 - nakama loadout save: jersey is sent as -1 when unknown (0 overwrote it) and a changed
   loadout is saved once more when the player leaves. Saves were sent for every player in
   the log; why nakama kept only some needs nakama's own log (user lookup by EvrID, or
@@ -1065,6 +1067,9 @@ Everything below is read from echovr.exe (EchoDecomp) or the recordings, not cho
   wall as placed, dummies too (netrec-combustion-20261116-server 274.526, the only one recorded). It must NEVER stun its
   user (host, 2026-12-27): it is EchoCombat's own item, the STUN FIELD's owner flag is not for it.
   Ours differs once, on the host's wish: dummies set ARC MINEs off and are stunned by them.
+- **Goal points** = zone of the disc's `last_held_center` (record bit 227, 3 x 19; 0x14098cff0, `disc_enters` 0x140910c10):
+  sent in every disc state, set only by a hand, kept through headbutts by anyone, walls, goals, launches and while the
+  server has the disc (all netrecs; native-20261111 197.43 s: type 7, 3 points). `msg::disc_last_held`.
 - **`GameFireGun` byte 0** = 15 x weapon + the shooter's slot (assault 0, blaster 1, COMET 2, METEOR 3, magnum 4, SMG 5,
   chain 6, rifle 7). Comparing it with slot 0's value made every other slot's COMET a METEOR.
 - **Replay check**: `replay_lobby` with `REPLAY_LEVEL` and `REPLAY_TEAMS` (who killed whom gives them) runs a native server

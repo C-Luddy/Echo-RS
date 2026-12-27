@@ -3,6 +3,17 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.9.5 (2026-12-27)
+
+### Fixed
+- Arena: a headbutt no longer counts as a new shot. A disc thrown from outside the
+  bubble and headbutted in is worth 3, also when a teammate headbutts it. The server
+  now scores by where the disc was last in a hand, which every game sends along, as
+  the game's own server does.
+- A changed jersey number is saved. The server read the wrong part of the game's
+  message, which always says 1, so a new number was not noticed, and could be stored
+  as 1. Replays show the right number too. (Issue 9)
+
 ## 0.9.4 (2026-12-27)
 
 ### Fixed

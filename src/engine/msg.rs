@@ -754,6 +754,15 @@ pub fn with_f32(value: u64, v: f32) -> u64 {
     (value & 0xffff_ffff_0000_0000) | u64::from(v.to_bits())
 }
 
+/// The jersey number in an `SR15NetLoadoutNumberNotification` (12 bytes; the
+/// game's reader is echovr.exe 0x14017b000): the player's handle, the number
+/// (u16 at 4), and which one it is (u32 at 8). 1 is the number on the body,
+/// in all 423 recorded; 0 would be the profile's other one: `None`.
+pub fn jersey_number(d: &[u8]) -> Option<u16> {
+    let which = u32::from_le_bytes(d.get(8..12)?.try_into().ok()?);
+    (which != 0).then(|| u16::from_le_bytes([d[4], d[5]]))
+}
+
 // ── Disc transform inside SR15NetPhysicsSimStateEvent (64 bytes) ───────────
 pub const DISC_OBJECT_ID: u32 = 0x428e_bc4b;
 const DISC_BIT: usize = 267;
@@ -799,6 +808,26 @@ pub fn write_disc_transform(p: &mut [u8; 64], x: i32, y: i32, depth: i32) {
     write_field(p, DISC_BIT, x);
     write_field(p, DISC_BIT + DISC_WIDTH, y);
     write_field(p, DISC_BIT + 2 * DISC_WIDTH, depth);
+}
+
+/// Where the disc was last in a hand (record bits 227, 246, 265; the game's
+/// `last_held_center`), mm. The game scores a goal by it (echovr.exe
+/// 0x14098cff0): a headbutt or a wall doesn't change it, a hand does.
+const DISC_HELD_BIT: usize = 192 + 227;
+
+/// `None`: no such place (outside the arena: a state that was never filled in).
+pub fn disc_last_held(p: &[u8]) -> Option<[i32; 3]> {
+    if p.len() != 64 {
+        return None;
+    }
+    let at: [i32; 3] = std::array::from_fn(|k| read_field(p, DISC_HELD_BIT + k * DISC_WIDTH));
+    at.iter().all(|v| v.abs() < 200_000).then_some(at)
+}
+
+pub fn write_disc_last_held(p: &mut [u8; 64], at: [i32; 3]) {
+    for (k, v) in at.into_iter().enumerate() {
+        write_field(p, DISC_HELD_BIT + k * DISC_WIDTH, v);
+    }
 }
 
 /// The disc record's velocity (record bits 164, 176, 188; see `props`):
