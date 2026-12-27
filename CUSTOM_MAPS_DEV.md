@@ -73,7 +73,7 @@ On v0.9.2 a full arena with 8 players costs 43.6 ms of processor time for each s
 
 ## Known limits
 - Of the 1,664 kinds of steps in the game's own scripts, 9 are missing, 262 are built without a test of their own, and 541 can't be exported by the editor.
-- 16 of the engine's events don't reach scripts yet. Turrets that nobody holds don't shoot.
+- 11 of the engine's events don't reach scripts yet: those of guns, bullets, magazines, automatic guns and explosions that hit something other than a player. Turrets that nobody holds don't shoot.
 - Two teams at most. No computer players. No new weapons or ways to move, because those are in the game itself.
 - Private combat on the game's own levels keeps the built-in rules while EchoCombat is on.
 - Changed variables are hardly limited: a map that changes 900 of them in every frame cost each player about 720 KB a second on v0.8.7.

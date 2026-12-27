@@ -183,6 +183,28 @@ fn count_hits(s: &mut Session, c: &Call) -> Act {
     Act::Done
 }
 
+/// What the engine raises, in its order, for each piece of a player's gear that isn't as in his message before.
+const CHANGED: [(usize, u64); 3] = [(0, symbol("delegate_WeaponChanged")), (ARM, symbol("delegate_WeaponArmChanged")), (1, symbol("delegate_AbilityChanged"))];
+const GEAR: u64 = symbol("R14NetPlayerEquipment");
+
+impl Session {
+    /// `body`: a player's equipment message, before it takes the place of his last one.
+    pub(in crate::engine::session) fn tell_scripts_of_gear(&mut self, from: SocketAddr, body: &[u8]) {
+        if !self.scripts.on {
+            return;
+        }
+        let Some((p, now)) = self.peers.get(&from).zip(Kit::of(body)) else { return };
+        let Some(slot) = p.slot else { return };
+        let was = p.equipment.as_deref().and_then(Kit::of);
+        let who = player_actor(slot, p.generation.unwrap_or(p.genidx));
+        for (piece, event) in CHANGED {
+            if was.is_none_or(|was| was.0[piece] != now.0[piece]) {
+                self.tell_scripts(Event { module: GEAR, ..Event::about(event, who) });
+            }
+        }
+    }
+}
+
 pub fn settled(s: &Session) -> bool {
     s.scripts.state.weapons.loans.is_empty()
 }
@@ -308,6 +330,26 @@ mod tests {
             run(&mut s, "R15NetActivateExplosionNode", &format!(r#"{{"actor": {{"s": "{:016x}"}}}}"#, 0x52));
         }
         assert_eq!(s.scripts.state.weapons.duds, [(0x52, 0)], "one without numbers is named once");
+    }
+
+    /// Guards the names, the object and that only what changed is told.
+    #[test]
+    fn scripts_hear_which_gear_a_player_changed() {
+        let mut s = match_with(&[(0, TEAM_BLUE)]);
+        let from = s.slot_addr[0].unwrap();
+        let wear =|s: &mut Session, kit| {
+            let mut body = vec![0; Kit::LEN];
+            Kit(kit).write(&mut body);
+            s.on_equipment(from, &body);
+            std::mem::take(&mut s.scripts.heard).iter().map(|e| (e.name, e.object, e.module)).collect::<Vec<_>>()
+        };
+        let told = |name: &str| (symbol(name), actor(0), symbol("R14NetPlayerEquipment"));
+        let first = [symbol("assault"), symbol("heal"), symbol("det"), 1];
+        assert!(wear(&mut s, first).is_empty(), "no script listens");
+        s.scripts.on = true;
+        assert!(wear(&mut s, first).is_empty(), "nothing changed");
+        assert_eq!(wear(&mut s, [symbol("smg"), first[1], first[2], 1]), [told("delegate_WeaponChanged")]);
+        assert_eq!(wear(&mut s, [symbol("smg"), symbol("wraith"), first[2], 0]), [told("delegate_WeaponArmChanged"), told("delegate_AbilityChanged")]);
     }
 
     #[test]

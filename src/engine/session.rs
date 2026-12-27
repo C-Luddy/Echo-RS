@@ -5400,6 +5400,7 @@ impl Session {
             }
         }
         self.gear.set_equipment(from, d);
+        self.tell_scripts_of_gear(from, d);
         let Some(p) = self.peers.get_mut(&from) else { return };
         let first = p.equipment.replace(d.to_vec()).is_none();
         // Native's server marks the player spawned (entrant data, to everyone).

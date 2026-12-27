@@ -256,6 +256,11 @@ impl Session {
             if !mine {
                 return false;
             }
+            // As in the lobby: whether another player may take it depends on it.
+            let now_us = self.frame_us;
+            if let Some(touch) = self.touch.get_mut(&(set.into(), entry)) {
+                touch.saw(d.get(8..16).map_or(0, |b| u64::from_le_bytes(b.try_into().expect("8"))), props::held(r), props::place(r), now_us);
+            }
             stamped |= props::generation_of(r) != touch.generation;
             props::set_generation(r, touch.generation);
             if let Some((loose, walls)) = self.loose_and_walls() {
