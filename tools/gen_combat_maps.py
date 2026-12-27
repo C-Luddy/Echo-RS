@@ -165,7 +165,7 @@ def track(m: echopkg.Manifest, name: str) -> str:
     t = m.get(NAMES, level)
     idx = name_index(t)
     start = transforms(t)
-    lines = ["# trackpoint metres x y z flags (0x60 checkpoint, 0x10 end)"]
+    lines = ["# trackpoint metres x y z flags (0x60 checkpoint, 0x10 end) rotation (x y z w)"]
     dist, prev = 0.0, None
     for k, a in enumerate(order):
         o = start + 48 * idx[int.from_bytes(a, "little")]
@@ -177,7 +177,7 @@ def track(m: echopkg.Manifest, name: str) -> str:
             dist += math.dist(prev, pos)
         prev = pos
         flags = struct.unpack_from("<I", rows[a], 16)[0]
-        lines.append(f"{FIRST_HANDLE + k} {dist:.3f} {pos[0]:.3f} {pos[1]:.3f} {pos[2]:.3f} 0x{flags:x}")
+        lines.append(f"{FIRST_HANDLE + k} {dist:.3f} {pos[0]:.3f} {pos[1]:.3f} {pos[2]:.3f} 0x{flags:x} " + " ".join(f"{x:.5f}" for x in q))
     return "\n".join(lines) + "\n"
 
 

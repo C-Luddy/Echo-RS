@@ -284,7 +284,7 @@ pub struct GoalInfo {
     pub distance: f32,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct DiscTracker {
     hist: VecDeque<Sample>,
     owner: Option<(u16, u8)>,

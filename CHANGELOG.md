@@ -3,6 +3,61 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.9.1 (2026-12-27)
+
+The server's networking now follows the game's own server throughout: what it
+sends, when, and who decides what. Kept as ours: ping on the scoreboard, the
+added announcer lines, rewards, saved stats and teams after a rejoin, 8v8, and
+the EchoCombat parts of Combat.
+
+### Fixed
+- Lag, a disc that was not where it looked, and players, discs and props that
+  jumped. The server's times were stamped from the computer's uptime, up to 65 ms
+  off on a machine that had been on for days, and its own disc and props ran 60 s
+  ahead, so games drew them up to 3 s further along than they were. Both now carry
+  the exact time of the frame they go out in.
+- Nothing goes out between server frames any more, and all of one frame's updates
+  go out together. Games drop an update that arrives late, so some were lost.
+- Combat: the payload leans with its track again, up and down the ramps, as on the game's own
+  server (as much as 48 degrees on Gauss). It stayed level and went into the slopes.
+- Lobby props and discs, in the Christmas lobby too, drift on after a slow touch of a
+  wall, as they do on the game's own server. They stopped dead at the first touch
+  under 0.2 m/s; now they come to rest at 0.03 m/s.
+- Lost voice: from about 20 s into talking, every speaker's packets were renumbered
+  wrongly. They now go on byte for byte as they came.
+- Grabs: who gets the disc, a prop or a throw is decided by the game's own rule. A
+  grab counts only if the player had seen the disc since its holder got it. The
+  server no longer takes the disc from a player who is silent for a second.
+- The ping that games use to place other players and the disc is worked out as the
+  game's own server does it.
+- A goal that the goalie grabbed in time, by their own game, does not count
+  (goalie ping advantage).
+- The disc stays where it went into the goal, and is free to grab after a round,
+  until the launch count brings it back.
+- Stuns on training dummies: all 13 in the lobby can be stunned and damaged by
+  ordnance (the server knew three and always named the same one), as can each war
+  room dummy. A dummy that one player punches is stunned for everyone.
+- A STUN FIELD or CIRCUIT BREAKER stuns the player who used it too, if they are in it.
+- CIRCUIT BREAKER goes off where it was placed (it followed its user), and stuns
+  training dummies.
+- An ARC MINE stuns the nearest player, and the stun then passes on to their
+  nearest teammate within 4 m. It stunned everyone near it and set off other mines.
+- An explosion no longer stuns a player who is already stunned or down.
+- Reliable messages are sent again after two round trips, 60 ms at most.
+- State changes (doors, scores, stands, checkpoints) are sent until each player
+  confirms them. In Combat they went out once, and a lost one stayed wrong.
+- COMET shots blew up as a METEOR (2.25 m and 40 damage, where a full charge is about
+  1.2 m and 21) for everyone but the player in the server's first slot.
+- Combat explosions hit players where they are now, not where they were earlier.
+- Arena: rounds, goals, overtime and pauses take exactly as long as on the game's own
+  server, and a public match takes nobody new once 1:45 is left.
+- Messages the game's own server passes on and this one dropped are passed on:
+  timed effects on a player, ended stuns, tethers and sockets.
+
+### Removed
+- "Faster player updates (experimental)" in the launcher. `--relay-hold-us` is still
+  accepted and does nothing.
+
 ## 0.9.0 (2026-12-27)
 
 ### Changed

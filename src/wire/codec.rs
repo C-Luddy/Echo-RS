@@ -542,13 +542,6 @@ impl MessageEncoder {
         self.staged_bits = 0;
     }
 
-    /// Whether a message of `len` bytes still fits a frame of `max` bytes,
-    /// even if it has to go whole. An empty frame takes any.
-    pub fn fits(&self, len: usize, max: usize) -> bool {
-        let n = self.raw.len() + self.staged.len();
-        n == 0 || n < MAX_MESSAGES && 40 + self.staged_bits.div_ceil(8) + len * 5 / 4 + 26 <= max
-    }
-
     /// The peer could not use a message with this id
     /// (`SBroadcasterMsgEncodingFailEvent`): the next goes whole, under a new id.
     pub fn forget(&mut self, id: u64) {

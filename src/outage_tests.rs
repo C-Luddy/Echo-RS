@@ -157,7 +157,7 @@ impl FakeAtlas {
         let router = crate::services::router(app).into_make_service_with_connect_info::<SocketAddr>();
         tokio::spawn(async move { axum::serve(local, router).await });
         let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let cfg = crate::engine::EngineConfig { arena_min_per_team: 1, veilnet: false, medigun: false, drive: Default::default(), relay_hold: Duration::ZERO };
+        let cfg = crate::engine::EngineConfig { arena_min_per_team: 1, veilnet: false, medigun: false, drive: Default::default() };
         let server = crate::engine::start(idx, udp, fleet, cfg).unwrap();
         let mut f = Self { st, saw, up, idx, server: Some(server), data: dir };
         f.expect(Saw::Dialed(false)).await;

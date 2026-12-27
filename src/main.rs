@@ -214,12 +214,9 @@ struct Args {
     #[arg(long, env = "ERS_DRIVE", value_enum, default_value_t = engine::Drive::Tick)]
     drive: engine::Drive,
 
-    /// Experimental, with `--drive event`: other players' movement goes out
-    /// ahead of the next server frame, this many microseconds after it
-    /// arrives (at most one such packet per client frame, about 40% more
-    /// packets). 0, the default, keeps it for the frame, as the game's own
-    /// server does.
-    #[arg(long, env = "ERS_RELAY_HOLD_US", default_value_t = 0, value_parser = clap::value_parser!(u64).range(0..=20_000))]
+    /// No longer does anything (the game's own server sends nothing between
+    /// its frames); still taken so old command lines start.
+    #[arg(long, env = "ERS_RELAY_HOLD_US", hide = true, default_value_t = 0, value_parser = clap::value_parser!(u64).range(0..=20_000))]
     relay_hold_us: u64,
 
     /// Host only these game modes (comma-separated game-type names, e.g.
@@ -814,7 +811,7 @@ async fn main() -> Result<()> {
             min_idle: args.min_idle,
             max_instances: args.max_instances.max(args.min_idle),
             idle_retire: Duration::from_secs(args.idle_retire_secs),
-            engine: engine::EngineConfig { arena_min_per_team: args.arena_min_per_team, veilnet: !args.no_veilnet, medigun: engine::veilnet::medigun_from_file(), drive: args.drive, relay_hold: Duration::from_micros(args.relay_hold_us) },
+            engine: engine::EngineConfig { arena_min_per_team: args.arena_min_per_team, veilnet: !args.no_veilnet, medigun: engine::veilnet::medigun_from_file(), drive: args.drive },
             hub_port,
         },
         hub.clone(),
@@ -876,7 +873,7 @@ async fn main() -> Result<()> {
     }
     info!(
         bind = %args.bind, lan_ip = %lan_ip, public_ip = %public_ip, udp_ports = %format!("{}+", args.udp_port),
-        backend = ?args.backend, frame_hz = engine::session::frame_hz(), drive = ?args.drive, relay_hold_us = args.relay_hold_us,
+        backend = ?args.backend, frame_hz = engine::session::frame_hz(), drive = ?args.drive,
         only_modes = ?args.only_modes, exclude_modes = ?args.exclude_modes, exclude_maps = ?args.exclude_maps,
         "echo-rust-server running"
     );
