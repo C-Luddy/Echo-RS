@@ -392,6 +392,11 @@ fn users(s: &mut Session) -> &State {
     &s.scripts.state.players
 }
 
+/// The id of the user in a slot.
+pub fn user_in(s: &mut Session, slot: usize) -> Option<u32> {
+    users(s).users.get(slot).copied().flatten().map(|u| u.id)
+}
+
 pub fn user_by_id(s: &mut Session, id: u32) -> Option<User> {
     users(s).users.get((id & 0xffff) as usize).copied().flatten().filter(|u| u.id == id)
 }

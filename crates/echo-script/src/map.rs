@@ -7,7 +7,8 @@ use crate::host::{Event, Host};
 use crate::limits::{Limits, price};
 use crate::program::{Kind, PARAMS, Problem, ProblemKind, Program, plain};
 use crate::run::{
-    Answer, CallOut, Cause, Desk, Frame, Index, Listeners, NOBODY, Place, Places, Script, Shared,
+    Answer, CHANGING, CURRENT, CallOut, Cause, Desk, Frame, Index, Listeners, NOBODY, NO_STACK, Place, Places, STACK,
+    Script, Shared, Stack,
 };
 use crate::value::{Text, Value};
 
@@ -74,6 +75,8 @@ struct Names {
     variables: Vec<((u64, u64, u64), Place)>,
     functions: Vec<((u64, u64, u64), Place)>,
     any_function: Vec<(u64, Place)>,
+    /// By object, [`STACK`] and component: the numbers of the stacks of states.
+    stacks: Vec<((u64, u64, u64), Place)>,
 }
 
 impl Names {
@@ -98,6 +101,12 @@ impl Names {
             for hash in function.hashes.into_iter().filter(|h| *h != 0) {
                 self.functions.push(((actor, hash, module), (id, k)));
                 self.any_function.push((hash, (id, k)));
+            }
+        }
+        for (stack, k) in program.stacks.iter().zip(script.first_stack..) {
+            self.stacks.push(((actor, STACK, stack.name), (k, 0)));
+            for (what, variable) in [(CURRENT, stack.current), (CHANGING, stack.changing)] {
+                self.variables.push(((actor, what, stack.name), (id, variable)));
             }
         }
     }
@@ -189,6 +198,7 @@ impl<H: Host> Map<H> {
         let mut names = Names::default();
         let mut desks: Vec<Desk> = Vec::new();
         let mut desk_of = HashMap::new();
+        let mut stacks = Vec::new();
         for (row, id) in rows.into_iter().zip(0u32..) {
             // Seeds in a row would make the first random numbers look alike.
             let own_seed = seed
@@ -200,6 +210,8 @@ impl<H: Host> Map<H> {
                 script.assign(variable, value, text);
             }
             script.know_itself();
+            script.first_stack = stacks.len() as u32;
+            stacks.extend(row.program.stacks.iter().map(|stack| Stack::new(id, stack)));
             names.add(&script, &row.program);
             scripts.push(script);
             let desk = *desk_of.entry(Arc::as_ptr(&row.program)).or_insert_with(|| {
@@ -211,15 +223,17 @@ impl<H: Host> Map<H> {
         let listeners = Listeners::new(names.listeners);
         let variables = Places::new(names.variables);
         let count = scripts.len() as u32;
+        let mut shared = Shared::new(
+            most_values,
+            scripts.len(),
+            listeners,
+            variables,
+            Places::new(names.functions),
+            Index::first(names.any_function),
+        );
+        (shared.stacks, shared.state_stacks) = (stacks, Places::new(names.stacks));
         Ok(Map {
-            shared: Shared::new(
-                most_values,
-                scripts.len(),
-                listeners,
-                variables,
-                Places::new(names.functions),
-                Index::first(names.any_function),
-            ),
+            shared,
             programs,
             scripts,
             desks,
@@ -313,7 +327,12 @@ impl<H: Host> Map<H> {
         }
         self.shared.wake(id as usize);
         let step = program.functions.get(k as usize).map(|f| f.step);
-        step.is_some_and(|step| script.called(program, self.shared.now, step, None, &inputs))
+        step.is_some_and(|step| {
+            let now = self.shared.now;
+            script
+                .called(program, now, step, None, &inputs, NO_STACK)
+                .is_some()
+        })
     }
 
     /// Runs all scripts once. `now_us` counts microseconds from the start of the session. Some: the match is over
@@ -381,6 +400,7 @@ impl<H: Host> Map<H> {
                     self.shared.tell(format!("a script is stopped: {}", script.fault_text));
                 }
                 script.let_go(&mut self.shared.answers);
+                self.shared.let_go_of_states(script.id);
             }
             let scripts = &self.scripts;
             let runs = |id: &u32| scripts.get(*id as usize).is_some_and(|s| !s.stopped);
@@ -527,6 +547,9 @@ impl<H: Host> Map<H> {
                     // No thread was free for it: the caller goes on.
                     let answer = |to| Answer { to, from: None };
                     self.shared.answers.extend(call.reply.map(answer));
+                    if let Some((stack, _)) = call.state {
+                        self.shared.state_function_ended(stack);
+                    }
                 }
             }
             if let Some(caller) = self.scripts.get_mut(from) {
@@ -549,8 +572,16 @@ impl<H: Host> Map<H> {
         ) else {
             return false;
         };
-        let step = program.functions.get(function as usize).map(|f| f.step);
-        step.is_some_and(|step| script.called(program, self.shared.now, step, call.reply, &inputs))
+        let (stack, step) = match call.state {
+            Some((stack, step)) => (stack, Some(step)),
+            None => (NO_STACK, program.functions.get(function as usize).map(|f| f.step)),
+        };
+        step.is_some_and(|step| {
+            let now = self.shared.now;
+            script
+                .called(program, now, step, call.reply, &inputs, stack)
+                .is_some()
+        })
     }
 
     fn spend(&mut self, work: u32) {

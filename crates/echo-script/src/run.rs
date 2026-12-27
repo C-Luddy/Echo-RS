@@ -11,6 +11,10 @@ use crate::program::{
 };
 use crate::value::{Text, TextId, Type, Value, real_of, symbol_of};
 
+mod states;
+
+pub(crate) use states::{CHANGING, CURRENT, NO_STACK, STACK, Stack};
+
 pub(crate) const NOBODY: u16 = u16::MAX;
 const NO_START: u16 = u16::MAX;
 /// Most faults a script's memory of them can hold.
@@ -95,6 +99,8 @@ struct Body {
     /// The thread that waits for it here, or who waits in another script.
     owner: u16,
     reply: Option<Reply>,
+    /// Of a state's function: the number of its stack among the map's.
+    stack: u32,
     /// The script's turn it began in.
     turn: u32,
 }
@@ -105,6 +111,7 @@ const NO_BODY: Body = Body {
     first: NOBODY,
     owner: NOBODY,
     reply: None,
+    stack: NO_STACK,
     turn: 0,
 };
 
@@ -154,6 +161,8 @@ pub(crate) struct CallOut {
     pub to: Place,
     pub args: [Value; PARAMS],
     pub reply: Option<Reply>,
+    /// Instead of a function of the file: that of a state, by its stack and first step.
+    pub state: Option<(u32, u32)>,
 }
 
 /// Which places are taken. Finds the lowest free one, and the next taken one, 64 at a time.
@@ -226,6 +235,10 @@ pub(crate) struct Script {
     from_players: Vec<Event>,
     from_server: Vec<Event>,
     pub calls_out: Vec<CallOut>,
+    /// The number of its first stack of states among the map's.
+    pub first_stack: u32,
+    /// Threads its states have begun, which run after the others.
+    fired: Vec<u16>,
     seed: u64,
     started: bool,
     /// The frame `work` belongs to.
@@ -265,6 +278,7 @@ impl Script {
             + (p.starts.len() + p.counters) * size_of::<u32>()
             + p.calls_out * size_of::<CallOut>()
             + p.names() * INDEX_BYTES
+            + p.stacks.iter().map(Stack::bytes).sum::<usize>()
             + if p.events().next().is_none() {
                 0
             } else {
@@ -293,6 +307,8 @@ impl Script {
             from_players: Vec::new(),
             from_server: Vec::new(),
             calls_out: Vec::new(),
+            first_stack: 0,
+            fired: Vec::with_capacity(p.stacks.len()),
             seed: seed.max(1),
             started: false,
             frame: 0,
@@ -533,7 +549,7 @@ impl Script {
         self.bodies.get_mut(usize::from(b))
     }
 
-    /// Begins a function for another script. False if it can't: nobody shall wait for its end then.
+    /// Begins a function for another script, or one of its state of `stack`. None if it can't: nobody shall wait for its end then.
     pub fn called<H>(
         &mut self,
         p: &Program<H>,
@@ -541,13 +557,12 @@ impl Script {
         step: u32,
         reply: Option<Reply>,
         (inputs, texts): &Parcel,
-    ) -> bool {
+        stack: u32,
+    ) -> Option<u16> {
         if step == NOWHERE || self.stopped {
-            return false;
+            return None;
         }
-        let Some(b) = self.rooms.take(p.seats) else {
-            return false;
-        };
+        let b = self.rooms.take(p.seats)?;
         let Some(first) = self.arm(
             now,
             Thread {
@@ -558,7 +573,7 @@ impl Script {
             p.threads,
         ) else {
             self.rooms.give(b);
-            return false;
+            return None;
         };
         self.owed = self
             .owed
@@ -569,12 +584,13 @@ impl Script {
             first,
             owner: NOBODY,
             reply,
+            stack,
             turn: self.turn.number,
         };
         self.begin_function(p, b, body, inputs, |_, k| {
             texts.get(k).copied().unwrap_or(Text::EMPTY)
         });
-        true
+        Some(first)
     }
 
     /// What an ended function leaves for the script that called it. Its room is free after that.
@@ -658,6 +674,10 @@ pub(crate) struct Shared {
     pub functions: Places,
     /// The first script with a function, for calls that name no object.
     pub any_function: Index<u64, Place>,
+    /// The stacks of states of all scripts.
+    pub stacks: Vec<Stack>,
+    /// Their numbers, by object and component.
+    pub state_stacks: Places,
 }
 
 /// Lists by key, made once.
@@ -795,6 +815,8 @@ impl Shared {
             variables,
             functions,
             any_function,
+            stacks: Vec::new(),
+            state_stacks: Places::new(Vec::new()),
         }
     }
 
@@ -936,6 +958,7 @@ impl<H: Host> Frame<'_, H> {
             ..Turn::default()
         };
         self.run_threads();
+        self.run_states();
         if self.over() {
             self.script.wake = 0;
             self.script.turn.moved = true;
@@ -1182,6 +1205,9 @@ impl<H: Host> Frame<'_, H> {
             }
             if body.alive == 0 {
                 self.script.wake = 0;
+                if body.stack != NO_STACK {
+                    self.shared.state_function_ended(body.stack);
+                }
                 if body.owner == NOBODY {
                     match body.reply.take() {
                         // It keeps its room until the outputs are fetched, after this script's turn.
@@ -1220,7 +1246,9 @@ impl<H: Host> Frame<'_, H> {
         self.look_from(t, thread.cause);
         let since = self.shared.now - thread.arrived;
         let asks_for_inputs = match step.what {
-            Do::RandomDelay(..) | Do::CallElsewhere { .. } => thread.count == 0,
+            Do::RandomDelay(..) | Do::CallElsewhere { .. } | Do::State(..) => {
+                thread.count == 0
+            }
             Do::While(_) | Do::Call { .. } => ended.is_none(),
             _ => true,
         };
@@ -1547,6 +1575,7 @@ impl<H: Host> Frame<'_, H> {
                     }
                 }
             }
+            Do::State(way, inputs) => return self.change_state(t, &thread, *way, *inputs, exit(0)),
             Do::Skip => exit(0),
             Do::End => Look::Go(NOWHERE),
         })
@@ -1687,6 +1716,7 @@ impl<H: Host> Frame<'_, H> {
             first,
             owner: t,
             reply: None,
+            stack: NO_STACK,
             turn: self.script.turn.number,
         };
         if let Some(from) = inputs {
@@ -1841,7 +1871,12 @@ impl<H: Host> Frame<'_, H> {
             thread: t,
         });
         self.script.turn.moved = true;
-        self.script.calls_out.push(CallOut { to, args, reply });
+        self.script.calls_out.push(CallOut {
+            to,
+            args,
+            reply,
+            state: None,
+        });
         if !wait {
             return Some(next);
         }

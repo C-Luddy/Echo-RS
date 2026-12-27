@@ -310,7 +310,8 @@ pub fn list_steps() -> String {
         let inputs: Vec<_> = s.inputs.iter().copied().chain(any).collect();
         format!("{}\t{}\t{}\t{}\n", env!("CARGO_PKG_VERSION"), s.name, s.output, inputs.join(","))
     };
-    Session::steps().iter().map(line).collect()
+    let own = echo_script::OWN_STEPS.iter().map(|(name, output, inputs)| format!("{}\t{name}\t{output}\t{}\n", env!("CARGO_PKG_VERSION"), inputs.join(",")));
+    Session::steps().iter().map(line).chain(own).collect()
 }
 
 const PLAYER: u64 = 0x504c_4159_0000_0000;

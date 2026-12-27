@@ -135,6 +135,7 @@ impl Default for Touched {
 const PLACE_OF: &[&str] = &["actor", "component", "space"];
 const SET_POSITION: &[&str] = &["actor", "space", "transform", "position", "position.x", "position.y", "position.z"];
 const SET_SCALE: &[&str] = &["actor", "space", "transform", "nonuniform", "scale", "nuscale", "nuscale.x", "nuscale.y", "nuscale.z"];
+const ZONE_SCALE: &[&str] = &["actor", "component", "nonuniform", "scale", "nuscale", "nuscale.x", "nuscale.y", "nuscale.z"];
 const IN_VOLUME: &[&str] = &[
     "actor",
     "volume",
@@ -296,6 +297,14 @@ pub fn steps() -> Vec<HostStep<Session>> {
         HostStep::act("TransformSetRotationNode", SET_TURN, set_rotation),
         HostStep::act("TransformSetScaleNode", SET_SCALE, set_scale),
         HostStep::act("TeleportNode", TELEPORT, teleport),
+        HostStep::act("EventSetScaleNode", ZONE_SCALE, |s, c| {
+            let size = if c.flag(2) { vector(c, 4) } else { [c.real(3); 3] };
+            let part = c.symbol(1);
+            if size.iter().all(|x| x.is_finite()) {
+                s.scripts.state.objects.scale_zones(own_if_unset(c, 0), |name| is_nobody(part) || is_nobody(name) || name == part, size);
+            }
+            Act::Done
+        }),
         HostStep::act("TransformSetParentNode", HANG, hang),
         HostStep::act("TransformDetachFromParentNode", &["actor", "actor.nodeid", "component", "ignorephysics"], let_go),
         HostStep::ask("DistanceExpression", "output", DISTANCE, distance),
@@ -401,6 +410,12 @@ pub fn steps() -> Vec<HostStep<Session>> {
     }));
     rows.extend(numbers!("TransformExpression", "scale", PLACE_OF, |s: &mut Session, c: &Call| s.asked_place(c).size));
     rows.extend(numbers!("TransformExpression", "rotation", PLACE_OF, |s: &mut Session, c: &Call| s.asked_place(c).turn, 0 "x", 1 "y", 2 "z", 3 "w"));
+    rows.extend(numbers!(
+        "ForwardToEulerOrientationExpression",
+        "output",
+        &["forward", "forward.x", "forward.y", "forward.z"],
+        |_: &mut Session, c: &Call| objects::angles_towards(vector(c, 0))
+    ));
     rows.extend(numbers!("RotationToEulerExpression", "euler", TURN, |_: &mut Session, c: &Call| objects::to_angles(rotation(c, 0))));
     rows.extend(numbers!(
         "BuildRotationExpression",
@@ -597,6 +612,12 @@ impl State {
     fn switch_zones(&mut self, actor: u64, which: impl Fn(u64) -> bool, on: bool) {
         if let Some(o) = self.row(actor).and_then(|row| self.objects.get(row)) {
             self.zones.switch_parts(o.zones(), which, on);
+        }
+    }
+
+    fn scale_zones(&mut self, actor: u64, which: impl Fn(u64) -> bool, size: V3) {
+        if let Some(o) = self.row(actor).and_then(|row| self.objects.get(row)) {
+            self.zones.scale(o.zones(), which, size, &o.world);
         }
     }
 
