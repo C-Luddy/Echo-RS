@@ -1506,6 +1506,19 @@ pub mod tests {
     }
 
     #[test]
+    fn who_and_what_is_in_a_zone() {
+        const BOX: u64 = 0xb000;
+        let s = &mut yard(&[(0, TEAM_BLUE)]);
+        let is_in = |s: &mut Session, who: u64| ask(s, "bool", "ActorInEventExpression", "output", &format!("actor s {who:016x}, eventactor s {BLUE_PLATE}"));
+        for (x, inside) in [(0.0, true), (9.0, false), (0.0, true)] {
+            walk(s, 0, x);
+            s.put_object(BOX, false, |p| p.at = [x, 0.0, 0.0]);
+            before(s);
+            assert_eq!([actor(0), BOX].map(|who| is_in(s, who)), [Value::Flag(inside); 2], "{x}");
+        }
+    }
+
+    #[test]
     fn a_zone_grows_and_the_time_without_a_hand_begins_again() {
         let s = &mut yard(&[]);
         let inside = |s: &mut Session| ask(s, "bool", "PointInVolumeExpression", "output", &format!("volume s {BLUE_PLATE}, point v [3;0;0]"));

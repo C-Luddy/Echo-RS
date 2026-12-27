@@ -577,22 +577,39 @@ fn values_of_the_map_file() {
     ]);
 }
 
+/// Guns in a hand and the buttons on a player's arm are in his own game: the answer is an object that is nowhere.
+#[test]
+fn objects_only_a_players_game_has() {
+    const NOWHERE: Is = S(symbol("object that only players' games have"));
+    check(&[
+        ("R15NetGunOwnerExpression", "output", "actor:x1", NOWHERE),
+        ("R15Layout2buttonFindUIActorExpression", "output", "actor:x1", NOWHERE),
+        ("R15Layout2fingerbuttonspreadFindUIActorExpression", "output", "actor:x1", NOWHERE),
+        ("R15Layout2palmbuttonspreadFindUIActorExpression", "output", "actor:x1", NOWHERE),
+        ("R15Layout3buttonFindUIActorExpression", "output", "actor:x1", NOWHERE),
+        ("R15LayoutSinglepalmbuttonFindUIActorExpression", "output", "actor:x1", NOWHERE),
+        ("R15LayoutStacked2widebuttonFindUIActorExpression", "output", "actor:x1", NOWHERE),
+    ]);
+}
+
 /// The exit of each kind of match; a script's exits are numbered so by what wrote the map file.
 #[test]
 fn the_exit_of_each_kind_of_match() {
     for (mode, exit) in [
-        ("echo_arena", 0),
-        ("echo_arena_private", 0),
-        ("echo_arena_practice_ai", 0),
-        ("echo_combat", 1),
-        ("echo_combat_private", 1),
-        ("echo_combat_public_ai", 1),
-        ("social_2.0", 2),
-        ("social_2.0_private", 2),
+        ("echo_arena", 1),
+        ("echo_arena_private", 1),
+        ("echo_arena_practice_ai", 1),
+        ("echo_combat", 2),
+        ("echo_combat_private", 2),
+        ("echo_combat_public_ai", 2),
+        ("social_2.0", 3),
+        ("social_2.0_private", 3),
+        // No kind the game knows: this script has no way out for it, so it ends here.
+        ("a_mode_of_its_own", 0),
     ] {
         let mut s = scene();
         s.info.mode = symbol(mode);
-        let ways: Vec<String> = (0..3).map(|k| format!(r#"{{"id": "{:x}", "do": "SetVariable", "var": 0, "in": {{"value": {{"i": {k}}}}}, "next": []}}"#, k + 2)).collect();
+        let ways: Vec<String> = (0..3).map(|k| format!(r#"{{"id": "{:x}", "do": "SetVariable", "var": 0, "in": {{"value": {{"i": {}}}}}, "next": []}}"#, k + 2, k + 1)).collect();
         let steps = format!(r#"{{"id": "1", "do": "R15NetGameTypeNode", "in": {{}}, "next": [1, 2, 3]}}, {}"#, ways.join(", "));
         let map = play(&mut s, &program(r#"{"name": "v", "type": "int", "hash": "0000000000000001"}"#, &steps, "", vec!["R15NetGameTypeNode"]));
         assert_eq!(map.variable(0, "v"), Value::Int(exit), "{mode}");

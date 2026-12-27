@@ -277,7 +277,8 @@ pub fn steps() -> Vec<HostStep<Session>> {
         HostStep::act("R15NetGameTypeNode", &[], |s, _| match s.scripts.state.players.kind.1 {
             k if k.is(Kind::ARENA) => Act::Exit(0),
             k if k.is(Kind::COMBAT) => Act::Exit(1),
-            _ => Act::Exit(2),
+            k if k.is(Kind::SOCIAL) => Act::Exit(2),
+            _ => Act::Exit(3),
         }),
         HostStep::ask("R15NetLobbyExpression", "status", &[], |_, _| Value::Int(IN_GAME)),
         HostStep::ask("R15NetLobbyExpression", "mmgametype", &[], |s, _| Value::Symbol(s.info.mode)),
