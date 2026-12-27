@@ -54,7 +54,7 @@ How often and how the server sends its messages is `beta`'s (v0.9.3), for custom
 So is the size of teams: four at most in a public arena (v0.9.0). A map's `team_size` can only make it smaller.
 
 ## What we measured
-Measured on v0.8.7, before `beta` sent only changes, and not measured again on v0.9.2. With test clients on one PC (Ryzen, 4.3 GHz), 60 full servers at once:
+Measured on v0.8.7, before `beta` sent only changes, and not measured again since. With test clients on one PC (Ryzen, 4.3 GHz), 60 full servers at once:
 
 | | Before | This branch |
 |---|---|---|
@@ -64,7 +64,7 @@ Measured on v0.8.7, before `beta` sent only changes, and not measured again on v
 | Memory, combat with 8 players | 17 MB | 73 MB by its file |
 
 A map's scripts take about 45 µs a frame on average in arena and Dyson; the longest frame took 0.8 ms.
-On v0.9.2 a full arena with 8 players costs 43.6 ms of processor time for each second of play by the built-in rules and 53.0 ms by a file, against 45.2 ms before; 70 MB of memory by a file instead of 7.
+On v0.9.3 a full arena with 8 players costs 46.9 ms of processor time for each second of play by the built-in rules and 51.8 ms by a file, against 47.4 ms before (side by side, on a PC in use). By a file the first match needs 72 MB of memory instead of 7, each further one on the same map about 3 MB.
 
 ## Not tested yet
 - Combat and lobby by a file in Echo VR itself, a beta server, Quest, servers that run for days.
