@@ -340,4 +340,51 @@ mod tests {
         let body = s.peers[&addr(&s, 0)].equipment.clone().unwrap();
         assert_eq!(Kit::of(&body), Some(Kit([symbol("assault"), symbol("wraith"), symbol("det"), 1])));
     }
+
+    #[test]
+    fn a_script_sets_an_explosions_numbers() {
+        type Read = fn(&Blast) -> f32;
+        let steps: [(&str, Read); 3] = [
+            ("R15NetExplosionSetNearDamageRadiusNode", |b| b.near),
+            ("R15NetExplosionSetFarDamageNode", |b| b.far_damage),
+            ("R15NetExplosionSetDamageFalloffExponentNode", |b| b.falloff),
+        ];
+        let mut s = match_with(&[(0, TEAM_BLUE)]);
+        for (k, (name, _)) in steps.iter().enumerate() {
+            run(&mut s, name, &format!(r#"{{"actor": {{"s": "0000000000000123"}}, "component": {{"s": "0000000000000456"}}, "arg1": {{"r": {k}.5}}}}"#));
+        }
+        for (k, (name, read)) in steps.iter().enumerate() {
+            assert_eq!(read(&blast(&s, (0x123, 0x456))), k as f32 + 0.5, "{name}");
+        }
+        super::super::steps_table::check_in(&mut s, &[("R15NetExplosionExpression", "neardamageradius", "actor:x123 component:x456", super::super::steps_table::Is::R(0.5))]);
+    }
+
+    #[test]
+    fn a_script_gives_each_piece_of_gear() {
+        use super::super::steps_table::{Is, check_in};
+        let mut s = match_with(&[(0, TEAM_BLUE)]);
+        let mut body = vec![0xff; Kit::LEN];
+        body[..8].fill(0);
+        Kit([symbol("assault"), symbol("heal"), symbol("det"), 1]).write(&mut body);
+        let a = s.slot_addr[0].unwrap();
+        s.peers.get_mut(&a).unwrap().equipment = Some(body);
+        let who = actor(0);
+        for (step, item) in [
+            ("R15NetPlayerEquipmentSetWeaponSlotNode", format!(r#"{{"s": "{:016x}"}}"#, symbol("smg"))),
+            ("R15NetPlayerEquipmentSetAbilitySlotNode", format!(r#"{{"s": "{:016x}"}}"#, symbol("wraith"))),
+            ("R15NetPlayerEquipmentSetGrenadeSlotNode", format!(r#"{{"s": "{:016x}"}}"#, symbol("no such grenade"))),
+            ("R15NetPlayerEquipmentSetWeaponArmNode", r#"{"i": 0}"#.into()),
+        ] {
+            run(&mut s, step, &format!(r#"{{"actor": {{"s": "{who:016x}"}}, "arg1": {item}}}"#));
+        }
+        check_in(&mut s, &[
+            ("R15NetPlayerEquipmentWeaponSlotExpression", "output", "actor:@0", Is::S(symbol("smg"))),
+            ("R15NetPlayerEquipmentAbilitySlotExpression", "output", "actor:@0", Is::S(symbol("wraith"))),
+            ("R15NetPlayerEquipmentGrenadeSlotExpression", "output", "actor:@0", Is::S(symbol("det"))),
+            ("R15NetPlayerEquipmentWeaponArmExpression", "output", "actor:@0", Is::I(0)),
+            ("R15NetPlayerEquipmentLookupExpression", "item", "actor:@0 type:s=weapon", Is::S(symbol("smg"))),
+            ("R15NetPlayerEquipmentLookupFromUserIDExpression", "item", "userid:x0 type:s=weapon", Is::S(symbol("smg"))),
+            ("R15NetPlayerEquipmentLookupFromUserIDExpression", "arm", "userid:x0 type:s=weapon", Is::I(0)),
+        ]);
+    }
 }

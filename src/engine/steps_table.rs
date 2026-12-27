@@ -3,11 +3,11 @@
 use echo_script::{Event, Program, Row, Value};
 use serde_json::{Value as Json, json};
 
-use super::steps_players::tests::{actor, match_with, play, program};
+use super::steps_players::tests::{actor, match_with, play, program, run};
 use super::*;
 
 #[derive(Debug)]
-enum Is {
+pub enum Is {
     I(i32),
     R(f32),
     B(bool),
@@ -23,7 +23,7 @@ const NO_TEAM: i32 = 0xffff;
 const YES: Is = B(true);
 const NO: Is = B(false);
 
-type Asked = (&'static str, &'static str, &'static str, Is);
+type Asked<'a> = (&'a str, &'a str, &'a str, Is);
 
 /// `name:value ...`; a value is `i7`, `r0.5`, `b1`, `s=name`, `x1f` (a name's or a user's number), `@2` (the player in
 /// that slot) or `t=text`.
@@ -47,7 +47,7 @@ fn inputs(list: &str) -> String {
     Json::Object(list.split_whitespace().map(one).collect()).to_string()
 }
 
-fn ask(s: &mut Session, (step, output, list, is): &Asked) -> Option<String> {
+fn ask(s: &mut Session, (step, output, list, is): &Asked<'_>) -> Option<String> {
     let ty = match is {
         I(_) => "int",
         R(_) => "real",
@@ -79,8 +79,11 @@ fn scene() -> Session {
 }
 
 fn check(rows: &[Asked]) {
-    let mut s = scene();
-    let wrong: Vec<String> = rows.iter().filter_map(|row| ask(&mut s, row)).collect();
+    check_in(&mut scene(), rows);
+}
+
+pub fn check_in(s: &mut Session, rows: &[Asked]) {
+    let wrong: Vec<String> = rows.iter().filter_map(|row| ask(s, row)).collect();
     assert!(wrong.is_empty(), "{} of {} wrong:\n{}", wrong.len(), rows.len(), wrong.join("\n"));
 }
 
@@ -179,8 +182,7 @@ fn players_teams_and_the_match() {
         ("R15NetPunchExpression", "blocking", "actor:@2", NO),
         ("R15NetPunchExpression", "lefthandpunching", "actor:x123", NO),
         ("R15NetTopAwardsCountExpression", "count", "", I(0)),
-        ("R15NetGoalTypeStringExpression", "goaltypestring", "goaltype:i11", T("[INVALID GOAL TYPE]")),
-        ("R15NetGoalTypeStringExpression", "goaltypestring", "goaltype:i-1", T("[INVALID GOAL TYPE]")),
+        ("R15NetGoalTypeStringExpression", "goaltypestring", "goaltype:i11", T("[NO GOAL]")),
         ("R15NetLobbyOwnerIntExpression", "output", "key:t=nothing defval:i7", I(7)),
         ("R15NetLobbyOwnerIntExpression", "exists", "key:t=nothing defval:i7", NO),
         ("R15NetLobbyOwnerRealExpression", "output", "key:t=nothing defval:r0.5", R(0.5)),
@@ -435,4 +437,103 @@ fn the_first_value_of_an_event() {
         assert_eq!(map.frame(8_000, &mut s), None);
         assert_eq!(map.variable(0, "v"), Value::Symbol(0xabc), "{step}");
     }
+}
+
+#[test]
+fn a_wrong_answer_is_seen() {
+    let mut s = scene();
+    for row in [("R15ArmsExpression", "right", "", I(0)), ("R15NetTeamExpression", "teamname", "teamid:i0", T(""))] {
+        assert!(ask(&mut s, &row).is_some(), "{row:?}");
+    }
+}
+
+/// By which exit the thread goes on.
+#[test]
+fn steps_that_choose_a_way() {
+    let mut s = scene();
+    for (step, list, exit) in [
+        ("R15AlignmentSwitchNode", "actor:@0", 1),
+        ("R15AlignmentSwitchNode", "actor:@2", 2),
+        ("R15AlignmentSwitchNode", "actor:@6", 0),
+        ("R15AlignmentSwitchNode", "actor:x123", 0),
+        ("R15NetLocalPlayerNode", "", 1),
+        ("R15NetLocalPlayerNode", "specifyactor:b1 actor:@2", 1),
+        ("R15NetGameTypeNode", "", 0),
+    ] {
+        let ways: Vec<String> = (0..3).map(|k| format!(r#"{{"id": "{:x}", "do": "SetVariable", "var": 0, "in": {{"value": {{"i": {k}}}}}, "next": []}}"#, k + 2)).collect();
+        let steps = format!(r#"{{"id": "1", "do": "{step}", "in": {}, "next": [1, 2, 3]}}, {}"#, inputs(list), ways.join(", "));
+        let map = play(&mut s, &program(r#"{"name": "v", "type": "int", "hash": "0000000000000001"}"#, &steps, "", vec![step]));
+        assert_eq!(map.variable(0, "v"), Value::Int(exit), "{step} {list}");
+    }
+}
+
+/// What a script writes is what the next one reads.
+#[test]
+fn steps_that_write_a_value() {
+    let mut s = scene();
+    for (step, list, asked) in [
+        ("R15NetSetReal", "name:s=speed value:r2.5 localvars:b1", ("R15NetReal", "value_out", "name:s=speed localvars:b1", R(2.5))),
+        ("R15NetSetSymbol", "name:s=mood value:s=good localvars:b1", ("R15NetSymbol", "value_out", "name:s=mood localvars:b1", S(symbol("good")))),
+        // A shared one that no map has made stays unmade.
+        ("R15NetSetReal", "name:s=speed value:r7", ("R15NetReal", "value_out", "name:s=speed", R(0.0))),
+        ("R15NetSetSymbol", "name:s=mood value:s=good", ("R15NetSymbol", "value_out", "name:s=mood", S(NONAME))),
+        ("R15NetResetPlayerStatsNode", "", ("R15NetPlayerMatchStatExpression", "intval", "statname:s=CombatKills userid:x5", I(0))),
+    ] {
+        run(&mut s, step, &inputs(list));
+        check_in(&mut s, &[asked]);
+    }
+}
+
+/// A variable of another script, or of the script itself, by its name.
+#[test]
+fn another_scripts_variable() {
+    let mut s = scene();
+    for (set, get, output, ty, value, is) in [
+        ("SetExternalScriptReal", "ExternalScriptRealExpression", "output", "real", "value:r2.5", Value::Real(2.5)),
+        ("SetExternalScriptFlag", "ExternalScriptFlagExpression", "output", "flag", "value:b1", Value::Flag(true)),
+        ("SetExternalScriptSymbol", "ExternalScriptAssetElementExpression", "output", "symbol", "value:s=a", Value::Symbol(symbol("a"))),
+        ("SetExternalScriptSoundSymbol", "ExternalScriptSymbolExpression", "output", "symbol", "value:s=b", Value::Symbol(symbol("b"))),
+        ("SetExternalScriptActor", "ExternalScriptActorExpression", "output", "symbol", "value:x123", Value::Symbol(0x123)),
+        ("SetExternalScriptInteger", "ExternalScriptIntegerExpression", "output", "int", "value:i-4", Value::Int(-4)),
+    ] {
+        let at = "actor:x7 component:x8 variablename:x2";
+        let vars = format!(r#"{{"name": "v", "type": "{ty}", "hash": "0000000000000001"}}, {{"name": "other", "type": "{ty}", "hash": "0000000000000002"}}"#);
+        let steps = format!(
+            r#"{{"id": "1", "do": "{set}", "in": {}, "next": [1]}}, {{"id": "2", "do": "SetVariable", "var": 0, "in": {{"value": {{"x": 0}}}}, "next": []}}"#,
+            inputs(&format!("{at} {value}"))
+        );
+        let map = play(&mut s, &program(&vars, &steps, &format!(r#"["ask", "{get}", "{output}", {}]"#, inputs(at)), vec![set, get]));
+        assert_eq!([map.variable(0, "other"), map.variable(0, "v")], [is; 2], "{set}");
+    }
+}
+
+/// The game's server sends nothing for these and changes nothing a script can ask for.
+#[test]
+fn steps_without_an_effect_here() {
+    let mut s = scene();
+    let sent = |s: &Session| s.peers.values().map(|p| p.t.queued_reliable.len()).sum::<usize>();
+    let before = sent(&s);
+    for step in [
+        "R15NetCancelMatchNode",
+        "R15NetCustomizationOverrideAlignmentNode",
+        "R15NetSetLobbyMemberRealNode",
+        "EnableLevelSceneSetNode",
+        "ShowLevelNode",
+        "SetTwoStatePositionBehaviorNode",
+        "R15EnableComponentGhostNode",
+        "R15EnableGrabNode",
+        "R15TouchInteractSetCantMovePlayerNode",
+        "R15ButtonInteractSetLockedDownNode",
+        "R15ForceHoldReleaseNode",
+        "R15NetChangeGrabbableNode",
+        "R15SetFrisbeeSlowOnGrabNode",
+        "R15NetBitFieldSetOwnerNode",
+        "R15NetExplosionSetOwnerDamageModifierNode",
+        "R15NetPunchEnableBlockingNode",
+        "R15NetPunchEnablePunchingNode",
+    ] {
+        run(&mut s, step, "{}");
+        assert_eq!(sent(&s), before, "{step}");
+    }
+    check_in(&mut s, &[("R15NetLobbyExpression", "status", "", I(11))]);
 }

@@ -416,4 +416,57 @@ mod tests {
         run_payload(&mut s, start + Duration::from_millis(at - 80), [0; 2], 0, true);
         assert!((dist(&mut s) - 2.0).abs() < 0.01, "0.02 s at 100 m/s: no script gets it faster");
     }
+
+    #[test]
+    fn a_script_claims_slows_and_holds_the_payload() {
+        use super::super::steps_table::{Is, check_in};
+        let track: serde_json::Value = serde_json::from_str(&TRACK.replace("CHECKPOINT", &format!("{CHECKPOINT:016x}"))).unwrap();
+        let file = combat_from_kits("mpl_own_script_payload_table", "payload", |json| json["places"]["track"] = track).unwrap();
+        let clock = Instant::now();
+        let fresh = || {
+            let mut s = match_with(&[(0, TEAM_ORANGE), (1, TEAM_BLUE)]);
+            s.scripts.on = true;
+            s.scripts.state.payload = State::of_file(file.map(), |h| Some(h.into()));
+            s
+        };
+        let cart = fresh().scripts.state.payload.payload.unwrap().actor;
+        let part = format!("actor:x{cart:x}");
+        let set = |s: &mut Session, step: &str, value: &str| run(s, step, &format!(r#"{{"actor": {{"s": "{cart:016x}"}}, "arg1": {value}}}"#));
+        let is = |s: &mut Session, attackers: i32, defenders: i32, state: Is| {
+            check_in(s, &[
+                ("R15NetPayloadNumAttackersClaimingExpression", "output", &part, Is::I(attackers)),
+                ("R15NetPayloadNumDefendersClaimingExpression", "output", &part, Is::I(defenders)),
+                ("R15NetPayloadClaimStateExpression", "output", &part, state),
+            ]);
+        };
+        let push = |s: &mut Session, from: u64, tenths: u64, claims: [u8; 2]| {
+            for k in from..from + tenths {
+                run_payload(s, clock + Duration::from_millis(100 * k), claims, 0, true);
+            }
+            s.scripts.state.payload.payload.as_ref().unwrap().cart.dist()
+        };
+        let mut s = fresh();
+        is(&mut s, 0, 0, Is::S(symbol("Unclaimed")));
+        check_in(&mut s, &[
+            ("R15NetPayloadDirectionMovementStateExpression", "output", &part, Is::S(STILL)),
+            ("R15NetPayloadCurrentDirectionExpression", "output", &part, Is::S(FORWARD)),
+        ]);
+        set(&mut s, "R15NetPayloadSetSpoofedAttackersNode", r#"{"i": 2}"#);
+        set(&mut s, "R15NetPayloadSetSpoofedDefendersNode", r#"{"i": 1}"#);
+        push(&mut s, 0, 1, [0, 0]);
+        is(&mut s, 2, 1, Is::S(symbol("Contested")));
+
+
+        let mut s = fresh();
+        push(&mut s, 0, 1, [0, 0]);
+        set(&mut s, "R15NetPayloadSetMaxMPSNode", r#"{"r": 0.5}"#);
+        let slow = push(&mut s, 1, 20, [1, 0]);
+        assert!(slow > 0.0 && slow <= 1.01, "{slow} m in 2 s");
+        run(&mut s, "R15NetPayloadResetMaxMPSNode", &format!(r#"{{"actor": {{"s": "{cart:016x}"}}}}"#));
+        let fast = push(&mut s, 21, 10, [1, 0]) - slow;
+        assert!(fast > 0.6, "{fast} m in 1 s");
+        set(&mut s, "R15NetPayloadSetIrreversibleNode", r#"{"b": true}"#);
+        let there = push(&mut s, 31, 1, [0, 1]);
+        assert!(push(&mut s, 32, 600, [0, 1]) >= there, "it never goes back");
+    }
 }
