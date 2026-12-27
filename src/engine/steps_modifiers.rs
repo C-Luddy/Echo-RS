@@ -73,7 +73,7 @@ pub fn steps() -> Vec<HostStep<Session>> {
             Act::Done
         })
         .price(4),
-        HostStep::act("R15NetPropertyModifierMutateNode", &["actorname", "componentname", "modtype", "modhandle", "newval"], |s, c| {
+        HostStep::act("R15NetPropertyModifierMutateNode", &["actorname", "componentname", "modtype", "modhandle", "newval"], |s: &mut Session, c: &Call| {
             let (object, ty, id) = (own_if_unset(c, 0), c.symbol(2), c.int(3));
             let any = matches!(ty, 0 | Event::NOBODY);
             let mut all = s.scripts.state.modifiers.all.iter_mut();

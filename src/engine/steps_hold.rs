@@ -320,7 +320,7 @@ mod tests {
         let ty = format!(r#""modtype": {{"s": "{:016x}"}}"#, symbol("a modifier"));
         run(&mut s, "R15NetPropertyModifierAddNode", &format!(r#"{{"actor": {{"a": "{CARRIER:016x}"}}, {ty}, "val": {{"r": 2}}}}"#));
         let asked = format!(r#"{{"actor": {{"a": "{CARRIER:016x}"}}, {ty}, "defaultval": {{"r": 0}}}}"#);
-        let mut value = |s: &mut Session| answers(s, &[("R15NetPropertyModifierValueExpression", "output", &asked)])[0].real();
+        let value = |s: &mut Session| answers(s, &[("R15NetPropertyModifierValueExpression", "output", &asked)])[0].real();
         let before = value(&mut s);
         run(&mut s, "R15NetPropertyModifierMutateNode", &format!(r#"{{"actorname": {{"s": "{CARRIER:016x}"}}, {ty}, "modhandle": {{"i": 1}}, "newval": {{"r": 5}}}}"#));
         assert_eq!((before, value(&mut s)), (2.0, 5.0));

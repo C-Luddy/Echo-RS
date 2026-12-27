@@ -1164,7 +1164,7 @@ fn hang(s: &mut Session, c: &Call) -> Act {
 }
 
 /// `offset`: its place under the parent. None: it keeps the place it has.
-pub(super) fn hang_on(s: &mut Session, script: u16, actor: u64, parent: u64, offset: Option<Place>) {
+pub(super) fn hang_on(s: &mut Session, script: usize, actor: u64, parent: u64, offset: Option<Place>) {
     if slot_in(actor).is_some() {
         return;
     }

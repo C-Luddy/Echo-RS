@@ -6,7 +6,7 @@ use echo_script::{Act, Call, HostStep, Value};
 use echo_server_map::{Field, SetValue, Values};
 
 use super::steps_objects::objects::{self, Place, V3, off};
-use super::steps_objects::{four, numbers, own_if_unset, slot_in, vector};
+use super::steps_objects::{four, numbers, own_if_unset, slot_in};
 use super::steps_values::{part, value_of};
 use super::*;
 use crate::engine::walls::doors::{Filter, box_around};

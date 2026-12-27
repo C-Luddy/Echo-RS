@@ -483,7 +483,7 @@ impl<'a> Surfaces<'a> {
         let length = body::len(way);
         let to = std::array::from_fn(|k| b[k] + way[k] / length.max(1e-6) * reach);
         // The wall it was caught by may lie between, so only what stands counts.
-        let level = self.level.is_some_and(|w| self.search(|looks| w.blocks(a, to, 0.0, self.objects, looks)));
+        let level = self.level.is_some_and(|w| self.search(|looks| w.blocks(a, to, 0.0, self.objects.is_some(), looks)));
         !level && !self.used_up()
     }
 
@@ -505,7 +505,7 @@ impl<'a> Surfaces<'a> {
         let (lo, hi) = (std::array::from_fn(|k| a[k].min(b[k])), std::array::from_fn(|k| a[k].max(b[k])));
         let length = (0..3).map(|k| (b[k] - a[k]).powi(2)).sum::<f32>().sqrt();
         self.search(|looks| {
-            self.level.is_some_and(|w| w.blocks(a, b, skip, self.objects, looks))
+            self.level.is_some_and(|w| w.blocks(a, b, skip, self.objects.is_some(), looks))
                 || length > skip + skip
                     && self.doors_near(lo, hi, looks).any(|door| {
                         let (a, b) = (door.back.point(a), door.back.point(b));
@@ -518,7 +518,7 @@ impl<'a> Surfaces<'a> {
     pub fn first_hit(&self, a: V3, d: V3) -> Option<(f32, V3)> {
         let (lo, hi) = (std::array::from_fn(|k| a[k].min(a[k] + d[k])), std::array::from_fn(|k| a[k].max(a[k] + d[k])));
         self.search(|looks| {
-            let mut best = self.level.and_then(|w| w.first_triangle(a, d, self.objects, looks)).and_then(|(t, tri)| Some((t, normal(&tri, d)?)));
+            let mut best = self.level.and_then(|w| w.first_triangle(a, d, self.objects.is_some(), looks)).and_then(|(t, tri)| Some((t, normal(&tri, d)?)));
             for door in self.doors_near(lo, hi, looks) {
                 if let Some((t, tri)) = door.walls.first_triangle(door.back.point(a), door.back.along(d), false, looks)
                     && best.is_none_or(|(first, _)| t < first)
@@ -535,7 +535,7 @@ impl<'a> Surfaces<'a> {
     pub fn around(&self, p: V3, r: f32) -> Option<Vec<Tri>> {
         let most = if self.counted() { MOST_NEAR } else { usize::MAX };
         self.search(|looks| {
-            let mut near: Vec<Tri> = self.level.map(|w| w.near(p, r, self.objects, most, looks).into_iter().map(|i| w.tris[i as usize]).collect()).unwrap_or_default();
+            let mut near: Vec<Tri> = self.level.map(|w| w.near(p, r, self.objects.is_some(), most, looks).into_iter().map(|i| w.tris[i as usize]).collect()).unwrap_or_default();
             for door in self.doors_near(p.map(|x| x - r), p.map(|x| x + r), looks) {
                 // At least as far as `r` reaches in the door's own space, however it is stretched.
                 let grown = door.back.rows.iter().flatten().map(|x| x * x).sum::<f32>().sqrt();

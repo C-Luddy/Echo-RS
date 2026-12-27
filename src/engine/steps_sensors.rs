@@ -46,7 +46,7 @@ struct Link {
 
 impl State {
     pub fn of_file(values: &Values) -> State {
-        let stays = values.parts(Field::SensorStays).filter(|(_, _, v)| matches!(v, [SetValue::Int(on), ..] if *on != 0));
+        let stays = values.parts(Field::SensorStays).filter(|(_, _, v)| matches!(v, SetValue::Int(on) if *on != 0));
         let sensors = stays.map(|(object, part, _)| Sensor { object, part, stays: true, since: None, seen: 0 }).take(MOST_SENSORS).collect();
         State { sensors, links: Vec::new() }
     }

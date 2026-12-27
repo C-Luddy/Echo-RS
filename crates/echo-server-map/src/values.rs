@@ -166,9 +166,6 @@ impl Values {
     /// Every component with this field: its object, its own name and the value.
     pub fn parts(&self, field: Field) -> impl Iterator<Item = (u64, u64, &SetValue)> {
         self.held.iter().filter(move |(key, _)| key.2 == field).filter_map(|(key, values)| Some((key.0, key.1, values.first()?)))
-    /// The same with the component's own name in between.
-    pub fn parts(&self, field: Field) -> impl Iterator<Item = (u64, u64, &[SetValue])> {
-        self.held.iter().filter(move |(key, _)| key.2 == field).map(|(key, values)| (key.0, key.1, &**values))
     }
 
     fn put(&mut self, object: u64, component: u64, field: Field, values: Vec<SetValue>) {
