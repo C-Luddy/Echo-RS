@@ -1,5 +1,7 @@
 # echo-rust-server
 
+> **This branch is still in development and testing.** It adds custom maps and game modes and hasn't been tried in the real game yet. What is new: [CUSTOM_MAPS_DEV.md](CUSTOM_MAPS_DEV.md)
+
 A standalone Echo VR server written entirely in Rust. You do not need a copy of Echo VR or `echovr.exe -server` to host matches.
 
 One process runs:
