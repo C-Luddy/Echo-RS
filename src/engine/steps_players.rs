@@ -946,6 +946,11 @@ pub(super) mod tests {
         let types: Vec<&str> = questions
             .iter()
             .map(|(step, output, _)| match (*step, *output) {
+                ("R15NetSocketLinkedObjectNodeIDExpression" | "R15SocketLinkedObjectNodeIDExpression", _) => "symbol",
+                ("OutputValueExpression" | "PhysicsIsDynamicExpression" | "IsAboveExpression" | "CosExpression" | "SinExpression", _) => "real",
+                ("R15MoverDistanceFromOrigExpression" | "R15MoverDistanceToDestExpression" | "GamespaceTimeExpression", _) => "real",
+                (_, "radius" | "theta" | "phi" | "tval" | "outpos.x" | "targetposition.x") => "real",
+                ("FrameNumberExpression", _) => "int",
                 (_, "userid" | "actor" | "arena" | "combat" | "gametype" | "peer") => "symbol",
                 ("R15NetDamageableLastHitShooterExpression" | "R15NetCaptureVolumePossessionExpression", _) => "symbol",
                 ("R15NetCaptureVolumeAlignmentConversionTimeExpression" | "R15NetPayloadDistAlongTrackExpression", _) => "real",
@@ -956,6 +961,7 @@ pub(super) mod tests {
                 ("R15NetDamageableLastHitGunTypeExpression", _) => "symbol",
                 (_, "lastgoaldiscspeed" | "distancethrown" | "goaltime" | "lasthittime" | "lastdeathtime") => "real",
                 (_, "lastgoaltype" | "lastpersontoscoreuserid" | "numberofusers") => "int",
+                (_, "pos.x" | "pos.y" | "rot.y" | "center.x" | "width" | "height" | "depth" | "centerofmass.x") => "real",
                 (_, "routput" | "realval" | "out_current.x" | "out_current.y" | "output.x" | "output.z") | ("realexpblend" | "R15NetServerTimeModExpression" | "R15CurrentHealthExpression" | "R15CurrentShieldExpression", _) | (_, "currenthealth" | "currentshield" | "headpos.x" | "headpos.z" | "velocity.y") => "real",
                 (_, "teamid" | "teamslot" | "blueteamcount" | "lastscorepoints" | "ioutput" | "useridx" | "intval" | "size" | "sizem1" | "maxsize") => "int",
                 ("R15NetAlignmentExpression" | "R15NetInt" | "R15NetFriendsExpression", _) | (_, "intvalue") => "int",

@@ -230,6 +230,11 @@ impl Walls {
         (0..3).all(|k| p[k] >= self.lo[k] && p[k] <= self.hi[k])
     }
 
+    /// The corners of every triangle.
+    pub fn corners(&self) -> impl Iterator<Item = [f32; 3]> {
+        self.tris.iter().flatten().copied()
+    }
+
     pub fn triangles(&self) -> usize {
         self.tris.len()
     }

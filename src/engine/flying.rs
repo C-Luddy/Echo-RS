@@ -156,6 +156,11 @@ impl Session {
         self.change_loose(actor, |loose, place, now| loose.switch(place, on, now));
     }
 
+    /// Which walls a loose object goes through. The main disc's is with the walls.
+    pub(super) fn flying_filter(&mut self, actor: u64, filter: crate::engine::walls::doors::Filter) {
+        self.change_loose(actor, |loose, place, _| loose.set_filter(place, filter));
+    }
+
     /// The time since a player last had this disc in his hand starts again.
     pub(super) fn flying_untouched(&mut self, actor: u64) {
         if self.is_disc(actor) {

@@ -89,6 +89,8 @@ pub enum Act {
     Set(u64, i32),
     /// Not finished: ask again next frame.
     Wait,
+    /// Not finished: ask again at this time, on the clock of [`Call::now_us`].
+    Until(i64),
     /// One of the server's own limits is reached and the step was dropped. Goes on by exit 0. No fault: ordinary scripts
     /// repeat a step in every frame, and the limit already bounds what it costs. [`Map::news`](crate::Map::news) names it.
     /// Only a script that goes on so for [`Limits::flood_us`](crate::Limits::flood_us) is stopped.

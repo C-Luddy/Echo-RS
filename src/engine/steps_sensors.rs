@@ -6,7 +6,8 @@
 use echo_script::{Act, Call, Event, HostStep, Value, symbol};
 use echo_server_map::{Field, SetValue, Values};
 
-use super::steps_objects::{is_nobody, own_if_unset, slot_in};
+use super::steps_objects::objects::off;
+use super::steps_objects::{is_nobody, own_if_unset, slot_in, switch_object, vector};
 use super::*;
 use crate::engine::gear::{Out, SENSOR_TRIGGERED, To};
 use crate::engine::msg::SENSOR_PING;
@@ -45,7 +46,7 @@ struct Link {
 
 impl State {
     pub fn of_file(values: &Values) -> State {
-        let stays = values.parts(Field::SensorStays).filter(|(_, _, v)| matches!(v, [SetValue::Int(on), ..] if *on != 0));
+        let stays = values.parts(Field::SensorStays).filter(|(_, _, v)| matches!(v, SetValue::Int(on) if *on != 0));
         let sensors = stays.map(|(object, part, _)| Sensor { object, part, stays: true, since: None, seen: 0 }).take(MOST_SENSORS).collect();
         State { sensors, links: Vec::new() }
     }
@@ -70,6 +71,29 @@ pub fn steps() -> Vec<HostStep<Session>> {
             let slot = slot_in(own_if_unset(c, 0));
             Value::Flag(slot.is_some_and(|slot| s.scripts.state.sensors.sensors.iter().any(|x| x.seen >> slot & 1 == 1)))
         }),
+        HostStep::ask("R15IsSocketLinkedExpression", "output", PART, |s, c| Value::Real(if plug_in(s, c).is_some() { 1.0 } else { 0.0 })),
+        HostStep::ask("R15SocketLinkedObjectNodeIDExpression", "output", PART, |s, c| Value::Symbol(plug_in(s, c).unwrap_or(Event::NOBODY))),
+        HostStep::ask("R15IsNetSocketLinkedExpression", "output", PART, |s, c| Value::Flag(plug_in(s, c).is_some())),
+        HostStep::ask("R15NetSocketLinkedObjectNodeIDExpression", "output", PART, |s, c| Value::Symbol(plug_in(s, c).unwrap_or(Event::NOBODY))),
+        // Not to be seen it also isn't to be touched.
+        HostStep::act("R15SocketSetPlugVisibleNode", &["actor", "component", "arg1"], |s, c| {
+            if let Some(plug) = plug_in(s, c) {
+                for what in [off::PHYSICS, off::WALLS] {
+                    switch_object(s, plug, what, c.flag(2));
+                }
+            }
+            Act::Done
+        }),
+        HostStep::act("R15LinkNetSocketNode", NET_LINK, |s, c| {
+            let plug = c.symbol(2);
+            let done = link(s, c);
+            if !c.flag(4) && !is_nobody(plug) {
+                let spin = vector(c, 9).map(|x| x * c.real(13).to_radians());
+                s.set_speed(plug, Some(vector(c, 5)), Some(spin));
+            }
+            done
+        })
+        .price(4),
         HostStep::act("R15LinkSocketNode", &["socketactor", "socketcomponent", "socketplugactor", "socketplugcomponent", "link"], link).price(4),
         HostStep::ask("R15IsSocketPlugLinkedExpression", "output", PART, |s: &mut Session, c| {
             let plug = part_in(c, 0, 1);
@@ -183,12 +207,36 @@ fn has(s: &Session, object: u64, field: Field) -> bool {
     steps_values::values(s).is_some_and(|v| v.has(object, field))
 }
 
+const NET_LINK: &[&str] = &[
+    "socketactor",
+    "socketcomponent",
+    "socketplugactor",
+    "socketplugcomponent",
+    "link",
+    "unsocketplugworldvelocity",
+    "unsocketplugworldvelocity.x",
+    "unsocketplugworldvelocity.y",
+    "unsocketplugworldvelocity.z",
+    "unsocketplugangularvelocityaxis",
+    "unsocketplugangularvelocityaxis.x",
+    "unsocketplugangularvelocityaxis.y",
+    "unsocketplugangularvelocityaxis.z",
+    "unsocketplugangularvelocityangle",
+];
+
+/// The object in the socket that inputs 0 and 1 name.
+fn plug_in(s: &Session, c: &Call) -> Option<u64> {
+    let socket = part_in(c, 0, 1);
+    s.scripts.state.sensors.links.iter().find(|l| l.socket == socket).map(|l| l.plug.0)
+}
+
 /// Puts a plug into a socket or takes it out. A socket or plug that is taken stays as it is. To take it out, one of the
 /// two is enough.
 fn link(s: &mut Session, c: &Call) -> Act {
     let (mut socket, mut plug) = (part_in(c, 0, 1), part_in(c, 2, 3));
-    let is_socket = has(s, socket.0, Field::SocketLinked);
-    let is_pair = is_socket && has(s, plug.0, Field::PlugLinked);
+    let [is_socket, is_net] = [Field::SocketLinked, Field::NetSocket].map(|field| has(s, socket.0, field));
+    let is_pair = is_socket && has(s, plug.0, Field::PlugLinked) || is_net && has(s, plug.0, Field::NetPlug);
+    let is_socket = is_socket || is_net;
     let links = &mut s.scripts.state.sensors.links;
     if c.flag(4) {
         if !is_pair || links.iter().any(|l| l.plug == plug || l.socket == socket) {
@@ -280,5 +328,26 @@ mod tests {
         assert!(s.scripts.heard.iter().any(|e| e.name == done && e.object == OTHER));
         run(&mut s, "R15LinkSocketNode", &step(false));
         assert_eq!(ask(&mut s), 0);
+    }
+
+    #[test]
+    fn a_plug_is_hidden_and_thrown_out_of_a_net_socket() {
+        let mut s = match_with_values("mpl_values_net_plug", json!([
+            row(OBJECT, "R14NetSocket", "socket", json!({"linkevent": {"s": "ffffffffffffffff"}})),
+            row(OTHER, "R14NetSocketPlug", "plug", json!({"linkevent": {"s": "ffffffffffffffff"}})),
+        ]));
+        let pair = format!(r#""socketactor": {{"s": "{OBJECT:016x}"}}, "socketplugactor": {{"s": "{OTHER:016x}"}}"#);
+        run(&mut s, "R15LinkNetSocketNode", &format!(r#"{{{pair}, "link": {{"b": true}}}}"#));
+        let mut is_off = |visible: bool| {
+            run(&mut s, "R15SocketSetPlugVisibleNode", &format!(r#"{{"actor": {{"s": "{OBJECT:016x}"}}, "arg1": {{"b": {visible}}}}}"#));
+            let state = &s.scripts.state.objects;
+            state.objects.get(state.row(OTHER).unwrap()).unwrap().off & (off::PHYSICS | off::WALLS)
+        };
+        assert_eq!([is_off(false), is_off(true)], [off::PHYSICS | off::WALLS, 0]);
+        let throw = r#""unsocketplugworldvelocity": {"v": [0, 0, 3]}, "unsocketplugangularvelocityaxis": {"v": [0, 1, 0]}, "unsocketplugangularvelocityangle": {"r": 180}"#;
+        run(&mut s, "R15LinkNetSocketNode", &format!(r#"{{{pair}, "link": {{"b": false}}, {throw}}}"#));
+        let state = &s.scripts.state.objects;
+        let plug = state.objects.get(state.row(OTHER).unwrap()).unwrap();
+        assert_eq!((plug.speed, plug.spin), ([0.0, 0.0, 3.0], [0.0, std::f32::consts::PI, 0.0]));
     }
 }

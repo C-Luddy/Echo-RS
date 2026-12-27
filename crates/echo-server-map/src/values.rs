@@ -30,6 +30,20 @@ pub enum Field {
     Priority,
     ConstraintOffset,
     TransformShapes,
+    ConstraintFlags,
+    LineFlags,
+    LineStart,
+    LineEnd,
+    LineProgress,
+    SpawnFlags,
+    SpawnId,
+    BodyFlags,
+    /// What kinds of body it is, a bit for each, and which kinds go through it.
+    BodyType,
+    Exclusions,
+    CentreOfMass,
+    BoxLow,
+    BoxHigh,
     BubbleHeal,
     BubbleDuration,
     BubbleRadius,
@@ -42,6 +56,9 @@ pub enum Field {
     SocketFreed,
     PlugLinked,
     PlugFreed,
+    NetSocket,
+    NetPlug,
+    Output,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -66,7 +83,7 @@ impl Holds {
 }
 
 /// The component's type as scripts name it, its field's name in the game, and what that holds.
-const FIELDS: [(Field, &str, &str, Holds); 31] = [
+const FIELDS: &[(Field, &str, &str, Holds)] = &[
     (Field::BlastNear, "R14NetExplosion", "neardamageradius", Holds::Real),
     (Field::BlastFar, "R14NetExplosion", "fardamageradius", Holds::Real),
     (Field::BlastNearDamage, "R14NetExplosion", "neardamage", Holds::Real),
@@ -86,6 +103,19 @@ const FIELDS: [(Field, &str, &str, Holds); 31] = [
     (Field::Priority, "ncaPhysics", "initpriority", Holds::Real),
     (Field::ConstraintOffset, "R14PositionConstraint", "parenttochildoffset", Holds::Vector),
     (Field::TransformShapes, "ncaModel", "transformshapes", Holds::Int),
+    (Field::ConstraintFlags, "R14PositionConstraint", "component_flags", Holds::Int),
+    (Field::LineFlags, "R14LinearPositionConstraint", "component_flags", Holds::Int),
+    (Field::LineStart, "R14LinearPositionConstraint", "startposition", Holds::Vector),
+    (Field::LineEnd, "R14LinearPositionConstraint", "endposition", Holds::Vector),
+    (Field::LineProgress, "R14LinearPositionConstraint", "startprogress", Holds::Real),
+    (Field::SpawnFlags, "R14SpawnPoint", "component_flags", Holds::Int),
+    (Field::SpawnId, "R14SpawnPoint", "id", Holds::Int),
+    (Field::BodyFlags, "ncaPhysics", "bodyflags", Holds::Int),
+    (Field::BodyType, "ncaPhysics", "bodytype", Holds::Int),
+    (Field::Exclusions, "ncaPhysics", "exclusionflags", Holds::Int),
+    (Field::CentreOfMass, "ncaPhysics", "centerofmass", Holds::Vector),
+    (Field::BoxLow, "ncaPhysics", "boxlow", Holds::Vector),
+    (Field::BoxHigh, "ncaPhysics", "boxhigh", Holds::Vector),
     (Field::BubbleHeal, "R14NetHealBubble", "healamount", Holds::Real),
     (Field::BubbleDuration, "R14NetHealBubble", "duration", Holds::Real),
     (Field::BubbleRadius, "R14NetHealBubble", "radius", Holds::Real),
@@ -98,6 +128,9 @@ const FIELDS: [(Field, &str, &str, Holds); 31] = [
     (Field::SocketFreed, "R14Socket", "unlinkevent", Holds::Symbol),
     (Field::PlugLinked, "R14SocketPlug", "linkevent", Holds::Symbol),
     (Field::PlugFreed, "R14SocketPlug", "unlinkevent", Holds::Symbol),
+    (Field::NetSocket, "R14NetSocket", "linkevent", Holds::Symbol),
+    (Field::NetPlug, "R14NetSocketPlug", "linkevent", Holds::Symbol),
+    (Field::Output, "output", "value", Holds::Real),
 ];
 
 #[derive(Debug, Default)]
@@ -130,9 +163,9 @@ impl Values {
         self.held.iter().filter(move |(key, _)| key.2 == field).map(|(key, values)| (key.0, &**values))
     }
 
-    /// The same with the component's own name in between.
-    pub fn parts(&self, field: Field) -> impl Iterator<Item = (u64, u64, &[SetValue])> {
-        self.held.iter().filter(move |(key, _)| key.2 == field).map(|(key, values)| (key.0, key.1, &**values))
+    /// Every component with this field: its object, its own name and the value.
+    pub fn parts(&self, field: Field) -> impl Iterator<Item = (u64, u64, &SetValue)> {
+        self.held.iter().filter(move |(key, _)| key.2 == field).filter_map(|(key, values)| Some((key.0, key.1, values.first()?)))
     }
 
     fn put(&mut self, object: u64, component: u64, field: Field, values: Vec<SetValue>) {

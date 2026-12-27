@@ -251,6 +251,8 @@ pub mod off {
     pub const PHYSICS: u8 = 1 << 2;
     /// Its physics part is on, yet its speed doesn't move it.
     pub const INTEGRATION: u8 = 1 << 3;
+    /// Its body is fixed in place by a script.
+    pub const FIXED: u8 = 1 << 4;
 }
 
 #[derive(Clone, Debug)]
@@ -275,6 +277,8 @@ pub struct Object {
     /// Its zones: the first, and how many. The same for its walls.
     pub zones: (u16, u16),
     pub walls: (u16, u16),
+    /// Its walls have a size of their own, about this point of the object.
+    pub walls_size: Option<(f32, V3)>,
 }
 
 impl Object {
@@ -294,7 +298,15 @@ impl Object {
             hung_by: NO_ROW,
             zones: (0, 0),
             walls: (0, 0),
+            walls_size: None,
         }
+    }
+
+    /// Where its walls stand: with the object, but for a size of their own.
+    pub fn walls_place(&self) -> Place {
+        let Some((size, about)) = self.walls_size else { return self.world };
+        let at = sub(self.world.outward(about), turn(self.world.turn, about.map(|x| x * size)));
+        Place { at, turn: self.world.turn, size: [size; 3] }
     }
 
     pub fn zones(&self) -> std::ops::Range<usize> {

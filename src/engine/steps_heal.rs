@@ -76,8 +76,25 @@ pub fn steps() -> Vec<HostStep<Session>> {
             let key = key(c);
             Value::Real(find(s, key).map_or_else(|| of_level(s, key), |b| b.numbers).radius)
         }),
+        HostStep::ask("R15NetHealBubbleExpression", "bubbleactive", PART, |s, c| {
+            let key = key(c);
+            Value::Flag(find(s, key).is_some_and(|b| b.since.is_some()))
+        }),
+        HostStep::ask("R15NetHealBubbleExpression", "radius", PART, |s, c| {
+            let key = key(c);
+            Value::Real(find(s, key).map_or_else(|| of_level(s, key), |b| b.numbers).radius)
+        }),
+        HostStep::ask("R15NetHealBubbleLinkExpression", "linkactive", SLOT, |s, c| Value::Flag(in_slot(s, c).is_some())),
+        HostStep::ask("R15NetHealBubbleTargetExpression", "targetactivated", PART, |s, c| {
+            let slot = slot_in(own_if_unset(c, 0));
+            let inside = |b: &Bubble| slot.is_some_and(|slot| b.inside.iter().flatten().any(|who| (who & 0xffff) as usize == slot));
+            Value::Flag(s.scripts.state.heal.bubbles.iter().any(inside))
+        }),
         HostStep::ask("R15NetHealBubbleSlotActiveExpression", "isactive", SLOT, |s, c| Value::Flag(in_slot(s, c).is_some())),
     ];
+    rows.extend(numbers!("R15NetHealBubbleLinkExpression", "targetposition", SLOT, |s: &mut Session, c: &Call| {
+        in_slot(s, c).and_then(|who| s.gear.body_pos(who)).unwrap_or_default()
+    }));
     rows.extend(numbers!("R15NetHealBubbleSlotPositionExpression", "slotposition", SLOT, |s: &mut Session, c: &Call| {
         in_slot(s, c).and_then(|who| s.gear.body_pos(who)).unwrap_or_default()
     }));
@@ -362,6 +379,7 @@ mod tests {
         ]));
         s.scripts.map = None;
         let who = [s.slot_addr[0].unwrap(), s.slot_addr[1].unwrap()];
+        s.gear.set_match_with(s.info.level, Vec::new());
         for a in who {
             s.gear.put_body(a, [1.0, 0.0, 0.0]);
         }
@@ -384,6 +402,18 @@ mod tests {
         assert_eq!(to(&mut s, 1000), [10.0, 0.0]);
         let slot = |s: &mut Session| answers(s, &[("R15NetHealBubbleSlotActiveExpression", "isactive", &on(r#", "slot": {"i": 0}"#).replace("actor", "selfactor"))])[0].flag();
         assert!(slot(&mut s));
+        let (bubble, link) = (on(""), on(r#", "slot": {"i": 0}"#).replace("actor", "selfactor"));
+        let player = [0, 1].map(|k| format!(r#"{{"actor": {{"s": "{:016x}"}}}}"#, super::super::steps_players::tests::actor(k)));
+        let asked = [
+            ("R15NetHealBubbleExpression", "bubbleactive", bubble.as_str()),
+            ("R15NetHealBubbleExpression", "radius", &bubble),
+            ("R15NetHealBubbleLinkExpression", "linkactive", &link),
+            ("R15NetHealBubbleLinkExpression", "targetposition.x", &link),
+            ("R15NetHealBubbleTargetExpression", "targetactivated", &player[0]),
+            ("R15NetHealBubbleTargetExpression", "targetactivated", &player[1]),
+        ];
+        let yes = Value::Flag(true);
+        assert_eq!(answers(&mut s, &asked), [yes, Value::Real(5.0), yes, Value::Real(1.0), yes, Value::Flag(false)]);
         step(&mut s, "R15NetHealBubbleSetMaxHealingNode", &on(r#", "arg1": {"r": 15.0}"#));
         assert_eq!(to(&mut s, 3000), [15.0, 0.0]);
         assert_eq!(to(&mut s, 9000), [15.0, 0.0]);
