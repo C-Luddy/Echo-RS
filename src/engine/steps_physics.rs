@@ -8,10 +8,11 @@
 use echo_script::{Act, Call, HostStep, Value};
 
 use super::steps_objects::objects::{self, V3, off};
-use super::steps_objects::{four, numbers, own_if_unset, slot_in, switch_object, vector};
+use super::steps_objects::{four, is_nobody, numbers, own_if_unset, slot_in, switch_object, vector};
 use super::*;
 use crate::engine::body::{Body, STILL};
 use crate::engine::props;
+use crate::engine::walls::doors::MAIN_DISC;
 
 #[path = "pool.rs"]
 mod pool;
@@ -23,6 +24,38 @@ pub struct State {
     pool: pool::State,
     /// The disc and the loose objects no player may take: those with a priority above his.
     out_of_reach: Vec<u64>,
+    pub(super) sent: Option<Sent>,
+}
+
+/// What a script has sent somewhere by its speed: where to, how it moved before, and in which frame.
+pub(super) struct Sent {
+    pub actor: u64,
+    pub to: V3,
+    pub speed: V3,
+    pub spin: V3,
+    pub frame: u64,
+}
+
+/// Until a script takes it back. Only the disc and loose objects move against walls here.
+fn keep_apart(s: &mut Session, c: &Call, apart: bool) -> Act {
+    let (object, other) = (own_if_unset(c, 0), c.symbol(1));
+    if is_nobody(other) || object == other || s.scripts.silent {
+        return Act::Done;
+    }
+    let [a, b] = [object, other].map(|actor| if s.is_disc(actor) { MAIN_DISC } else { actor });
+    let kept = s.gear.map_walls.as_mut().is_none_or(|walls| walls.keep_apart(a, b, apart));
+    if kept { Act::Done } else { Act::Dropped }
+}
+
+/// The game puts the body where its object has been set. Here the two are never apart, except that something that flies
+/// is sent to a new place by its speed: it is put there at once, and flies on as before.
+fn warp_in_place(s: &mut Session, c: &Call) -> Act {
+    let (actor, frame) = (own_if_unset(c, 0), s.scripts.frames);
+    if let Some(sent) = s.scripts.state.physics.sent.take_if(|sent| sent.actor == actor && sent.frame == frame) {
+        s.flying_put(actor, sent.to);
+        s.flying_throw(actor, sent.speed, sent.spin);
+    }
+    Act::Done
 }
 
 /// `space` of `PhysicsExpression`: the object's own.
@@ -95,6 +128,9 @@ pub fn steps() -> Vec<HostStep<Session>> {
             s.set_speed(actor, None, Some(spin));
             Act::Done
         }),
+        HostStep::act("AddCollisionExclusionNode", &["actornodeid", "otheractornodeid", "component", "othercomponent", "recoverable", "distance"], |s, c| keep_apart(s, c, true)),
+        HostStep::act("RemoveCollisionExclusionNode", &["actornodeid", "otheractornodeid", "component", "othercomponent"], |s, c| keep_apart(s, c, false)),
+        HostStep::act("PhysicsWarpInPlaceNode", &["actor", "component", "freeze"], warp_in_place),
         HostStep::act("R15NetTransferOwnershipNode", &["actorname", "componentname", "toownerid"], |s, c| {
             // Back to the server. A player takes an object with his own hand alone.
             if c.int(2) == -1 {
@@ -264,7 +300,7 @@ impl Session {
             return;
         }
         let mut disc = self.disc_body();
-        let walls = crate::engine::walls::doors::for_objects(self.gear.map_walls.as_deref(), self.info.level);
+        let walls = crate::engine::walls::doors::for_disc(self.gear.map_walls.as_deref(), self.info.level);
         if disc.make_way(walls, crate::engine::body::disc()) || disc.depth(walls, crate::engine::body::disc()) > 0.0 {
             (self.arena.sim, self.arena.sim_at) = (Some(disc), Instant::now());
         }

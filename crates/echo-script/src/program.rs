@@ -10,7 +10,7 @@ use crate::host::{ANYTHING, ActFn, AskFn, AskTextFn, Does, Host, Sources};
 use crate::json::{self, Broken, Json};
 use crate::limits::{Limits, price};
 use crate::ops::{self, Lazy, Letters, Op, Own, Sum};
-use crate::run::{CHANGING, CURRENT};
+use crate::run::{CHANGING, CURRENT, Switch};
 use crate::value::{Text, TextId, Value};
 
 /// Inputs and outputs a function can have.
@@ -20,7 +20,7 @@ pub(crate) const CALLS_OUT: usize = 16;
 /// "The thread ends", as a step to go to.
 pub(crate) const NOWHERE: u32 = u32::MAX;
 
-/// Steps and questions about script states, which run in here and not on the host: name, answer, inputs.
+/// Steps and questions about script states and about running other scripts, which run in here and not on the host: name, answer, inputs.
 pub const OWN_STEPS: &[(&str, &str, &[&str])] = &[
     ("CurrentStateExpression", "output", &["actor", "component"]),
     ("IsStateTransitioningExpression", "output", &["actor", "component"]),
@@ -28,6 +28,9 @@ pub const OWN_STEPS: &[(&str, &str, &[&str])] = &[
     ("FullTransitionStateNode", "", &["actor", "componentname", "statename", "printdebuginfo"]),
     ("PushScriptStateNode", "", &["actor", "componentname", "statename", "printdebuginfo"]),
     ("PopScriptStateNode", "", &["actor", "componentname", "statename", "printdebuginfo"]),
+    ("RunScriptNode", "", &["actor", "script"]),
+    ("StopScriptNode", "", &["actor", "script"]),
+    ("SubScriptNode", "", &["actorname", "script", "condition", "component"]),
 ];
 
 const MOST_INPUTS: usize = 64;
@@ -167,6 +170,7 @@ impl<H> Do<H> {
             Do::RandomDelay(low, high) => vec![low, high],
             Do::SetLanes(_, lanes) => lanes.iter_mut().collect(),
             Do::State(_, inputs) => inputs.iter_mut().collect(),
+            Do::Script(_, inputs) => inputs.iter_mut().collect(),
             Do::SetElsewhere(to, value) => {
                 vec![value, &mut to.actor, &mut to.component, &mut to.hash]
             }
@@ -259,6 +263,8 @@ pub(crate) enum Do<H> {
     End,
     /// On which object, in which component, which state, and the one expected before.
     State(Way, [Arg; 4]),
+    /// On which object, which component, and whether to.
+    Script(Switch, [Arg; 3]),
     Act {
         act: ActFn<H>,
         row: u16,
@@ -284,6 +290,8 @@ pub(crate) struct Step<H> {
 pub(crate) enum On {
     Init,
     Start,
+    /// Another script set this one running.
+    Run,
     Event(u64),
 }
 
@@ -326,6 +334,8 @@ pub(crate) struct Variable {
     pub name: Box<str>,
     pub hash: u64,
     pub kind: Kind,
+    /// It holds an object, not just any symbol.
+    pub names_object: bool,
 }
 
 pub(crate) struct Function {
@@ -477,7 +487,7 @@ impl<H> Program<H> {
             .count();
         // A function is listed twice: for its object, and for calls that name none.
         let senders = |l: &(u64, Listener)| l.1.senders.as_ref().map_or(1, Vec::len);
-        self.listeners.iter().map(senders).sum::<usize>() + self.variables.iter().filter(|v| v.hash != 0).count() + 2 * functions + 3 * self.stacks.len()
+        self.listeners.iter().map(senders).sum::<usize>() + self.variables.iter().filter(|v| v.hash != 0).count() + 2 * functions + 3 * self.stacks.len() + 1
     }
 
     /// Everything one running copy holds.
@@ -623,7 +633,7 @@ impl<'a, H: Host> Loader<'a, H> {
         };
         if let Some(key) = wrong(
             self.json,
-            &["vars", "starts", "functions", "states", "steps", "values"],
+            &["vars", "starts", "run", "functions", "states", "steps", "values"],
             "",
         ) {
             return Some(format!("'{key}' isn't a list"));
@@ -673,7 +683,7 @@ impl<'a, H: Host> Loader<'a, H> {
             ("steps", self.list("steps").len(), 0, self.limits.steps),
             ("values", self.list("values").len(), 0, self.limits.values),
             ("variables", self.list("vars").len(), 0, 4096),
-            ("starts", self.list("starts").len(), 0, 1024),
+            ("starts", self.list("starts").len() + self.list("run").len(), 0, 1024),
             ("functions", self.list("functions").len(), 0, 1024),
             ("states", self.list("states").len(), 0, 256),
             ("threads", threads, 1, self.limits.threads),
@@ -907,6 +917,7 @@ impl<'a, H: Host> Loader<'a, H> {
                 name: name.into(),
                 hash,
                 kind,
+                names_object: v.get("type").and_then(Json::text) == Some("actor"),
             });
             values.push(value.unwrap_or_default());
         }
@@ -1015,6 +1026,7 @@ impl<'a, H: Host> Loader<'a, H> {
                 name,
                 hash: 0,
                 kind,
+                names_object: false,
             });
             values.push(value);
             variables.len() as u32 - 1
@@ -1032,21 +1044,31 @@ impl<'a, H: Host> Loader<'a, H> {
         let steps = self.list("steps").len();
         let mut starts = Vec::new();
         for (k, s) in self.list("starts").iter().enumerate() {
-            match self.start(s, steps) {
+            let start = Self::begins_on(s).and_then(|on| self.start(s, on, steps));
+            match start {
                 Ok(start) => starts.push(start),
                 Err(why) => self.bad(format_args!("start {k}: {why}")),
+            }
+        }
+        for (k, s) in self.list("run").iter().enumerate() {
+            match self.start(s, On::Run, steps) {
+                Ok(start) => starts.push(start),
+                Err(why) => self.bad(format_args!("run {k}: {why}")),
             }
         }
         starts
     }
 
-    fn start(&mut self, s: &Json, steps: usize) -> Result<Start, String> {
-        let on = match s.get("on").and_then(Json::text) {
+    fn begins_on(s: &Json) -> Result<On, String> {
+        Ok(match s.get("on").and_then(Json::text) {
             Some("init") => On::Init,
             Some("start") => On::Start,
             Some("event") => On::Event(s.get("event").and_then(Json::hash).ok_or("no event")?),
             _ => return Err("'on' is init, start or event".into()),
-        };
+        })
+    }
+
+    fn start(&mut self, s: &Json, on: On, steps: usize) -> Result<Start, String> {
         let step = s
             .get("step")
             .and_then(|x| target(x, steps))
@@ -1792,6 +1814,21 @@ impl<'a, H: Host> Loader<'a, H> {
                     self.input(inputs, expected)?,
                 ];
                 Do::State(way, inputs)
+            }
+            "RunScriptNode" | "StopScriptNode" => {
+                let what = if name == "RunScriptNode" { Switch::Run } else { Switch::Stop };
+                self.note_unknown(name, inputs, &["actor", "script"], &format!("step {id}"));
+                Do::Script(what, [self.input(inputs, "actor")?, self.input(inputs, "script")?, Arg::None])
+            }
+            // The game makes the component's name out of the node's own number, which the file doesn't have.
+            "SubScriptNode" if inputs.is_none_or(|i| i.get("component").is_none()) => {
+                self.lacks(format!("{} without 'component' (step {id})", plain(name)));
+                Do::Skip
+            }
+            "SubScriptNode" => {
+                self.note_unknown(name, inputs, &["actorname", "script", "condition", "component"], &format!("step {id}"));
+                let inputs = [self.input(inputs, "actorname")?, self.input(inputs, "component")?, self.input(inputs, "condition")?];
+                Do::Script(Switch::Sub, inputs)
             }
             "SendEventNode" | "SendEventGlobalNode" => {
                 self.note_unknown(

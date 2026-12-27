@@ -17,6 +17,55 @@ const REMOVE_STUN: u64 = symbol("SR15RemoveStun");
 pub struct State {
     /// The players' guns hurt teammates too.
     pub friendly_fire: bool,
+    /// By slot: whom a script put on which sides, and his team then.
+    sides: [Option<(u32, u8, u8)>; MAX_SLOTS],
+}
+
+impl State {
+    /// Until he changes teams.
+    pub fn sides_of(&self, id: u32, team: u8) -> Option<u8> {
+        let set = self.sides.get(id as usize & 0xffff).copied().flatten();
+        set.filter(|s| (s.0, s.1) == (id, team)).map(|s| s.2)
+    }
+}
+
+/// Which side hits and questions take a player for. His team stays. All bits: both sides.
+fn set_side(s: &mut Session, c: &Call) -> Act {
+    let sides = match c.int(1) {
+        0 => 1,
+        1 => 2,
+        0xffff | -1 => 3,
+        _ => return Act::Done,
+    };
+    let Some(user) = player_input(s, c, 0) else { return Act::Done };
+    if let Some(set) = s.scripts.state.more_players.sides.get_mut(user.slot) {
+        *set = Some((user.id, user.team, sides));
+    }
+    s.scripts.state.players.read_in = u64::MAX;
+    Act::Done
+}
+
+impl Session {
+    /// Whoever is on both sides can be hurt by everyone, as one without a team.
+    pub(in crate::engine::session) fn take_script_sides(&mut self) {
+        if self.scripts.silent || self.scripts.state.more_players.sides.iter().all(Option::is_none) {
+            return;
+        }
+        for (addr, p) in &self.peers {
+            let Some(slot) = p.slot else { continue };
+            let id = u32::from(p.generation.unwrap_or(p.genidx)) << 16 | slot as u32;
+            match self.scripts.state.more_players.sides_of(id, p.team) {
+                Some(3) => drop(self.gear.teams.remove(addr)),
+                Some(sides) => drop(self.gear.teams.insert(*addr, sides - 1)),
+                None => {}
+            }
+        }
+    }
+}
+
+/// The scripts' clock at something that was `since` seconds ago; 0: never.
+fn clock_then(c: &Call, since: Option<f32>) -> Value {
+    Value::Real(since.map_or(0.0, |since| (c.now_us as f64 / 1e6 - f64::from(since)) as f32))
 }
 
 pub fn steps() -> Vec<HostStep<Session>> {
@@ -49,6 +98,21 @@ pub fn steps() -> Vec<HostStep<Session>> {
             Value::Real(most_shield(s, c))
         }),
         HostStep::ask("R15NetDamageableExpression", "dead", DAMAGEABLE, |s, c| Value::Flag(life(s, c).is_some_and(|l| l.dead))),
+        // Of the three times one is how long ago, and the other when, as in the game.
+        HostStep::ask("R15NetDamageableExpression", "lasthittime", DAMAGEABLE, |s, c| {
+            let since = life(s, c).and_then(|l| l.since_hit);
+            Value::Real(since.unwrap_or((c.now_us as f64 / 1e6) as f32))
+        }),
+        HostStep::ask("R15NetDamageableExpression", "lastdeathtime", DAMAGEABLE, |s, c| {
+            let since = life(s, c).and_then(|l| l.since_death);
+            clock_then(c, since)
+        }),
+        HostStep::ask("R15NetDamageableExpression", "respawning", DAMAGEABLE, |s, c| Value::Flag(life(s, c).is_some_and(|l| l.respawning))),
+        HostStep::ask("R15NetDamageableLastHitGunTypeExpression", "output", DAMAGEABLE, |s, c| Value::Symbol(life(s, c).map_or(0, |l| l.gun))),
+        HostStep::act("R15NetSetTeamNode", &["actor", "team", "componentname"], set_side),
+        // It leaves by how the player died on whose body the script sits. A map's own object is nobody's body, and there
+        // the game never goes on (`CR15DeathReasonSwitchNode` answers -1).
+        HostStep::act("R15DeathReasonSwitchNode", &[], |_, _| Act::Wait),
         HostStep::ask("R15NetTeamCountExpression", "teamcount", &["teamid"], |s, c| Value::Int(team_size(s, c.int(0)))),
         HostStep::ask("R15NetTeamExpression", "teamcount", &["teamid"], |s, c| Value::Int(team_size(s, c.int(0)))),
         HostStep::ask("R15NetTeamExpression", "teamalignment", &["teamid"], side),
@@ -295,6 +359,33 @@ mod tests {
         assert_eq!(hits(&mut s), [true, false]);
         run(&mut s, "R15NetEnableFriendlyFireNode", r#"{"enable": {"b": false}}"#);
         assert_eq!(hits(&mut s), [false, false]);
+    }
+
+    /// Guards what a script asks after a hit, a death and a respawn, and a side that a script gave him.
+    #[test]
+    fn a_hit_is_remembered_and_a_side_counts() {
+        const GUN: u64 = 0x1122_3344_5566_7788;
+        let (mut s, [first, second], _) = own_map("mpl_more_last_hit_test");
+        let who = on(1, "");
+        let ask = |s: &mut Session| {
+            let q = |output| ("R15NetDamageableExpression", output, who.as_str());
+            let got = answers(s, &[q("lasthittime"), q("lastdeathtime"), q("respawning"), ("R15NetDamageableLastHitGunTypeExpression", "output", &who)]);
+            (got[0].real() < 0.5, got[1].real() > 0.0, got[2], got[3])
+        };
+        s.gear.hurt(second, 1000.0, 0, [0.0; 3], GUN.to_le_bytes(), Some(first));
+        assert_eq!(ask(&mut s), (true, true, Value::Flag(false), Value::Symbol(GUN)));
+        s.gear.script_respawn(second);
+        assert_eq!(ask(&mut s), (true, true, Value::Flag(true), Value::Symbol(GUN)));
+
+        let side = |s: &mut Session| {
+            s.gear.teams = [(first, 0), (second, 1)].into();
+            s.take_script_sides();
+            (answers(s, &[("R15NetTeamAlignmentExpression", "output", &format!(r#"{{"teamidx": {{"s": "{:016x}"}}}}"#, actor(1)))])[0], s.gear.teams.get(&second).copied())
+        };
+        for (team, expected) in [(0, (0, Some(0))), (0xffff, (0, None)), (1, (1, Some(1)))] {
+            run(&mut s, "R15NetSetTeamNode", &on(1, &format!(r#", "team": {{"i": {team}}}"#)));
+            assert_eq!(side(&mut s), (Value::Int(expected.0), expected.1), "{team}");
+        }
     }
 
     /// Guards the questions about teams against a team that doesn't exist.

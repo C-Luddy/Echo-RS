@@ -41,7 +41,9 @@ pub struct User {
     pub slot: usize,
     /// His place among the users, by slot.
     index: usize,
-    team: u8,
+    pub team: u8,
+    /// Another side a script gave him: bit 0 blue, bit 1 orange.
+    sides: Option<u8>,
     team_slot: u16,
     platform: u64,
     pub combat_body: bool,
@@ -64,7 +66,8 @@ impl User {
 
     /// Blue 0, orange 1: this server moves the players when teams change ends, never the teams' sides.
     fn alignment(&self) -> Option<u8> {
-        matches!(self.team, TEAM_BLUE | TEAM_ORANGE).then_some(self.team)
+        let sides = self.sides.map(|sides| sides.trailing_zeros() as u8);
+        sides.or(matches!(self.team, TEAM_BLUE | TEAM_ORANGE).then_some(self.team))
     }
 
     pub fn stunned(&self) -> bool {
@@ -78,7 +81,7 @@ impl User {
 
 pub struct State {
     /// The scripts' frame the users were read in. Only maps that ask have them read.
-    read_in: u64,
+    pub read_in: u64,
     users: [Option<User>; MAX_SLOTS],
     /// The slot of the user at each place, and of the one in each seat of each team.
     by_index: [u8; MAX_SLOTS],
@@ -736,6 +739,7 @@ impl Session {
                 slot,
                 index,
                 team: p.team,
+                sides: self.scripts.state.more_players.sides_of(id, p.team),
                 team_slot: p.team_slot,
                 platform: p.xpid.map_or(0, |x| x[0]),
                 combat_body: self.combat.is_some() || self.gear.stun_allowed(*addr, &[]),

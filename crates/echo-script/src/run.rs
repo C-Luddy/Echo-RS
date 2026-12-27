@@ -12,8 +12,10 @@ use crate::program::{
 use crate::value::{Text, TextId, Type, Value, real_of, symbol_of};
 
 mod states;
+mod switches;
 
 pub(crate) use states::{CHANGING, CURRENT, NO_STACK, STACK, Stack};
+pub(crate) use switches::{SCRIPT, Switch, Switched};
 
 pub(crate) const NOBODY: u16 = u16::MAX;
 const NO_START: u16 = u16::MAX;
@@ -145,6 +147,8 @@ pub(crate) struct Rest {
 pub(crate) struct Reply {
     pub script: u32,
     thread: u16,
+    /// Which life of that script. One that ended waits for nobody any more.
+    life: u32,
 }
 
 /// A function another script called has ended. With the script and body that hold its outputs, unless it never ran.
@@ -241,6 +245,10 @@ pub(crate) struct Script {
     fired: Vec<u16>,
     seed: u64,
     started: bool,
+    /// Another script has set it running and nobody has stopped it.
+    runs: bool,
+    /// How often all its threads were ended.
+    life: u32,
     /// The frame `work` belongs to.
     frame: u32,
     /// Nothing happens in here before this time unless somebody calls. 0: look again next frame.
@@ -311,6 +319,8 @@ impl Script {
             fired: Vec::with_capacity(p.stacks.len()),
             seed: seed.max(1),
             started: false,
+            runs: false,
+            life: 0,
             frame: 0,
             wake: 0,
             turn: Turn::default(),
@@ -605,7 +615,8 @@ impl Script {
 
     /// The function this thread called in another script has ended.
     pub fn answered<H>(&mut self, p: &Program<H>, reply: Reply, outputs: Option<&Parcel>) {
-        let Some(thread) = self.thread_mut(reply.thread) else {
+        let life = self.life;
+        let Some(thread) = self.thread_mut(reply.thread).filter(|_| reply.life == life) else {
             return;
         };
         thread.count = 2;
@@ -676,8 +687,10 @@ pub(crate) struct Shared {
     pub any_function: Index<u64, Place>,
     /// The stacks of states of all scripts.
     pub stacks: Vec<Stack>,
-    /// Their numbers, by object and component.
+    /// Their numbers, by object and component. Under another key, the scripts themselves.
     pub state_stacks: Places,
+    /// Scripts to start and stop when the frame is over.
+    pub switched: Vec<Switched>,
 }
 
 /// Lists by key, made once.
@@ -817,6 +830,7 @@ impl Shared {
             any_function,
             stacks: Vec::new(),
             state_stacks: Places::new(Vec::new()),
+            switched: Vec::new(),
         }
     }
 
@@ -933,10 +947,10 @@ impl<H: Host> Frame<'_, H> {
         self.delivering = true;
         if !self.script.started {
             self.script.started = true;
-            self.arm_starts(On::Init);
+            self.script.arm_starts(self.program, self.shared.now, On::Init);
             // As in the game, those have run once and may have ended before the others begin.
             self.run_threads();
-            self.arm_starts(On::Start);
+            self.script.arm_starts(self.program, self.shared.now, On::Start);
         }
         if !self.script.from_server.is_empty() {
             let mut events = std::mem::take(&mut self.script.from_server);
@@ -983,21 +997,6 @@ impl<H: Host> Frame<'_, H> {
             self.script.rest = rest.unwrap_or_default();
         }
         self.script.turn.last = rest;
-    }
-
-    fn arm_starts(&mut self, on: On) {
-        for (k, start) in self.program.starts.iter().enumerate() {
-            if start.on == on {
-                let thread = Thread {
-                    step: start.step,
-                    start: k as u16,
-                    init: on == On::Init,
-                    ..IDLE
-                };
-                self.script
-                    .arm(self.shared.now, thread, self.program.threads);
-            }
-        }
     }
 
     fn run_threads(&mut self) {
@@ -1246,7 +1245,7 @@ impl<H: Host> Frame<'_, H> {
         self.look_from(t, thread.cause);
         let since = self.shared.now - thread.arrived;
         let asks_for_inputs = match step.what {
-            Do::RandomDelay(..) | Do::CallElsewhere { .. } | Do::State(..) => {
+            Do::RandomDelay(..) | Do::CallElsewhere { .. } | Do::State(..) | Do::Script(..) => {
                 thread.count == 0
             }
             Do::While(_) | Do::Call { .. } => ended.is_none(),
@@ -1576,6 +1575,7 @@ impl<H: Host> Frame<'_, H> {
                 }
             }
             Do::State(way, inputs) => return self.change_state(t, &thread, *way, *inputs, exit(0)),
+            Do::Script(what, inputs) => return self.switch_script(t, &thread, *what, *inputs, exit(0)),
             Do::Skip => exit(0),
             Do::End => Look::Go(NOWHERE),
         })
@@ -1869,6 +1869,7 @@ impl<H: Host> Frame<'_, H> {
         let reply = wait.then_some(Reply {
             script: self.script.id,
             thread: t,
+            life: self.script.life,
         });
         self.script.turn.moved = true;
         self.script.calls_out.push(CallOut {

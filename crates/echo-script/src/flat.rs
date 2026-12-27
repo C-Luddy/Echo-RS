@@ -298,6 +298,7 @@ pub(crate) fn inputs_of<H>(what: &Do<H>, args: &[Arg]) -> Vec<Arg> {
         | Do::Give(_, a) => vec![*a],
         Do::RandomDelay(low, high) => vec![*low, *high],
         Do::SetLanes(_, lanes) | Do::State(_, lanes) => lanes.to_vec(),
+        Do::Script(_, inputs) => inputs.to_vec(),
         Do::SetElsewhere(to, value) => vec![*value, to.actor, to.component, to.hash],
         Do::SetLanesElsewhere(to, lanes) => {
             let mut inputs = lanes.to_vec();

@@ -65,6 +65,7 @@ impl Session {
         match self.flying_body(actor) {
             Some(body) if self.flying_free(actor) && matches!(self.flying_owner(actor), Some((u32::MAX, _))) => {
                 let speed = std::array::from_fn(|i| (at[i] - body.p[i]) * frame_hz() as f32);
+                self.scripts.state.physics.sent = Some(steps_physics::Sent { actor, to: at, speed: body.v, spin: body.w, frame: self.scripts.frames });
                 self.flying_throw(actor, speed, body.w);
             }
             _ => self.flying_put(actor, at),

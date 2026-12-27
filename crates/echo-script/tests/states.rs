@@ -77,6 +77,40 @@ fn a_state_is_covered_and_comes_back() {
     assert_eq!(map.variable(0, "(state)"), Value::Symbol(0xa));
 }
 
+/// Guards that a script's own list begins only when another script runs it, that it can be stopped and run again, and
+/// that a sub script gets its caller's objects and is waited for.
+#[test]
+fn a_script_runs_stops_and_waits_for_another() {
+    let on = r#""actor":{"a":"0000000000000002"},"script":{"s":"000000000000000a"}"#;
+    let sub = r#""component":{"s":"000000000000000a"},"actorname":{"a":"0000000000000002"},"condition":{"b":true}"#;
+    let wait = |id: u32, next: i32| format!(r#"{{"id":"{id}","do":"DelayNode","in":{{"time":{{"r":0.1}}}},"next":[{next}]}}"#);
+    let steps = [
+        wait(1, 1),
+        change("2", "RunScriptNode", on, 2),
+        wait(3, 3),
+        change("4", "StopScriptNode", on, 4),
+        wait(5, 5),
+        change("6", "SubScriptNode", sub, 6),
+        say(50),
+    ];
+    let caller = format!(
+        r#"{{"program":1,"name":"caller","starts":[{{"on":"start","step":0}}],"steps":[{}],
+        "vars":[{{"name":"who","type":"actor","start":"0000000000000007"}}],"values":[]}}"#,
+        steps.join(","),
+    );
+    // It says 1 at once and 2 after 0.15 s: later than the first Stop.
+    let late = r#"{"id":"8","do":"DelayNode","in":{"time":{"r":0.15}},"next":[2]}"#;
+    let said_first = r#"{"id":"9","do":"Say","in":{"n":{"i":1}},"next":[1]}"#;
+    let called = format!(
+        r#"{{"program":1,"name":"called","starts":[],"run":[{{"step":0}}],"steps":[{said_first},{late},{}],
+        "vars":[{{"name":"who","type":"actor"}}],"values":[]}}"#,
+        say(2),
+    );
+    let (map, said) = play(&[caller, called], 60);
+    assert_eq!(said, [1, 1, 2, 50], "stopped before its first 2; then the caller waits for the whole of it");
+    assert_eq!(map.variable(1, "who"), Value::Symbol(7));
+}
+
 /// Guards changes from another object's script, and that only one at a time changes a stack.
 #[test]
 fn another_script_changes_the_state_and_asks_for_it() {

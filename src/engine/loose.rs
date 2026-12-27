@@ -332,6 +332,7 @@ impl Loose {
     /// A state that the object's owner sent. Whether he has it in a hand counts for the way home.
     pub fn observe(&mut self, from: SocketAddr, set: u32, record: &Record, walls: Surfaces, now: Instant) {
         let Some((home, e)) = self.thing(set, entry_of(record).into()).filter(|(_, e)| e.owner == Some(from)) else { return };
+        let walls = walls.of(home.actor);
         e.loose = if bit(record, HELD) { None } else { e.loose.or(Some(now)) };
         e.record = *record;
         (e.heard, e.touched) = (Some(now), now);
@@ -385,7 +386,7 @@ impl Loose {
                 continue;
             }
             // One without a shape never flies: `settle` laid it down.
-            e.fly(walls, home.shape().unwrap_or(body::disc()), at);
+            e.fly(walls.of(home.actor), home.shape().unwrap_or(body::disc()), at);
             let untouched = now.saturating_duration_since(e.touched);
             if e.sim.is_none() && home.back_after.is_some_and(|after| untouched >= after) && !e.at_home() {
                 e.go_home(now);
@@ -511,6 +512,7 @@ pub mod tests {
 
 /// The server's again: out of a wall it was pushed into, and at rest if it can't fly.
 fn settle(e: &mut Entry, home: &Home, walls: Surfaces, now: Instant) {
+    let walls = walls.of(home.actor);
     match home.shape() {
         Some(shape) => e.free(walls, shape, now),
         None => {

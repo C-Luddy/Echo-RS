@@ -7,7 +7,7 @@ use crate::host::{Event, Host};
 use crate::limits::{Limits, price};
 use crate::program::{Kind, PARAMS, Problem, ProblemKind, Program, plain};
 use crate::run::{
-    Answer, CHANGING, CURRENT, CallOut, Cause, Desk, Frame, Index, Listeners, NOBODY, NO_STACK, Place, Places, STACK,
+    Answer, CHANGING, CURRENT, CallOut, Cause, Desk, Frame, Index, Listeners, NOBODY, NO_STACK, Place, Places, SCRIPT, STACK,
     Script, Shared, Stack,
 };
 use crate::value::{Text, Value};
@@ -75,13 +75,14 @@ struct Names {
     variables: Vec<((u64, u64, u64), Place)>,
     functions: Vec<((u64, u64, u64), Place)>,
     any_function: Vec<(u64, Place)>,
-    /// By object, [`STACK`] and component: the numbers of the stacks of states.
+    /// By object, [`STACK`] and component: the numbers of the stacks of states. With [`SCRIPT`]: the scripts.
     stacks: Vec<((u64, u64, u64), Place)>,
 }
 
 impl Names {
     fn add<H>(&mut self, script: &Script, program: &Program<H>) {
         let (id, actor, module) = (script.id, script.actor, script.module);
+        self.stacks.push(((actor, SCRIPT, module), (id, 0)));
         for (event, listener) in program.events() {
             match &listener.senders {
                 None => self.listeners.push(((event, None), id)),
@@ -407,6 +408,7 @@ impl<H: Host> Map<H> {
             self.shared.listeners.retain(runs);
         }
         self.answer_callers();
+        self.switch_scripts();
         let mut all_sent = std::mem::take(&mut self.shared.sent);
         for sent in all_sent.drain(..) {
             host.sent(&sent);
@@ -531,6 +533,51 @@ impl<H: Host> Map<H> {
             {
                 script.answered(program, answer.to, outputs.as_ref());
                 self.shared.wake(id);
+            }
+        }
+    }
+
+    /// Starts and stops the scripts that others asked for.
+    fn switch_scripts(&mut self) {
+        let mut done = 0;
+        // Stopping one can stop those it runs.
+        while let Some(switched) = self.shared.switched.get(done).copied() {
+            done += 1;
+            let id = switched.script as usize;
+            if let Some(from) = switched.heir_of {
+                self.hand_over_objects(from as usize, id);
+            }
+            let (Some(script), Some((program, _))) = (self.scripts.get_mut(id), self.programs.get(id)) else {
+                continue;
+            };
+            if switched.runs {
+                script.begin_run(program, self.shared.now);
+            } else {
+                script.end_run(program, &mut self.shared);
+            }
+            self.shared.wake(id);
+        }
+        self.shared.switched.clear();
+        self.answer_callers();
+    }
+
+    /// A sub script gets the objects its caller has in variables of the same names.
+    fn hand_over_objects(&mut self, from: usize, to: usize) {
+        let (Some((giver, _)), Some((taker, _))) = (self.programs.get(from), self.programs.get(to)) else {
+            return;
+        };
+        let Ok([source, script]) = self.scripts.get_disjoint_mut([from, to]) else {
+            return;
+        };
+        let named = |p: &Program<H>| -> Vec<(u64, usize)> {
+            let variables = p.variables.iter().enumerate();
+            variables.filter(|(_, v)| v.names_object && v.hash != 0).map(|(k, v)| (v.hash, k)).collect()
+        };
+        let given: HashMap<u64, usize> = named(giver).into_iter().collect();
+        for (hash, k) in named(taker) {
+            let object = given.get(&hash).map(|k| source.value(*k));
+            if let Some(object) = object.filter(|o| o.somebody().is_some()) {
+                script.assign(k, object, Text::EMPTY);
             }
         }
     }

@@ -39,7 +39,11 @@ impl State {
 }
 
 pub fn steps() -> Vec<HostStep<Session>> {
-    vec![HostStep::act("BitFieldSetBitNode", &["actor", "componentname", "bitname", "bitindex", "enable"], set).price(4)]
+    vec![
+        HostStep::act("BitFieldSetBitNode", &["actor", "componentname", "bitname", "bitindex", "enable"], set).price(4),
+        // Only `CR15NetBitFieldCS::CanModify` asks for the owner, and nothing in the game calls that.
+        HostStep::act("R15NetBitFieldSetOwnerNode", &["actor", "componentname", "ownerid"], |_, _| Act::Done),
+    ]
 }
 
 fn set(s: &mut Session, c: &Call) -> Act {

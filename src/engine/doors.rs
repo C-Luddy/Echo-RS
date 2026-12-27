@@ -97,6 +97,10 @@ struct Drift {
 
 /// Anything faster was put there, and pushes nothing.
 const DRIFT_MAX: f32 = 100.0;
+/// The main disc among the pairs of objects that pass through each other, whatever the map calls it.
+pub const MAIN_DISC: u64 = 0;
+/// Most such pairs.
+const MOST_APART: usize = 256;
 /// How close to a wall's surface a point is on it.
 const ON_IT: f32 = 0.03;
 
@@ -197,6 +201,8 @@ pub struct MapWalls {
     level: Arc<Walls>,
     /// By object: those of one object stand side by side.
     pub doors: Vec<Door>,
+    /// Pairs of objects that a script has pass through each other, both ways round and in order.
+    apart: Vec<(u64, u64)>,
 }
 
 impl MapWalls {
@@ -206,7 +212,20 @@ impl MapWalls {
         let mut doors: Vec<Door> = collision.bodies.iter().filter_map(Door::new).collect();
         doors.sort_by_key(|d| d.actor);
         let standing = doors.iter().map(|d| d.walls.triangles()).sum();
-        MapWalls { looks: LOOKS.map(Looks::new), of_scripts: false, had: LOOKS[Who::Scripts as usize], told: false, standing, drifting: false, level, doors }
+        MapWalls { looks: LOOKS.map(Looks::new), of_scripts: false, had: LOOKS[Who::Scripts as usize], told: false, standing, drifting: false, level, doors, apart: Vec::new() }
+    }
+
+    /// Whether two objects pass through each other. False: there are too many such pairs.
+    pub fn keep_apart(&mut self, a: u64, b: u64, apart: bool) -> bool {
+        for pair in [(a, b), (b, a)] {
+            match (self.apart.binary_search(&pair), apart) {
+                (Err(k), true) if self.apart.len() < 2 * MOST_APART => self.apart.insert(k, pair),
+                (Err(_), true) => return false,
+                (Ok(k), false) => drop(self.apart.remove(k)),
+                _ => {}
+            }
+        }
+        true
     }
 
     /// Memory it takes.
@@ -299,7 +318,7 @@ impl MapWalls {
     }
 
     fn surfaces(&self, objects: bool) -> Surfaces<'_> {
-        Surfaces { level: Some(&self.level), doors: &self.doors, drifting: self.drifting, objects, looks: Some(self.looks_of(objects)) }
+        Surfaces { level: Some(&self.level), doors: &self.doors, apart: &self.apart, passes: &[], drifting: self.drifting, objects, looks: Some(self.looks_of(objects)) }
     }
 }
 
@@ -308,6 +327,9 @@ impl MapWalls {
 pub struct Surfaces<'a> {
     level: Option<&'a Walls>,
     doors: &'a [Door],
+    /// See [`MapWalls::keep_apart`], and those of the pairs that concern who flies here.
+    apart: &'a [(u64, u64)],
+    passes: &'a [(u64, u64)],
     drifting: bool,
     /// For the disc and loose objects.
     objects: bool,
@@ -337,7 +359,23 @@ pub fn for_objects(map: Option<&MapWalls>, level: u64) -> Surfaces<'_> {
     map.map_or_else(|| super::solid(level).into(), |m| m.surfaces(true))
 }
 
+/// What the main disc bounces off.
+pub fn for_disc(map: Option<&MapWalls>, level: u64) -> Surfaces<'_> {
+    for_objects(map, level).of(MAIN_DISC)
+}
+
+fn lets_through(objects: bool, passes: &[(u64, u64)], door: &Door) -> bool {
+    objects && door.objects_pass || passes.iter().any(|p| p.1 == door.actor)
+}
+
 impl<'a> Surfaces<'a> {
+    /// As this object meets them: without the walls of those it passes through.
+    pub fn of(self, actor: u64) -> Self {
+        let from = self.apart.partition_point(|p| p.0 < actor);
+        let to = self.apart.partition_point(|p| p.0 <= actor);
+        Surfaces { passes: self.apart.get(from..to).unwrap_or(&[]), ..self }
+    }
+
     /// Every search goes through here: it gets what may still be looked at, and leaves the rest for the next.
     fn search<T>(&self, how: impl FnOnce(&mut u32) -> T) -> T {
         self.work(MOST_LOOKS, how)
@@ -371,14 +409,15 @@ impl<'a> Surfaces<'a> {
     }
 
     fn doors_near(&self, lo: V3, hi: V3, looks: &mut u32) -> impl Iterator<Item = &'a Door> + use<'a> {
-        let objects = self.objects;
+        let (objects, passes) = (self.objects, self.passes);
         let doors = if take(looks, self.doors.len() as u32) { self.doors } else { &[] };
-        doors.iter().filter(move |d| d.near(lo, hi) && !(objects && d.objects_pass))
+        doors.iter().filter(move |d| d.near(lo, hi) && !lets_through(objects, passes, d))
     }
 
     fn drifters(&self) -> impl Iterator<Item = (&'a Door, &'a Drift)> + use<'a> {
-        let (objects, doors) = (self.objects, if self.drifting { self.doors } else { &[] });
-        doors.iter().filter(move |d| d.on && !(objects && d.objects_pass)).filter_map(|d| Some((d, d.drift.as_ref()?)))
+        let (objects, passes) = (self.objects, self.passes);
+        let doors = if self.drifting { self.doors } else { &[] };
+        doors.iter().filter(move |d| d.on && !lets_through(objects, passes, d)).filter_map(|d| Some((d, d.drift.as_ref()?)))
     }
 
     /// How fast the wall goes whose surface something at `p` is `deep` in.
@@ -717,6 +756,12 @@ pub mod tests {
         let hit = |map: &MapWalls, y: f32| for_objects(Some(map), 0).first_hit([0.0, y, 0.0], [40.0, 0.0, 0.0]);
         assert!(shot(&map));
         assert_eq!(hit(&map, 0.0), Some((0.125, [-1.0, 0.0, 0.0])));
+        let of = |map: &MapWalls, actor: u64| for_objects(Some(map), 0).of(actor).first_hit([0.0; 3], [40.0, 0.0, 0.0]).unwrap().0;
+        let door = map.doors[0].actor;
+        assert!(map.keep_apart(door, MAIN_DISC, true));
+        assert_eq!([of(&map, MAIN_DISC), of(&map, 5)], [0.5, 0.125], "only the disc passes through the door");
+        assert!(map.keep_apart(MAIN_DISC, door, false));
+        assert_eq!(of(&map, MAIN_DISC), 0.125);
         map.doors[0].on = false;
         assert!(!shot(&map));
         assert_eq!(hit(&map, 0.0), Some((0.5, [-1.0, 0.0, 0.0])), "the wall behind it");
