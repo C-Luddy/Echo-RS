@@ -608,6 +608,24 @@ picks a random allowed combat map unless one is given; `lobby.rs` no longer pick
 
 ### Dummies
 
+- **Lobby dummies 14..=21 walk** (`DummyPath`, `path` lines of data/dummies.txt): script 6f6afc66bee5d2a6, position from the
+  server's clock alone. `speed` = seconds a leg (not m/s), mode 1 round (n legs), 2 back and forth (2(n-1)); at 0 it is
+  already on the leg from point 1 to 2 (fitted to 18 native hits; the client's clock is the last server frame's time, so no
+  lead). `Gear::time_us` must be the session's clock (`Session::clock().1`) before `on_message` and `due`.
+- PAUSE / TEAM READY on EchoCombat's podium follows `spawn_access` (`VAR_SUBPHASE`): live unless `pre_match` or unset. A
+  var no longer sent keeps its last value in games: send `pre_match` on every reset.
+- ENERGY BARRIER's colour is each game's own choice, no server message carries it. The wall switches on
+  (CR15NetDynamicCoverCS 0xd155e0), finds its owner by the slot id at +0x38 of the create and copies the owner's team
+  bits to itself through the space's deferred queue (0x198e80). Its script ac4e9374a146d3a4 then picks the tint ONCE,
+  right after ShowModel (0x8dd0 alignment 1 = orange, 0x7130 alignment 0 = blue, neither = pink); later colour events
+  reuse that pick. The level gives a fresh wall no team (pink), so the opposite colour means an old value: the pooled
+  wall's previous owner, or the owner's own bits. Which one is NOT proven (not run in game; EchoCombat's gate already
+  waits 0.25 s before the pick). The preview in the hand is neutral. Our create, EntrantTeamChanged, assign response and
+  OwnerState match native's. A cure belongs in EchoCombat: pick again on evt_update_barrier_color.
+- A stunned dummy only makes a sound in the original: SR15StunMsg (0xd538d0) fires OnStun on it, whose only listener,
+  script eabd80e0a781d207, plays a sound; it has no particle component. Players' particles come from their own body
+  scripts. Our stun messages equal native's; particles would need an EchoCombat script change.
+
 - The lobby training dummies' path is unchanged and matches native byte for byte (only
   `DamageableLocallyTrackedDamage` back to the shooter; tests check it). The user saw no damage numbers in this
   build; not reproduced. Next: ask them to retest in the normal social lobby and compare with v0.1.4.

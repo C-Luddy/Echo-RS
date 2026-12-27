@@ -3929,6 +3929,7 @@ impl Session {
                     super::gear::FIRE_GUN => self.tell_scripts_of_shot(from),
                     _ => self.tell_scripts_of_magazine(from, ty, d),
                 }
+                self.gear.time_us = self.clock().1;
                 let outs = self.gear.on_message(from, ty, d, Instant::now());
                 for o in outs {
                     self.send_gear(from, o);
@@ -5879,6 +5880,7 @@ impl Session {
         self.watch_spectators(Instant::now());
         self.watch_map_switch(Instant::now());
         self.save_loadouts();
+        self.gear.time_us = self.clock().1;
         let due = self.gear.due(Instant::now());
         self.send_gear_due(due);
         let now = Instant::now();
