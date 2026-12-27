@@ -388,7 +388,7 @@ fn what_a_server_has_no_player_for() {
         ("R15NetGunTypeExpression", "output", "actor:x123", S(NONAME)),
         ("R15NetMagazineGetStateExpression", "output", "selfactor:x123", S(NONAME)),
         ("R15NetMagazineOwnerExpression", "output", "actor:x123", S(NONAME)),
-        ("R15NetMagazineTypeExpression", "output", "actor:x123", S(NONAME)),
+        ("R15NetMagazineTypeExpression", "output", "actor:x123 componentname:s=mag", S(NONAME)),
         ("R15NetPlayerEquipmentWeaponSlotExpression", "output", "actor:@2", S(NONAME)),
         ("R15NetPlayerEquipmentAbilitySlotExpression", "output", "actor:@2", S(NONAME)),
         ("R15NetPlayerEquipmentGrenadeSlotExpression", "output", "actor:@2", S(NONAME)),

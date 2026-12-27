@@ -158,6 +158,8 @@ pub struct Map<H> {
     /// The script at which the host's time ran out. The next frame goes on there; events wait until all have had their
     /// turn, or a thread that would wait for one next could miss it.
     put_off: Option<usize>,
+    /// [`Host::parts_switched`], as of the last look.
+    parts_switched: u64,
     work: u32,
     /// The most work of this frame.
     most_work: u32,
@@ -253,6 +255,7 @@ impl<H: Host> Map<H> {
             limits,
             began: None,
             put_off: None,
+            parts_switched: 0,
             work: 0,
             most_work: 0,
             player_work: 0,
@@ -440,6 +443,7 @@ impl<H: Host> Map<H> {
             self.hand_out(sent, Script::event, u32::MAX);
         }
         self.shared.sent = all_sent;
+        self.look_what_is_on(host);
         if self.stopped {
             if let Some(script) = self.scripts.iter().find(|s| s.stopped && !s.optional) {
                 return Some(End::Script(script.id as usize));
@@ -476,6 +480,8 @@ impl<H: Host> Map<H> {
             *most = Most { work, script: k };
         }
         if let (Some(script), Some(due)) = (self.scripts.get_mut(k), self.shared.due.get_mut(k)) {
+            script.turns += 1;
+            script.worked += u64::from(work);
             *due = script.due();
             self.stopped |= script.stopped;
             if std::mem::take(&mut script.assigned) && script.watched {
@@ -519,7 +525,10 @@ impl<H: Host> Map<H> {
                 break;
             };
             next = k + 1;
-            if self.scripts.get(k).is_none_or(|s| s.stopped) {
+            if self.scripts.get(k).is_none_or(|s| s.stopped || s.off) {
+                if let Some(due) = self.shared.due.get_mut(k) {
+                    *due = (i64::MAX, Default::default());
+                }
                 continue;
             }
             let left = self.most_work - self.work;
@@ -560,6 +569,30 @@ impl<H: Host> Map<H> {
                 self.shared.wake(id);
             }
         }
+    }
+
+    /// Scripts switch each other off. As in the game, that counts from the next frame on.
+    fn look_what_is_on(&mut self, host: &mut H) {
+        let switched = host.parts_switched();
+        if std::mem::replace(&mut self.parts_switched, switched) == switched {
+            return;
+        }
+        for script in &mut self.scripts {
+            let on = [script.part, script.module].into_iter().all(|name| host.script_is_on(script.actor, name));
+            if std::mem::replace(&mut script.off, !on) && on {
+                self.shared.wake(script.id as usize);
+            }
+        }
+    }
+
+    /// The scripts that did most since the last call: name, row, turns and units of work.
+    pub fn busiest(&mut self, most: usize) -> Vec<(String, usize, u32, u64)> {
+        let names = self.programs.iter().map(|(program, _)| program.name());
+        let all = self.scripts.iter_mut().zip(names).enumerate().filter(|(_, (script, _))| script.turns > 0);
+        let mut all: Vec<_> = all.map(|(row, (s, name))| (name.to_string(), row, std::mem::take(&mut s.turns), std::mem::take(&mut s.worked))).collect();
+        all.sort_by_key(|script| std::cmp::Reverse(script.3));
+        all.truncate(most);
+        all
     }
 
     /// Starts and stops the scripts that others asked for.

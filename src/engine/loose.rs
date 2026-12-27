@@ -129,6 +129,8 @@ impl Group {
 pub struct Loose {
     homes: Arc<[Home]>,
     groups: Vec<Group>,
+    /// Set and state of what moves by rules of its own, for the next message of its level.
+    guests: Vec<(u32, Record)>,
     discs: Vec<Place>,
     /// The objects that scripts know by a name, sorted by it.
     names: Vec<(u64, Place)>,
@@ -157,7 +159,7 @@ impl Loose {
             }
         }
         names.sort_unstable();
-        Loose { homes, groups, discs, names, back: Vec::new(), body: Vec::new() }
+        Loose { homes, groups, guests: Vec::new(), discs, names, back: Vec::new(), body: Vec::new() }
     }
 
     pub fn discs(&self) -> impl Iterator<Item = &Home> {
@@ -422,16 +424,31 @@ impl Loose {
         }
     }
 
+    /// The first object of `body` goes out with the next message of its level, as object `entry` of `set`: a game's server
+    /// sends everything of a level in one. False: nothing of that level is loose.
+    pub fn send_along(&mut self, set: u32, entry: Option<u8>, body: &[u8]) -> bool {
+        let Some(mut record) = records(body).into_iter().next().filter(|_| self.groups.iter().any(|g| g.set() == set)) else { return false };
+        if let Some(entry) = entry {
+            set_field(&mut record, ENTRY_BIT, ENTRY_BITS, entry.into());
+        }
+        self.guests.retain(|(s, r)| (*s, entry_of(r)) != (set, entry_of(&record)));
+        self.guests.push((set, record));
+        true
+    }
+
     /// The objects no player has, moving or not, one message a level at most. Of more than `MESSAGE_MAX` the moving ones go
     /// first, and the rest take turns.
     pub fn broadcast(&mut self, frame: u64, stamp: u64, mut send: impl FnMut(u64, &[u8])) {
         for (i, g) in self.groups.iter_mut().enumerate() {
+            let set = g.set();
+            let guests = self.guests.iter().filter(|guest| guest.0 == set).map(|(_, r)| r);
+            let room = MESSAGE_MAX - guests.clone().count().min(MESSAGE_MAX);
             let (mut pick, mut n) = ([0; MESSAGE_MAX], 0);
             let (len, from) = (g.things.len(), g.turn);
             for hot in [true, false] {
                 for k in (0..len).map(|k| (from + k) % len) {
                     let e = &g.things[k].e;
-                    if n < MESSAGE_MAX && e.owner.is_none() && e.sim.is_some() == hot && !g.things[k].off {
+                    if n < room && e.owner.is_none() && e.sim.is_some() == hot && !g.things[k].off {
                         pick[n] = k;
                         n += 1;
                         g.turn = k + 1;
@@ -439,17 +456,27 @@ impl Loose {
                 }
             }
             let pick = &mut pick[..n];
-            if pick.is_empty() {
+            pick.sort_unstable();
+            let (mut all, mut n) = ([&[0; RECORD_BYTES]; MESSAGE_MAX], 0);
+            for (place, r) in all.iter_mut().zip(pick.iter().map(|k| &g.things[*k].e.record).chain(guests)) {
+                *place = r;
+                n += 1;
+            }
+            let all = &mut all[..n];
+            if all.is_empty() {
                 continue;
             }
-            pick.sort_unstable();
+            if all.len() > pick.len() {
+                all.sort_by_key(|r| entry_of(r));
+            }
             let mut head = [0u8; 16];
             head[..4].copy_from_slice(&[0xff; 4]);
-            head[4..8].copy_from_slice(&g.set().to_le_bytes());
+            head[4..8].copy_from_slice(&set.to_le_bytes());
             head[8..16].copy_from_slice(&stamp.to_le_bytes());
-            write_message(&mut self.body, &head, pick.iter().map(|k| &g.things[*k].e.record));
+            write_message(&mut self.body, &head, all.iter().copied());
             send(FIRST_KEY + i as u64 * KEYS_A_SET + (frame % 180) * 0x11, &self.body);
         }
+        self.guests.clear();
     }
 }
 
@@ -544,6 +571,26 @@ pub mod tests {
         let (first, second) = (sent(0), sent(1));
         assert_eq!((first.len(), second.len()), (MESSAGE_MAX, MESSAGE_MAX));
         assert!((0..40).all(|entry| first.contains(&entry) || second.contains(&entry)));
+    }
+
+    /// Bug: the payload and the lobby's disc cost a message of their own 45 times a second.
+    #[test]
+    fn what_has_rules_of_its_own_goes_out_with_the_others_of_its_level() {
+        let mut l = forty();
+        let set = l.groups[0].set();
+        let body = message_of(&[0xff; 16], &[at_rest(0, [1.0; 3], [0.0, 0.0, 0.0, 1.0])]);
+        assert!(!l.send_along(set + 1, None, &body), "no message goes out for that level");
+        assert!(l.send_along(set, Some(50), &body) && l.send_along(set, Some(50), &body));
+        let mut sent = |frame: u64| {
+            let mut all = Vec::new();
+            l.broadcast(frame, 7, |_, body| all.push(records(body)));
+            all
+        };
+        let first = sent(0);
+        assert_eq!((first.len(), first[0].len()), (1, MESSAGE_MAX));
+        assert_eq!(first[0].iter().filter(|r| entry_of(r) == 50).count(), 1);
+        assert!(first[0].is_sorted_by_key(entry_of));
+        assert!(sent(1)[0].iter().all(|r| entry_of(r) != 50), "only where it was told anew");
     }
 }
 

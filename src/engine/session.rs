@@ -6407,7 +6407,7 @@ impl Session {
                 Some(c) => c.payload_physics(now_us),
                 None => self.scripts_payload_physics(now_us),
             };
-            if let Some(body) = body {
+            if let Some(body) = body.filter(|body| !self.loose_carries(body)) {
                 let key = super::combat::PAYLOAD_PHYS_KEY + key_server_frame(frame) * 0x11;
                 for p in self.peers.values_mut().filter(|p| p.stage == Stage::Joined) {
                     p.t.queue_mailbox(PHYSICS, key, &body);
@@ -7119,7 +7119,7 @@ impl Session {
             }
             // Native sends its own objects 45 times a second.
             let slot = self.arena.disc_us * PROPS_HZ / 1_000_000;
-            if self.arena.disc_slot.replace(slot) != Some(slot) {
+            if self.arena.disc_slot.replace(slot) != Some(slot) && !self.loose_carries(&d) {
                 let key = key_world_physics(wf, 0x10);
                 for a in &joined {
                     if let Some(p) = self.peers.get_mut(a) {

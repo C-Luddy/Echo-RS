@@ -63,7 +63,7 @@ pub fn steps() -> Vec<HostStep<Session>> {
         HostStep::ask("R15NetMagazineGetStateExpression", "output", &["magazinecomponent", "selfactor"], |s, c| {
             asked(s, own_if_unset(c, 1), |mag| mag.state.map_or(NO_NAME, Value::Symbol))
         }),
-        HostStep::ask("R15NetMagazineTypeExpression", "output", OF_PART, |s, c| {
+        HostStep::ask("R15NetMagazineTypeExpression", "output", &["actor", "componentname"], |s, c| {
             asked(s, own_if_unset(c, 0), |mag| Value::Symbol(u64::from_le_bytes(mag.item)))
         }),
         HostStep::ask("R15NetMagazineOwnerExpression", "output", OF_PART, |s, c| asked(s, own_if_unset(c, 0), |mag| user_of(mag.owner))),

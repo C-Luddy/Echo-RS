@@ -45,6 +45,7 @@ const SET_MASK: &[&str] = &[
     "actorname",
     "componentname",
     "enable",
+    "componenttype",
     "characterdriver",
     "prop",
     "player",
@@ -171,7 +172,7 @@ pub fn steps() -> Vec<HostStep<Session>> {
             change_filter(s, own_if_unset(c, 0), |f| f.types |= kinds)
         }),
         HostStep::act("R15PhysicsEnableExclusionMaskNode", SET_MASK, |s, c| {
-            let (on, kinds) = (c.flag(2), kinds(c, 3));
+            let (on, kinds) = (c.flag(2), kinds(c, 4));
             change_filter(s, own_if_unset(c, 0), |f| f.excluded = if on { kinds } else { f.excluded & !kinds })
         }),
         HostStep::act("PhysicsSetScaleNode", SET_BODY_SIZE, set_body_size),
@@ -701,7 +702,7 @@ mod tests {
     #[test]
     fn a_mask_opens_a_wall_for_what_it_excludes() {
         let mut s = match_with_values("mpl_places_mask", json!([row(CHILD, "ncaPhysics", "body", json!({"bodytype": {"i": 1}, "exclusionflags": {"i": 0}}))]));
-        let mask = |on: bool, kind: &str| named(CHILD, &format!(r#", "enable": {{"b": {on}}}, "{kind}": {{"b": true}}"#));
+        let mask = |on: bool, kind: &str| named(CHILD, &format!(r#", "componenttype": {{"s": "{:016x}"}}, "enable": {{"b": {on}}}, "{kind}": {{"b": true}}"#, symbol("physics")));
         for (objects_pass, before) in [(false, true), (true, false)] {
             put_plate(&mut s, objects_pass);
             stand(&mut s, &[(CHILD, [0.0; 3], NO_TURN)], None);

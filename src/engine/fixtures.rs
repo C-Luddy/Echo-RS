@@ -38,6 +38,8 @@ pub struct Fixtures {
     /// Players have guns.
     pub armed: bool,
     loose: Arc<[Home]>,
+    /// How the file numbers the match's disc: the low half of its level's hash, and its entry there.
+    disc: Option<(u32, u8)>,
 }
 
 struct Breakable {
@@ -79,7 +81,8 @@ impl Fixtures {
         let one_space = barriers.first().map(|b| b.space).filter(|space| barriers.iter().all(|b| b.space == *space));
         let space = one_space.map_or(map.level, u64::from_le_bytes);
         let loose = if moves { loose::homes(map) } else { Vec::new() };
-        Some(Fixtures { space, barriers, breakables, stands, abilities, gear: course::gear(map), armed, loose: loose.into() })
+        let disc = map.disc.as_ref().and_then(|d| Some((map.levels.iter().find(|l| l.id == d.level)?.level as u32, d.entry)));
+        Some(Fixtures { space, barriers, breakables, stands, abilities, gear: course::gear(map), armed, loose: loose.into(), disc })
     }
 
     #[cfg(test)]
@@ -310,6 +313,16 @@ impl Session {
             let seen = self.touch.get(&key).map_or(u32::MAX, |t| t.owner);
             self.touch.insert(key, TouchEntry { seen, ..TouchEntry::new(u32::MAX, generation) });
             self.other_disc_touched(set, entry, u32::MAX, false);
+        }
+    }
+
+    /// Whether the disc or the payload in `body` goes out with the loose objects of its level.
+    pub(super) fn loose_carries(&mut self, body: &[u8]) -> bool {
+        let Some(live) = self.fixtures.as_mut() else { return false };
+        match (u32_at(body, 4), live.file.disc) {
+            (DISC_OBJECT_ID, Some((set, entry))) => live.loose.send_along(set, Some(entry), body),
+            (DISC_OBJECT_ID, None) => false,
+            (set, _) => live.loose.send_along(set, None, body),
         }
     }
 

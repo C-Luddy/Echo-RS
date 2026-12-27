@@ -35,6 +35,8 @@ const DETACH_ON_PARENT_DISABLE: i32 = 0x10;
 /// Component types that mean something on a server, by the game's names.
 const TRANSFORM: u64 = 0xabfe_651c_8d26_0515;
 const PHYSICS_PART: u64 = 0x5b8c_c538_e22a_d937;
+/// The kind of part that a script is.
+const SCRIPT_PART: u64 = 0x6aea_99ee_b2ba_b6c4;
 const TRIGGER: u64 = 0x85d4_5832_e4bd_b196;
 /// The plain zone's component, which the step `EnableEvent` is about.
 const EVENT_VOLUME: u64 = symbol("ncaEvent");
@@ -1271,6 +1273,11 @@ fn switch_part(s: &mut Session, c: &Call) -> Act {
     Act::Done
 }
 
+pub(super) fn script_is_on(s: &Session, object: u64, part: u64) -> bool {
+    let objects = &s.scripts.state.objects.objects;
+    objects.part_is_on(object, part) && objects.part_is_on(object, SCRIPT_PART)
+}
+
 /// For the steps that are named after one kind of part, which they mean if the script gives no type.
 fn switch_kind(s: &mut Session, c: &Call, kind: u64) -> Act {
     let ty = if is_nobody(c.symbol(2)) { kind } else { c.symbol(2) };
@@ -1296,6 +1303,8 @@ pub(super) fn switch_parts(s: &mut Session, actor: u64, part: u64, ty: u64, on: 
         name if is_nobody(ty) => s.scripts.state.objects.switch_zones(actor, |zone| zone == name, on),
         _ => {}
     }
+    // The name of one script says nothing about the object's others.
+    let ty = if ty == SCRIPT_PART && !is_nobody(part) { u64::MAX } else { ty };
     for name in [part, ty].into_iter().filter(|p| !is_nobody(*p)) {
         s.scripts.state.objects.objects.switch_part(actor, name, on);
     }
@@ -1641,6 +1650,18 @@ pub mod tests {
         assert_eq!(flag(s, "LevelLoadedExpression", level), Value::Flag(true));
         run(s, "LoadLevelNode", "levels.used i 1, levels.0.levelname s 8bc4e803aadc5006");
         assert_eq!(flag(s, "LevelEnabledExpression", level), Value::Flag(true));
+    }
+
+    /// Bug: a script that another had switched off went on.
+    #[test]
+    fn scripts_ask_whether_their_part_is_on() {
+        let s = &mut yard(&[]);
+        let (plate, before) = (u64::from_str_radix(BLUE_PLATE, 16).unwrap(), s.parts_switched());
+        run(s, "EnableComponentNode", &format!("actor s {BLUE_PLATE}, component s 00000000000000e4, type s {SCRIPT_PART:016x}, enable b false"));
+        assert!(s.parts_switched() != before);
+        assert_eq!([0xe4, 0xe5].map(|part| s.script_is_on(plate, part)), [false, true], "that one alone");
+        run(s, "EnableComponentsNode", &format!("actor s {BLUE_PLATE}, type s {SCRIPT_PART:016x}, enable b false"));
+        assert!(!s.script_is_on(plate, 0xe5), "all of them");
     }
 
     /// A box of a zone for players on `object`.

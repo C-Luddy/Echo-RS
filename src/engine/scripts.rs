@@ -317,6 +317,9 @@ impl Kind {
     }
 }
 
+/// So many scripts `--script-times` names each second.
+const MOST_NAMED: usize = 12;
+
 impl Host for Session {
     fn steps() -> &'static [HostStep<Session>] {
         static STEPS: OnceLock<Vec<HostStep<Session>>> = OnceLock::new();
@@ -370,6 +373,14 @@ impl Host for Session {
 
     fn version(&mut self, source: u8) -> u64 {
         steps_sources::version(self, source)
+    }
+
+    fn parts_switched(&mut self) -> u64 {
+        self.scripts.state.objects.objects.switched
+    }
+
+    fn script_is_on(&mut self, object: u64, part: u64) -> bool {
+        steps_objects::script_is_on(self, object, part)
     }
 
     fn out_of_time(&mut self) -> bool {
@@ -582,6 +593,9 @@ impl Session {
             let (avg, max) = (us(times.all) / f64::from(times.frames), us(times.longest));
             info!("script times: session={} frames={} avg_us={avg:.2} max_us={max:.2} scripts={}", self.info.lobby, times.frames, self.scripts.handles.len());
             self.scripts.times = Times::default();
+            for (name, row, turns, work) in self.scripts.map.as_mut().map_or_else(Vec::new, |map| map.busiest(MOST_NAMED)) {
+                debug!("script work: session={} script={name} row={row} turns={turns} work={work}", self.info.lobby);
+            }
         }
     }
 
