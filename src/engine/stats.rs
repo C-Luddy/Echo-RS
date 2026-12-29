@@ -1327,21 +1327,16 @@ impl CombatStats {
 
 }
 
-/// The MVP's XP.
-pub const MVP_XP: u64 = 100;
-
 /// XP for a match (native, all four recorded maps): 1200 for a win, 1000 for
 /// a loss, for a player there for most of it (late joiners got only their
-/// tier reward); +100 for the MVP; + the tier reward's XP. Public arena and
-/// public combat pay the same, private matches nothing (the game's own
-/// `player_rewards.json`).
-pub fn match_xp(won: bool, stayed: bool, mvp: bool, tier_xp: u64) -> u64 {
+/// tier reward); +100 for the MVP; + the tier reward's XP.
+pub fn combat_xp(won: bool, stayed: bool, mvp: bool, tier_xp: u64) -> u64 {
     let base = match (stayed, won) {
         (false, _) => 0,
         (true, true) => 1200,
         (true, false) => 1000,
     };
-    base + if mvp { MVP_XP } else { 0 } + tier_xp
+    base + if mvp { 100 } else { 0 } + tier_xp
 }
 
 #[cfg(test)]
@@ -1361,10 +1356,10 @@ mod combat_tests {
     /// Native Dyson's XP: the MVP winner with a gold 1450, the loser with a gold 1150.
     #[test]
     fn xp_matches_native() {
-        assert_eq!(match_xp(true, true, true, 150), 1450);
-        assert_eq!(match_xp(false, true, false, 150), 1150);
-        assert_eq!(match_xp(true, true, false, 0), 1200);
-        assert_eq!(match_xp(false, false, false, 150), 150);
+        assert_eq!(combat_xp(true, true, true, 150), 1450);
+        assert_eq!(combat_xp(false, true, false, 150), 1150);
+        assert_eq!(combat_xp(true, true, false, 0), 1200);
+        assert_eq!(combat_xp(false, false, false, 150), 150);
     }
 
     /// The team records' symbols, as native's wire bytes.
