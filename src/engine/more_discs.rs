@@ -587,11 +587,16 @@ mod tests {
     }
 
     /// `slot`'s game asks for an object by its touch number, for `owner`. Whether it was granted, and the answer's number.
-    fn ask(s: &mut Session, slot: usize, (set, touch): (u32, u32), owner: u32) -> (bool, u32) {
+    fn ask(s: &mut Session, slot: usize, object: (u32, u32), owner: u32) -> (bool, u32) {
+        ask_from(s, slot, object, owner, NOBODY)
+    }
+
+    /// The same of an object that is `believed`'s, as far as `slot`'s game knows.
+    fn ask_from(s: &mut Session, slot: usize, (set, touch): (u32, u32), owner: u32, believed: u32) -> (bool, u32) {
         let from = s.slot_addr[slot].unwrap();
         let seq = s.touch_seq.get(&(slot, set.into())).map_or(1, |n| n + 1);
         let mut d = vec![0u8; 0x30];
-        for (at, word) in [(0, set), (4, seq.into()), (8, slot as u32), (0x0c, owner), (0x10, NOBODY), (0x14, touch), (0x20, 1)] {
+        for (at, word) in [(0, set), (4, seq.into()), (8, slot as u32), (0x0c, owner), (0x10, believed), (0x14, touch), (0x20, 1)] {
             d[at..at + 4].copy_from_slice(&word.to_le_bytes());
         }
         s.peers.get_mut(&from).unwrap().t.queued_reliable.clear();
@@ -641,6 +646,45 @@ mod tests {
         assert_eq!(ask(&mut s, 0, (set, 12), 0), (true, 12));
         at(&mut s, 0, (set, 6), 41.0, 0.0, true, 40);
         assert_eq!(s.touch[&(set.into(), 6)].owner, 0);
+    }
+
+    /// Guards an object of a custom lobby that goes from hand to hand: what the player before still sends of it took it
+    /// back out of the new one's hand in the new one's own game, and only a second grab held. It is touched as 11 and moves
+    /// as 5; 99 isn't in the file.
+    #[test]
+    fn in_a_custom_lobby_only_the_new_owner_moves_an_object() {
+        let level = custom_map("lobby_hand_to_hand", None, |map| {
+            let main = map["ids"]["disc"]["level"].clone();
+            map["vars"]["streams"] = json!([[]]);
+            map["modes"] = json!([{"gametypes": ["social_2.0"], "flow": "social"}]);
+            map["objects"] = json!({"loose": [{"id": "toy", "level": main, "entry": 5, "touch_entry": 11, "target": format!("actor/{:016x}", TOYS[0]), "places": [{"at": [0, 0, 40]}]}]});
+        });
+        let mut s = Session::new(SessionInfo { lobby: Uuid::nil(), mode: symbol("social_2.0"), level }, 1);
+        for slot in [0, 1] {
+            let a: SocketAddr = format!("10.0.8.{}:1", slot + 1).parse().unwrap();
+            let mut p = joined_peer(Uuid::from_u128(300 + slot as u128));
+            (p.slot, p.generation, p.equipment) = (Some(slot), Some(0), Some(vec![1; 56]));
+            p.t.alias = s.map.as_ref().unwrap().alias(s.info.mode, level);
+            s.slot_addr[slot] = Some(a);
+            s.peers.insert(a, p);
+        }
+        let set = level as u32;
+        let state = |entry, count, ms| all_in_one(set, &[(entry, 40.0, count)], ms);
+        let stranger = state(99, 1, 0);
+        assert_eq!(told(&mut s, &stranger), [(7, stranger)]);
+
+        assert_eq!(ask(&mut s, 1, (set, 11), 1), (true, 11));
+        s.possessions();
+        assert_eq!(told(&mut s, &state(5, 1, 20)), [(7, state(5, 1, 20))]);
+
+        assert_eq!(ask_from(&mut s, 0, (set, 11), 0, 1), (true, 11), "the first grab");
+        assert_eq!(told(&mut s, &state(5, 1, 40)), [], "no longer his");
+        let both = all_in_one(set, &[(5, 40.0, 1), (99, 40.0, 1)], 60);
+        assert_eq!(told(&mut s, &both), [(7, state(99, 1, 60))]);
+
+        s.possessions();
+        assert_eq!(ask_from(&mut s, 1, (set, 11), 1, 0), (true, 11), "and back");
+        assert_eq!(told(&mut s, &state(5, 1, 80)), [(7, state(5, 3, 80))], "under the grant's count");
     }
 
     /// Guards scripts that listen to a loose object that is no disc.

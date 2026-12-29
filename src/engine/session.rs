@@ -4049,6 +4049,9 @@ impl Session {
                     self.lobby_objects(from, key, set, d);
                     return;
                 }
+                if self.lobby_map_objects(from, key, d) {
+                    return;
+                }
             }
             if ty == PHYSICS && (self.combat.is_some() || self.fixtures.is_some()) {
                 self.gear.observe_physics(from, d);

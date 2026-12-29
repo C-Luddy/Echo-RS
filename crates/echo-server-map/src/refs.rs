@@ -726,6 +726,12 @@ impl ClientRow<'_> {
 }
 
 impl ServerMap {
+    /// Whether it has a loose object of this number in the level whose hash ends in `set`.
+    pub fn names_loose(&self, set: u32, entry: u32) -> bool {
+        let mut loose = self.loose.iter().map(|l| &l.object).filter(|o| u32::from(o.entry) == entry);
+        loose.any(|o| self.levels.iter().any(|l| l.id == o.level && l.level as u32 == set))
+    }
+
     /// The row for a client's id request. `None` if the asked level fits no row: such a
     /// request, for the players' level say, decides nothing (F section 4, step 1).
     pub fn client(&self, asked_level: u64) -> Option<ClientRow<'_>> {

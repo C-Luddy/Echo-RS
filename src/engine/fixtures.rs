@@ -285,6 +285,34 @@ impl Session {
         true
     }
 
+    /// The same on a map with the lobby's own rules, where this server moves none of the file's objects (`Fixtures`):
+    /// it only keeps back what others than an object's owner send of it. Passed on, the states the owner before had on
+    /// their way took it back out of the new one's hand in his own game.
+    pub(super) fn lobby_map_objects(&mut self, from: SocketAddr, key: u64, d: &[u8]) -> bool {
+        let Some(map) = self.map.as_ref().filter(|_| self.fixtures.is_none()) else { return false };
+        let Some(slot) = self.peers.get(&from).and_then(|p| p.slot) else { return false };
+        if d.get(..4).is_none_or(|o| o == [0xff; 4]) {
+            return false;
+        }
+        let set = u32_at(d, 4);
+        let all = props::records(d);
+        let mut kept = all.clone();
+        kept.retain_mut(|r| {
+            let entry = u32::from(props::entry_of(r));
+            let touch = self.touch.get(&(set.into(), entry)).filter(|t| t.owner != u32::MAX && self.handle_present(t.owner));
+            let Some(touch) = touch.filter(|_| map.map().names_loose(set, entry)) else { return true };
+            props::set_generation(r, touch.generation);
+            (touch.owner & 0xffff) as usize == slot
+        });
+        if kept == all {
+            return false;
+        }
+        if !kept.is_empty() {
+            self.relay_mailbox(from, PHYSICS, key, &props::message_of(d, &kept));
+        }
+        true
+    }
+
     /// A game moves only what it was granted. If nobody asked for this object and its sender was granted another one of its
     /// level, the grant was for a number the map file doesn't give it (`Alias`): the states go on to the others as they
     /// come, and he has it.
