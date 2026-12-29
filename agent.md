@@ -794,7 +794,8 @@ level through replicated vars; we sent only state/clock/countdown, over a baseli
   playing. Assists: damage in the last 10 s (guess; native Dyson had none).
 - Awards: MVP from the winning team (score guessed); tier rewards one per player, gold→silver→bronze over
   Eliminations, ObjectiveEliminations, ObjectiveTime (150/100/50 XP). XP (fits all four recordings): win 1200, loss
-  1000 if present for half the match, +100 MVP, + tier XP. `SNSRefreshProfileFromServer` `[platform][account][json]`
+  1000 if present for half the match, +100 MVP, + tier XP (`match_xp`; public arena pays the same). A private match,
+  arena or combat, gives no XP and no tier reward (`player_rewards.json`). `SNSRefreshProfileFromServer` `[platform][account][json]`
   with the stats under combat/daily_/weekly_. Native's "Level" add (21 for the MVP, 3-5 others) is not derivable: not sent.
 - Kept: built-in lobby → `Store::apply_stats` ({cnt, op, val}); nakama → native `SNSUserServerProfileUpdateRequest`
   `[xpid][{"matchtype": echo_combat, "sessionid", "update": {"stats": {"combat": {op, val, cnt}}}}]` on its socket (both
@@ -992,8 +993,10 @@ simulates it" or "...sent nothing". If it never works, remove `delegate_disc`. T
   `{"stats":{"arena":{name:{"op","val","cnt":1}}}}` (the shape atlas's
   `ArenaStatistics` reads): every non-zero `STAT_NAMES` stat as `add`
   (PossessionTime in seconds), `HighestPoints/Saves/Stuns` as `max`, one of
-  `ArenaWins/ArenaLosses/ArenaTies` and `GamesPlayed`. Private matches decide
-  the result by round wins when they differ, else by goals.
+  `ArenaWins/ArenaLosses/ArenaTies` and `GamesPlayed`, and in a public match
+  `XP` (`arena_xp`: atlas works the arena level out from it; arena and combat
+  XP are counted apart). Private matches decide the result by round wins when
+  they differ, else by goals.
 - The bridge forwards it: to nakama as the native SNS frame
   (`upstream.rs` `profile_update_frame`, platform/account u64 + JSON);
   to EchoRelay over a short login-service connection (`echorelay_profile_update`).

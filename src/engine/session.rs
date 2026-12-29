@@ -2335,7 +2335,7 @@ const COMBAT_ASSIST_WINDOW: Duration = Duration::from_secs(10);
 /// Monday (native on 2026-11-16, a Monday: both that date).
 /// One player's arena match as a server profile update: `{"stats":{"arena":
 /// {name: {"op","val","cnt"}}}}`, the shape nakama's `ArenaStatistics` reads.
-fn arena_profile_delta(s: &Stats, blue: bool, result: std::cmp::Ordering) -> serde_json::Value {
+fn arena_profile_delta(s: &Stats, blue: bool, result: std::cmp::Ordering, xp: u64) -> serde_json::Value {
     use std::cmp::Ordering::*;
     let mut st = serde_json::Map::new();
     let mut put = |k: &str, op: &str, v: serde_json::Value| {
@@ -2364,7 +2364,18 @@ fn arena_profile_delta(s: &Stats, blue: bool, result: std::cmp::Ordering) -> ser
     };
     put(outcome, "add", serde_json::json!(1));
     put("GamesPlayed", "add", serde_json::json!(1));
+    if xp > 0 {
+        put("XP", "add", serde_json::json!(xp));
+    }
     serde_json::json!({ "stats": { "arena": st } })
+}
+
+/// XP for a public arena match (`match_xp`); a draw has no winner. `bonus`:
+/// the MVP's or the tier reward's.
+fn arena_xp(blue: bool, result: std::cmp::Ordering, stayed: bool, bonus: u64) -> u64 {
+    use std::cmp::Ordering::*;
+    let won = matches!((result, blue), (Greater, true) | (Less, false));
+    super::stats::match_xp(won, stayed, false, 0) + bonus
 }
 
 fn profile_periods(unix: u64) -> (String, String) {
@@ -6305,6 +6316,9 @@ impl Session {
             } else {
                 p.extra.possession_run = 0;
             }
+            if self.arena.phase == Phase::Playing && matches!(p.team, TEAM_BLUE | TEAM_ORANGE) {
+                p.extra.played += dt;
+            }
         }
         // Native: every 3 s from the moment play begins, on through goals,
         // relaunches and pauses, until the round is over; after a private
@@ -6324,8 +6338,8 @@ impl Session {
         }
         if std::mem::take(&mut self.arena.awards_due) {
             self.send_stats();
-            self.send_top_awards();
-            self.send_arena_profile_updates();
+            let award_xp = self.send_top_awards();
+            self.send_arena_profile_updates(&award_xp);
         }
         if self.arena.countdown_running && !frozen {
             self.arena.countdown = (self.arena.countdown - dt).max(0.0);
@@ -7076,7 +7090,7 @@ impl Session {
     /// silver, then bronze, in eliminations, objective eliminations and
     /// objective time: the best player without one yet), and each player's
     /// profile change (`SNSRefreshProfileFromServer`: their stats and XP),
-    /// which the backend also keeps.
+    /// which the backend also keeps. A private match gives no XP (native).
     fn send_combat_awards(&mut self) {
         let Some(c) = self.combat.as_ref() else { return };
         let winner = c.winner.map(|w| match w {
@@ -7085,7 +7099,7 @@ impl Session {
             super::combat::Winner::Draw => None,
         });
         let winner = winner.flatten();
-        let capture = c.is_capture();
+        let (capture, private) = (c.is_capture(), c.is_private());
         struct P {
             addr: SocketAddr,
             slot: usize,
@@ -7137,7 +7151,7 @@ impl Session {
                 self.reliable_to(a, TOP_AWARDS, &b);
             }
         }
-        // Tier rewards.
+        // Tier rewards: they are XP too, so none in a private match (native).
         let tier_stats: [(&str, fn(&CombatStats) -> f32); 3] = [
             ("CombatEliminations", |s| s.eliminations as f32),
             ("CombatObjectiveEliminations", |s| s.objective_eliminations as f32),
@@ -7145,7 +7159,7 @@ impl Session {
         ];
         let mut tier_xp: HashMap<usize, u64> = HashMap::new();
         let mut rewards = Vec::new();
-        for (tier, xp) in [(TIER_GOLD, 150u64), (TIER_SILVER, 100), (TIER_BRONZE, 50)] {
+        for (tier, xp) in [(TIER_GOLD, 150u64), (TIER_SILVER, 100), (TIER_BRONZE, 50)].into_iter().filter(|_| !private) {
             for (name, get) in &tier_stats {
                 let best = players
                     .iter()
@@ -7172,7 +7186,7 @@ impl Session {
             let stayed = longest > 0.0 && p.s.played >= 0.5 * longest;
             let is_mvp = mvp == Some(p.slot);
             let w = won(p);
-            let xp = super::stats::combat_xp(w, stayed, is_mvp, tier_xp.get(&p.slot).copied().unwrap_or(0));
+            let xp = if private { 0 } else { super::stats::match_xp(w, stayed, is_mvp, tier_xp.get(&p.slot).copied().unwrap_or(0)) };
             let mut st = serde_json::Map::new();
             let mut add = |k: &str, v: serde_json::Value| {
                 st.insert(k.to_string(), serde_json::json!({"op": "add", "val": v, "cnt": 1}));
@@ -7289,13 +7303,19 @@ impl Session {
     /// its statistics boards, as it does a combat match's). Native's game
     /// server reports arena stats in post-match remote logs over a login
     /// session of its own, which this server does not have.
-    fn send_arena_profile_updates(&mut self) {
+    /// `award_xp`: the MVP's and the tier rewards' XP by slot. A private match
+    /// gives no XP (native).
+    fn send_arena_profile_updates(&mut self, award_xp: &HashMap<usize, u64>) {
         let a = &self.arena;
+        let longest = self.peers.values().map(|p| p.extra.played).fold(0.0f32, f32::max);
         let result = if a.private && a.blue_rounds != a.red_rounds { a.blue_rounds.cmp(&a.red_rounds) } else { a.blue.cmp(&a.red) };
         let mut out = Vec::new();
         for p in self.peers.values().filter(|p| p.stage == Stage::Joined && matches!(p.team, TEAM_BLUE | TEAM_ORANGE)) {
             let Some([platform, account]) = p.xpid else { continue };
-            let delta = arena_profile_delta(&p.stats, p.team == TEAM_BLUE, result);
+            let stayed = longest > 0.0 && p.extra.played >= 0.5 * longest;
+            let bonus = p.slot.and_then(|slot| award_xp.get(&slot)).copied().unwrap_or(0);
+            let xp = if a.private { 0 } else { arena_xp(p.team == TEAM_BLUE, result, stayed, bonus) };
+            let delta = arena_profile_delta(&p.stats, p.team == TEAM_BLUE, result, xp);
             out.push(env(Em::UserServerProfileUpdateRequest(pb::SnsUserServerProfileUpdateRequestMessage {
                 user_id: Some(pb::XPlatformId { id: crate::sns::XpId { platform, account }.token() }),
                 payload: serde_json::json!({
@@ -7315,7 +7335,8 @@ impl Session {
     /// (u64), handles (u32), teams (u16), names (32 bytes), and a u16 each.
     /// Native sends four (MVP and three stat awards); ours sent only the MVP
     /// and the end-of-match board showed only that. Then the tier rewards.
-    fn send_top_awards(&mut self) {
+    /// Returns the XP of these awards, by slot.
+    fn send_top_awards(&mut self) -> HashMap<usize, u64> {
         let hz = frame_hz() as f32;
         let players: Vec<(usize, u32, u16, Vec<u8>, Stats, super::stats::ArenaExtra)> = self
             .peers
@@ -7347,9 +7368,11 @@ impl Session {
                 AwardPick { id, stat, value, slot: p.0, handle: p.1, team: p.2, name: p.3.clone() }
             })
             .collect();
+        let mut award_xp = HashMap::new();
         if picks.is_empty() {
-            return;
+            return award_xp;
         }
+        award_xp.insert(picks[0].slot, super::stats::MVP_XP);
         let m = top_awards_msg(&picks);
         let names: Vec<&str> = chosen.iter().map(|&(_, k, _)| k.map_or("mvp", |k| defs[k].0)).collect();
         debug!(mvp = %String::from_utf8_lossy(&picks[0].name), awards = ?names, "top awards");
@@ -7358,10 +7381,12 @@ impl Session {
         }
         // Tier rewards: gold, silver, bronze (150/100/50 XP) in Goals,
         // Assists and Saves, golds first. One reward a player: nobody who
-        // already has a top award, and nobody twice.
+        // already has a top award, and nobody twice. They are XP too, so none
+        // in a private match (native).
         let mut tiers = Vec::new();
         let mut given: Vec<usize> = picks.iter().map(|p| p.slot).collect();
-        for (tier, xp) in [(TIER_GOLD, 150u64), (TIER_SILVER, 100), (TIER_BRONZE, 50)] {
+        let private = self.arena.private;
+        for (tier, xp) in [(TIER_GOLD, 150u64), (TIER_SILVER, 100), (TIER_BRONZE, 50)].into_iter().filter(|_| !private) {
             for s in [Stat::Goals, Stat::Assists, Stat::Saves] {
                 let best = players.iter().filter(|p| p.4.get(s) > 0 && !given.contains(&p.0)).max_by_key(|p| (p.4.get(s), p.4.get(Stat::Points)));
                 let Some(p) = best else { continue };
@@ -7371,6 +7396,7 @@ impl Session {
                 b[16..24].copy_from_slice(&(p.0 as u64).to_le_bytes());
                 b[24..32].copy_from_slice(&xp.to_le_bytes());
                 given.push(p.0);
+                award_xp.insert(p.0, xp);
                 tiers.push((p.0, b));
             }
         }
@@ -7379,6 +7405,7 @@ impl Session {
                 self.reliable_to(a, TIER_REWARD, &b);
             }
         }
+        award_xp
     }
 
     // ── Replicated variables ───────────────────────────────────────────────
@@ -8568,6 +8595,102 @@ mod server_mute_tests {
             addrs.push(a);
         }
         (s, addrs)
+    }
+
+    /// The XP a finished match's updates to the backend hold, by player.
+    /// Arena and combat count apart: an update has nothing for the other one.
+    fn xp_kept(s: &Session, group: &str, other: &str) -> Vec<Option<u64>> {
+        let mut kept: Vec<_> = s
+            .fleet_out
+            .iter()
+            .filter_map(|e| match &e.message {
+                Some(Em::UserServerProfileUpdateRequest(m)) => {
+                    let v: serde_json::Value = serde_json::from_str(&m.payload).unwrap();
+                    let stats = &v["update"]["stats"];
+                    assert!(stats[group].is_object() && stats.get(other).is_none(), "{stats}");
+                    Some((m.user_id.as_ref().unwrap().id.clone(), stats[group]["XP"]["val"].as_u64()))
+                }
+                _ => None,
+            })
+            .collect();
+        kept.sort();
+        kept.into_iter().map(|k| k.1).collect()
+    }
+
+    /// The tier rewards (gold, silver, bronze) that went to these players' games.
+    fn tier_rewards(s: &Session, a: &[SocketAddr]) -> Vec<usize> {
+        a.iter().map(|x| s.peers[x].t.queued_reliable.iter().filter(|m| m.0 == TIER_REWARD).count()).collect()
+    }
+
+    /// An arena match is over: each player's update carries their XP: the
+    /// winners' and losers', the MVP's and a gold reward's on top, none for
+    /// who came in the second half. A private match gives none.
+    #[test]
+    fn an_arena_match_s_end_sends_everyones_xp() {
+        let over = |private: bool| {
+            let (mut s, a) = arena_with(&[(0, TEAM_BLUE), (1, TEAM_BLUE), (2, TEAM_BLUE), (3, TEAM_ORANGE), (4, TEAM_ORANGE)]);
+            s.arena.private = private;
+            (s.arena.blue, s.arena.red, s.arena.phase) = (9, 2, Phase::Over);
+            // The MVP, the goals award, a gold for who has neither.
+            for (x, (goals, played)) in a.iter().zip([(5, 300.0), (3, 290.0), (1, 300.0), (0, 300.0), (0, 100.0)]) {
+                let p = s.peers.get_mut(x).unwrap();
+                p.stats.add(Stat::Goals, goals);
+                p.extra.played = played;
+            }
+            s.arena.awards_due = true;
+            s.arena_rules();
+            (xp_kept(&s, "arena", "combat"), tier_rewards(&s, &a))
+        };
+        assert_eq!(over(false), (vec![Some(1300), Some(1200), Some(1350), Some(1000), None], vec![0, 0, 1, 0, 0]));
+        assert_eq!(over(true), (vec![None; 5], vec![0; 5]));
+    }
+
+    /// The same for combat, where the players' games are told as well.
+    #[test]
+    fn a_combat_match_s_end_sends_everyones_xp() {
+        let over = |mode: u64| {
+            let mut s = Session::new(SessionInfo { lobby: Uuid::nil(), mode, level: super::super::combat::LEVEL_DYSON }, 1);
+            let mut a = Vec::new();
+            // The MVP, a gold, a loser, who came in the second half.
+            for (slot, team, eliminations, played) in [(0, TEAM_BLUE, 9, 300.0), (1, TEAM_BLUE, 2, 290.0), (2, TEAM_ORANGE, 0, 300.0), (3, TEAM_ORANGE, 0, 100.0)] {
+                let addr: SocketAddr = format!("10.0.1.{}:1", slot + 1).parse().unwrap();
+                let mut p = joined_peer(Uuid::from_u128(100 + slot as u128));
+                (p.team, p.slot, p.xpid) = (team, Some(slot), Some([1, 100 + slot as u64]));
+                (p.cstats.eliminations, p.cstats.kills, p.cstats.played) = (eliminations, eliminations, played);
+                s.slot_addr[slot] = Some(addr);
+                s.peers.insert(addr, p);
+                a.push(addr);
+            }
+            s.combat.as_mut().unwrap().winner = Some(super::super::combat::Winner::Blue);
+            s.combat_outs(vec![super::super::combat::Out::Awards]);
+            let told = a.iter().map(|x| {
+                let b = s.peers[x].t.queued_reliable.iter().find(|m| m.0 == REFRESH_PROFILE).map(|m| m.1.to_vec()).unwrap();
+                let v: serde_json::Value = serde_json::from_slice(&b[16..b.len() - 1]).unwrap();
+                assert!(v["stats"].get("arena").is_none(), "{v}");
+                v["stats"]["combat"]["XP"]["val"].as_u64()
+            });
+            (xp_kept(&s, "combat", "arena"), told.collect::<Vec<_>>(), tier_rewards(&s, &a))
+        };
+        let all = vec![Some(1300), Some(1350), Some(1000), None];
+        assert_eq!(over(crate::sns::symbol("echo_combat")), (all.clone(), all, vec![0, 1, 0, 0]));
+        assert_eq!(over(MODE_COMBAT_PRIVATE), (vec![None; 4], vec![None; 4], vec![0; 4]));
+    }
+
+    /// The time that decides who gets the XP: play only, on a team only.
+    #[test]
+    fn an_arena_player_s_time_counts_while_play_is_on() {
+        let (mut s, a) = arena_with(&[(0, TEAM_BLUE), (1, TEAM_ORANGE), (2, TEAM_SPECTATOR)]);
+        let mut run = |phase: Phase| {
+            for _ in 0..frame_hz() {
+                s.arena.phase = phase;
+                s.arena_rules();
+            }
+            a.iter().map(|x| s.peers[x].extra.played.round() as u32).collect::<Vec<_>>()
+        };
+        assert_eq!(run(Phase::Goal), [0, 0, 0], "a goal's celebration");
+        assert_eq!(run(Phase::Playing), [1, 1, 0]);
+        assert_eq!(run(Phase::Playing), [2, 2, 0]);
+        assert_eq!(run(Phase::Over), [2, 2, 0]);
     }
 
     /// Public matches: a joiner keeps the matchmaker's team, even the
@@ -11823,17 +11946,32 @@ mod arena_profile_tests {
         let mut s = Stats::default();
         s.add(Stat::Goals, 2);
         s.add(Stat::Saves, 3);
-        let d = arena_profile_delta(&s, true, std::cmp::Ordering::Greater);
+        let d = arena_profile_delta(&s, true, std::cmp::Ordering::Greater, 0);
         let a = &d["stats"]["arena"];
         assert_eq!(a["Goals"], serde_json::json!({"op": "add", "val": 2, "cnt": 1}));
         assert_eq!(a["HighestSaves"]["op"], "max");
         assert_eq!(a["ArenaWins"]["val"], 1);
         assert_eq!(a["GamesPlayed"]["val"], 1);
         assert!(a.get("Stuns").is_none(), "zeros left out");
-        let lost = arena_profile_delta(&s, false, std::cmp::Ordering::Greater);
+        let lost = arena_profile_delta(&s, false, std::cmp::Ordering::Greater, 0);
         assert_eq!(lost["stats"]["arena"]["ArenaLosses"]["val"], 1);
-        let tie = arena_profile_delta(&s, false, std::cmp::Ordering::Equal);
+        let tie = arena_profile_delta(&s, false, std::cmp::Ordering::Equal, 0);
         assert_eq!(tie["stats"]["arena"]["ArenaTies"]["val"], 1);
+    }
+
+    /// The backend works out the arena level from the XP it is sent: without
+    /// it nobody's level ever moves.
+    #[test]
+    fn a_public_arena_match_gives_xp_like_combat() {
+        use std::cmp::Ordering::*;
+        assert_eq!(arena_xp(true, Greater, true, super::super::stats::MVP_XP), 1300, "blue won, the MVP");
+        assert_eq!(arena_xp(false, Greater, true, 150), 1150, "orange lost, a gold");
+        assert_eq!(arena_xp(false, Less, true, 0), 1200, "orange won");
+        assert_eq!(arena_xp(true, Equal, true, 0), 1000, "a draw has no winner");
+        assert_eq!(arena_xp(true, Greater, false, 50), 50, "a late joiner: the tier reward only");
+        let d = arena_profile_delta(&Stats::default(), true, Greater, 1300);
+        assert_eq!(d["stats"]["arena"]["XP"], serde_json::json!({"op": "add", "val": 1300, "cnt": 1}));
+        assert!(arena_profile_delta(&Stats::default(), true, Greater, 0)["stats"]["arena"].get("XP").is_none());
     }
 
     #[test]
