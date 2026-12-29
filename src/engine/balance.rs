@@ -462,10 +462,44 @@ pub struct ArenaPublic {
     /// Points a goal is worth from each scoring zone (`zone_0/1/2_point_value`:
     /// stock 2, 3, 3). See `stats::zone_of` for where the zones are.
     pub zone_points: [u32; 3],
+    pub handicap: Handicap,
     pub plan: Plan,
     /// This server's scoring rules, for public and private matches.
     pub scoring_public: Scoring,
     pub scoring_private: Scoring,
+}
+
+/// How far from its centre place (metres) the disc starts for the team that was scored on
+/// (`handicapping_disc_respawn_left/up/towards_offset`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Handicap {
+    pub left: f32,
+    pub up: f32,
+    pub towards: f32,
+}
+
+impl Default for Handicap {
+    fn default() -> Self {
+        Self { left: 0.0, up: 4.536, towards: 27.5 }
+    }
+}
+
+impl Handicap {
+    fn from_rules(rules: &Value) -> Self {
+        let d = Self::default();
+        let metres = |side: &str, usual: f32| {
+            let value = rules.pointer(&format!("/handicapping/handicapping_disc_respawn_{side}_offset")).and_then(Value::as_f64);
+            value.map_or(usual, |m| m.clamp(-1000.0, 1000.0) as f32)
+        };
+        Self { left: metres("left", d.left), up: metres("up", d.up), towards: metres("towards", d.towards) }
+    }
+
+    /// The disc's place (mm) from its `centre`, as the game's own script works it out: always along the level's axes.
+    pub fn place(&self, centre: (i32, i32, i32), blue_scored: bool) -> (i32, i32, i32) {
+        let side = if blue_scored { 1.0 } else { -1.0 };
+        let mm = |metres: f32| (metres * 1000.0).round() as i32;
+        (centre.0.saturating_sub(mm(self.left * side)), centre.1.saturating_add(mm(self.up)), centre.2.saturating_add(mm(self.towards * side)))
+    }
 }
 
 /// What this server goes by at values of its own, unless a map's file has others.
@@ -589,7 +623,7 @@ impl Scoring {
 
 impl Default for ArenaPublic {
     fn default() -> Self {
-        Self { round_secs: 300.0, pre_match_secs: 45.0, launch_secs: 15.0, mercy_margin: 12, self_goals: false, sudden_death: true, sd_round_secs: 120.0, sd_regulation_over_secs: 0.0, sd_round_over_secs: 5.0, goalie_advantage: false, goalie_window_ms: 150.0, team_voice: false, zone_points: [2, 3, 3], plan: Plan::default(), scoring_public: Scoring::default(), scoring_private: Scoring::default() }
+        Self { round_secs: 300.0, pre_match_secs: 45.0, launch_secs: 15.0, mercy_margin: 12, self_goals: false, sudden_death: true, sd_round_secs: 120.0, sd_regulation_over_secs: 0.0, sd_round_over_secs: 5.0, goalie_advantage: false, goalie_window_ms: 150.0, team_voice: false, zone_points: [2, 3, 3], handicap: Handicap::default(), plan: Plan::default(),scoring_public: Scoring::default(), scoring_private: Scoring::default() }
     }
 }
 
@@ -626,6 +660,7 @@ impl ArenaPublic {
             goalie_window_ms: f(r, "goalie_ping_window", d.goalie_window_ms, 0.0),
             team_voice: server_arena_flag("team_only_voice_public").unwrap_or(d.team_voice),
             zone_points: [0, 1, 2].map(|z| r.get(format!("zone_{z}_point_value")).and_then(Value::as_u64).map_or(d.zone_points[z], |p| p.clamp(plan.least_points.into(), 99) as u32)),
+            handicap: Handicap::from_rules(r),
             plan,
             scoring_public: Scoring::default(),
             scoring_private: Scoring::default(),

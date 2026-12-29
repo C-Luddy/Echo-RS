@@ -331,7 +331,7 @@ A shape is `{"box": {"centre", "rotation", "half"}}` or `{"sphere": {"centre", "
 | Section | Fields (defaults in brackets) |
 |---|---|
 | `goals` | `id`, `defended_by` (`blue`, `orange` or `none`, always given), `box`, `zone_centre` (the box's centre), `zones_from_m` (missing: the server's own distances, 8 and 55 m; `[]`: every throw is zone 0; rises, else `bad_value`), `zones` (optional, see below), `target` (optional, a single object, same form as on a zone) |
-| `disc_spawns` | `value` (the number the disc spawn variable has), `at`. No row has the variable's value: the first row counts. No rows with `flow: "scripts"`: the disc begins where its object stands (`start` of its entry) |
+| `disc_spawns` | `value` (the number the disc spawn variable has), `at`. No row has the variable's value: in the arena flows, 0 (orange scored) and 1 (blue scored) are the row with value 2 (the centre) plus the offsets `handicapping_disc_respawn_left/up/towards_offset` of `mp_arena_rules`, `towards` along -z for 0 and +z for 1; in other flows the first row counts. No rows with `flow: "scripts"`: the disc begins where its object stands (`start` of its entry) |
 | `zones` | `id`, `on` at start (true), `positions`, `target`, `says`, `component` (optional: the name hash of the object's trigger component; the zone's events carry it as their component. Missing: none), `notices` (whom: `players`, `discs`, both or neither, each once. Missing: `["players"]`) |
 | `capture` | `shapes`, times, points. Its object is the target `capture` |
 | `track` | `points`, speeds, `touch_entry`. Its object is the target `payload` |
@@ -905,7 +905,7 @@ Warnings, not errors: unknown fields, a balance document the server doesn't know
 | `DISC_OBJECT_ID` | `ids.disc` |
 | Start values: 56 and 23 variables | `vars.streams`, exact bits, all in the example |
 | `goal.rs` boxes; `ZONE_CENTRE_MM`, 8 m and 55 m | `places.goals`, exact |
-| `disc_spawn_pos` | `places.disc_spawns` |
+| `spawn_place` | `places.disc_spawns` |
 | `arena_collision.bin`, `arena_solid_collision.bin` | One `collision` with `objects_pass` for the two bodies the disc flies through. Left out of the example for size |
 | The match itself | `flow: "arena"`: the server's own rules |
 

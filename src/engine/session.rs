@@ -1276,6 +1276,8 @@ struct Arena {
     goals: Arc<[goal::Goal]>,
     /// The map file's places for the disc, by the value of `VAR_DISC_SPAWN` (mm). Empty: the arena's.
     spawns: Vec<(u8, (i32, i32, i32))>,
+    /// The place for every value `spawns` lacks, where the arena's rules don't run.
+    other_spawn: Option<(i32, i32, i32)>,
 }
 
 /// The two players as `slot | generation << 16`, all bits set for nobody.
@@ -1398,6 +1400,7 @@ impl Arena {
             goal_touch: 0,
             goals: goal::stock(),
             spawns: Vec::new(),
+            other_spawn: None,
             disc_at: None,
             disc_held: None,
             granted_at: Instant::now(),
@@ -1548,9 +1551,18 @@ impl Arena {
         self.frozen.or(self.parked).unwrap_or_else(|| self.spawn_place(self.flag(VAR_DISC_SPAWN).unwrap_or(2)))
     }
 
+    /// Where the disc is held for a `VAR_DISC_SPAWN` value: 2 at the centre, 1 (blue scored) on orange's side, 0 on
+    /// blue's. A side without a place of its own is off the centre by the match's rules.
     fn spawn_place(&self, value: u8) -> (i32, i32, i32) {
-        let own = self.spawns.iter().find(|s| s.0 == value).or(self.spawns.first());
-        own.map_or_else(|| disc_spawn_pos(value), |s| s.1)
+        let own = |value: u8| self.spawns.iter().find(|s| s.0 == value).map(|s| s.1);
+        if let Some(place) = own(value).or(self.other_spawn) {
+            return place;
+        }
+        let centre = own(2).unwrap_or_default();
+        match value {
+            0 | 1 => self.public().handicap.place(centre, value == 1),
+            _ => centre,
+        }
     }
 
     fn disc_free(&self) -> bool {
@@ -2941,6 +2953,7 @@ impl Session {
         let a = &mut self.arena;
         a.goals = file.goals(mode);
         a.spawns = file.disc_spawns(mode);
+        a.other_spawn = a.spawns.first().filter(|_| !self.arena_level).map(|s| s.1);
         if !Arc::ptr_eq(&a.goals, &goal::stock()) {
             let walls = if self.arena_level && self.gear.map_walls.is_none() { LEVEL_ARENA } else { self.info.level };
             a.tracker.field = Some(Arc::new(goal::Field::new(&a.goals, walls)));
@@ -9000,6 +9013,7 @@ impl Session {
         let mut fresh = Arena::with_rules(a.min_per_team, Some(self.private_defaults.clone()), own_public);
         fresh.goals = a.goals.clone();
         fresh.spawns = std::mem::take(&mut a.spawns);
+        fresh.other_spawn = a.other_spawn;
         fresh.tracker.field = a.tracker.field.take();
         fresh.schedule = schedule;
         fresh.tick = a.tick;
@@ -9315,17 +9329,6 @@ impl Session {
 }
 
 const RESUME_SECS: f32 = 14.5;
-
-/// Where the server holds the disc for a `VAR_DISC_SPAWN` value. Native: 2 at
-/// the centre, 1 (after blue scored) at (0, 4536, 27500) on orange's side;
-/// 0 is taken as the mirror on blue's side.
-fn disc_spawn_pos(spawn: u8) -> (i32, i32, i32) {
-    match spawn {
-        1 => (0, 4536, 27_500),
-        0 => (0, 4536, -27_500),
-        _ => (0, 0, 0),
-    }
-}
 
 /// An entrant's slot entry in the lobby data (`SNSLobbyEntrantDatav2`), as
 /// the others get it (with its value) or the entrant itself (without).
@@ -13050,7 +13053,36 @@ mod arena_end_tests {
         a.end_match(1000);
         a.set_flag(VAR_DISC_SPAWN, 2);
         assert_eq!(a.server_disc_pos(), before);
-        assert_ne!(before, disc_spawn_pos(2));
+        assert_ne!(before, a.spawn_place(2));
+    }
+
+    /// Guards the disc's side after a goal: the stock arena's numbers, a map's changed rule, and a map's own place.
+    #[test]
+    fn the_handicap_follows_the_rules_and_a_maps_own_places() {
+        let stock = Arena::new(1, false);
+        assert_eq!([0, 1, 2].map(|v| stock.spawn_place(v)), [(0, 4536, -27_500), (0, 4536, 27_500), (0, 0, 0)]);
+
+        let places = |name: &str, mode: &str, spawns: serde_json::Value| {
+            let level = super::super::map_file::tests::custom_map(name, None, |json| {
+                json["requires"].as_array_mut().unwrap().push("balance/1".into());
+                json["balance"] = serde_json::json!({"docs": [{"name": "mp_arena_rules", "json": {"handicapping": {
+                    "handicapping_disc_respawn_up_offset": 0, "handicapping_disc_respawn_towards_offset": 31.27}}}]});
+                let flow = if mode == "echo_arena" { "arena" } else { "arena_private" };
+                json["modes"] = serde_json::json!([{"gametypes": [mode], "flow": flow}]);
+                json["places"]["disc_spawns"] = spawns;
+            });
+            let s = Session::new(SessionInfo { lobby: Uuid::nil(), mode: crate::sns::symbol(mode), level }, 1);
+            [0, 1, 2].map(|v| s.arena.spawn_place(v))
+        };
+        let centre = serde_json::json!([{"value": 2, "at": [0, 0, 0]}]);
+        let by_rule = [(0, 0, -31_270), (0, 0, 31_270), (0, 0, 0)];
+        assert_eq!(places("mpl_arena_handicap_test", "echo_arena", centre.clone()), by_rule);
+        assert_eq!(places("mpl_arena_handicap_private_test", "echo_arena_private", centre), by_rule);
+        let own = serde_json::json!([{"value": 2, "at": [1, 2, 3]}, {"value": 1, "at": [4, 5, 6]}]);
+        assert_eq!(places("mpl_arena_handicap_own_test", "echo_arena", own), [(1000, 2000, -28_270), (4000, 5000, 6000), (1000, 2000, 3000)]);
+
+        let left = super::super::balance::Handicap { left: 1.0, up: 2.0, towards: 3.0 };
+        assert_eq!([left.place((0, 0, 0), true), left.place((0, 0, 0), false)], [(-1000, 2000, 3000), (1000, 2000, -3000)]);
     }
 
     #[test]
