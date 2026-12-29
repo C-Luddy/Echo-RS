@@ -8289,7 +8289,7 @@ impl Session {
     /// newcomer's team if there is one.
     fn free_refilled_seat(&mut self, newcomer: SocketAddr) {
         let (b, o) = self.team_counts();
-        if !self.public_match() || max_per_team() > 5 || b + o < 8 {
+        if !self.public_match() || max_per_team() > 5 || b + o < 2 * self.team_max() {
             return;
         }
         let Some(want) = self.peers.get(&newcomer).map(|p| p.requested_team) else { return };
@@ -10188,7 +10188,8 @@ mod server_mute_tests {
 
     /// A player the backend lost plays on. Someone sent for their seat in a
     /// full public match takes it, so there is no 5v4; until then, once the
-    /// backend has them back, and in a private match, nobody goes.
+    /// backend has them back, and in a private match, nobody goes. Public
+    /// combat is full with ten.
     #[test]
     fn a_lost_players_refilled_seat_makes_no_five_v_four() {
         let eight: Vec<(u8, u8)> = (0..8).map(|i| (i, if i < 4 { TEAM_BLUE } else { TEAM_ORANGE })).collect();
@@ -10198,9 +10199,9 @@ mod server_mute_tests {
             let eid = Uuid::from_u128(900);
             let mut p = joined_peer(eid);
             p.stage = Stage::AwaitingAccept;
-            p.slot = Some(8);
+            p.slot = Some(10);
             p.requested_team = Some(team);
-            s.slot_addr[8] = Some(addr);
+            s.slot_addr[10] = Some(addr);
             s.peers.insert(addr, p);
             s.on_accept(&[eid.to_string()], true, 0);
         };
@@ -10239,11 +10240,23 @@ mod server_mute_tests {
         lose(&mut s, a[1]);
         newcomer(&mut s, TEAM_BLUE);
         assert!(s.peers.contains_key(&a[1]), "there was a free seat");
-        let (mut s, a) = arena_with(&eight);
+        let ten: Vec<(u8, u8)> = (0..10).map(|i| (i, if i % 2 == 0 { TEAM_BLUE } else { TEAM_ORANGE })).collect();
+        let (mut s, a) = arena_with(&ten);
         s.arena.private = true;
         lose(&mut s, a[1]);
         newcomer(&mut s, TEAM_BLUE);
         assert!(s.peers.contains_key(&a[1]), "private");
+
+        // Public combat, 4v4, 5v4 and 5v5.
+        for players in 8..=10 {
+            let (arena, a) = arena_with(&ten[..players]);
+            let info = SessionInfo { lobby: Uuid::nil(), mode: crate::sns::symbol("echo_combat"), level: super::super::combat::LEVEL_DYSON };
+            let mut s = Session { peers: arena.peers, slot_addr: arena.slot_addr, ..Session::new(info, 1) };
+            lose(&mut s, a[2]);
+            newcomer(&mut s, TEAM_BLUE);
+            assert_eq!(s.peers.contains_key(&a[2]), players < 10, "{players} players");
+            assert_eq!(s.team_counts(), if players == 8 { (5, 4) } else { (5, 5) }, "{players} players");
+        }
     }
 
     /// EchoCombat's map buttons: the lobby shows the new level and "not in
