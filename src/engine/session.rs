@@ -10249,9 +10249,9 @@ mod server_mute_tests {
 
         // Public combat, 4v4, 5v4 and 5v5.
         for players in 8..=10 {
-            let (arena, a) = arena_with(&ten[..players]);
+            let (seated, a) = arena_with(&ten[..players]);
             let info = SessionInfo { lobby: Uuid::nil(), mode: crate::sns::symbol("echo_combat"), level: super::super::combat::LEVEL_DYSON };
-            let mut s = Session { peers: arena.peers, slot_addr: arena.slot_addr, ..Session::new(info, 1) };
+            let mut s = Session { peers: seated.peers, slot_addr: seated.slot_addr, ..Session::new(info, 1) };
             lose(&mut s, a[2]);
             newcomer(&mut s, TEAM_BLUE);
             assert_eq!(s.peers.contains_key(&a[2]), players < 10, "{players} players");
