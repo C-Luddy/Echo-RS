@@ -15,10 +15,14 @@ launcher share one version number.
   Windows with a short final spin only while players are connected, and stops
   skipping a full 8.33 ms frame whenever a wakeup lands slightly past the
   100 µs wake margin.
-- **Immediate reliable delivery**: Grabs, stuns, blocks, and goal messages now
-  flush immediately after packet receive, host commands, and resend timers
-  instead of waiting for the next server frame tick, while keeping mailbox
-  state strictly on one frame per tick.
+- **Immediate reliable delivery & adaptive resend timeout**: Grabs, stuns,
+  blocks, and goal messages now flush immediately after packet receive, host
+  commands, and resend timers instead of waiting for the next server frame tick,
+  while keeping mailbox state strictly on one frame per tick. Reliable resend
+  timeouts now adapt to measured RTT + arrival jitter within 40–500 ms (instead
+  of no floor and a 60 ms cap that caused 2–3× resend storms for >60 ms players
+  and immediate resends on LAN), and `on_mailack` ignores reordered backwards
+  acks.
 - **Self-contained disc and block/stun updates**: Arena disc physics (both
   relayed holder disc and server disc) and `PLAYER_STATE` updates where
   blocking, stun, invulnerability, grab, or hand-attach flags change now go out

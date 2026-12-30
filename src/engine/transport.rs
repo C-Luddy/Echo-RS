@@ -25,8 +25,12 @@ const WINDOW: u16 = 511;
 /// A mailbox frame this little behind the last one taken is a late or
 /// repeated one and is dropped; any other frame is taken, however far ahead.
 const MB_STALE: u16 = 64;
-/// Reliable resends (`Transport::rto`): native's 60 ms at most.
-const RESEND_MAX: Duration = Duration::from_millis(60);
+/// Reliable resend bounds (`Transport::rto`): at least 40 ms so LAN/low-ping
+/// peers do not resend before the client's next frame acks, and up to 500 ms
+/// so >60 ms players are not flooded with 2-3x duplicate reliable packets
+/// before their first ack can physically return.
+const RESEND_MIN: Duration = Duration::from_millis(40);
+const RESEND_MAX: Duration = Duration::from_millis(500);
 /// Client receive buffer is 1264 bytes; leave room for MAC(32), seq, padding,
 /// header and the fragment index words.
 pub const MAX_CHUNK: usize = 1264 - 32 - 8 - 16 - 8 - 4;
@@ -495,10 +499,15 @@ impl Transport {
         }
     }
 
-    /// A mailack that moved times the frame just before it: a real network
-    /// round trip (plus at most one client frame), with nothing added.
+    /// A mailack that moved forward times the frame just before it: a real
+    /// network round trip (plus at most one client frame), with nothing added.
     fn on_mailack(&mut self, ack: u16) {
         if ack >= FRAME_RING || ack == self.last_mailack {
+            return;
+        }
+        // Ignore a reordered older packet whose mailack steps backwards (up to
+        // `MB_STALE`, matching `receive()` so a long stall can still jump ahead).
+        if self.last_mailack < FRAME_RING && ring_ahead(ack, self.last_mailack) <= MB_STALE {
             return;
         }
         self.last_mailack = ack;
@@ -685,14 +694,16 @@ impl Transport {
         self.retained.front().is_some_and(|r| r.first.elapsed() > ACK_TIMEOUT)
     }
 
-    /// The reliable resend timeout, native's (`SBroadcasterData::SendReliable`,
-    /// 0x00f8b5d0): two smoothed round trips, 60 ms at the latest, the same
-    /// for every try.
+    /// Reliable resend timeout: 1.5x measured RTT plus arrival jitter and a
+    /// 20 ms client-frame margin, clamped to `[RESEND_MIN, RESEND_MAX]`
+    /// (40-500 ms). Avoids resending on LAN before the peer's next frame and
+    /// avoids 2-3x duplicate reliable storms for peers above 60 ms RTT.
     pub fn rto(&self) -> Duration {
-        // A link past 60 ms has every frame sent twice, so none of them is
-        // timed: the mailbox acks' round trip stands in for it.
         let measured = self.rtt_samples.iter().copied().min().map_or(Duration::ZERO, |us| Duration::from_micros(u64::from(us)));
-        (self.srtt.max(measured) * 2).min(RESEND_MAX)
+        let base = self.srtt.max(measured);
+        let jitter = Duration::from_micros(u64::from(self.jitter_us()));
+        let wait = base + base / 2 + jitter + Duration::from_millis(20);
+        wait.clamp(RESEND_MIN, RESEND_MAX)
     }
 
     /// When the next reliable resend is due, if anything waits for an ack.
@@ -1057,25 +1068,56 @@ mod tests {
         assert_eq!(rx.stats.mb_late, 1);
     }
 
-    /// Native's resend times: twice the round trip, 60 ms at most, the same
-    /// for every try.
+    /// Reliable resend timeout adapts to RTT and arrival jitter within
+    /// `[RESEND_MIN, RESEND_MAX]` (40-500 ms) and resends after each RTO.
     #[test]
-    fn reliable_frames_are_resent_as_native_does() {
+    fn reliable_resends_follow_rtt_and_jitter_bounds() {
         let (mut tx, _) = pair();
-        for (rtt, wait) in [(2, 4), (10, 20), (25, 50), (30, 60), (100, 60), (300, 60)] {
+        for (rtt, wait) in [(0, 40), (2, 40), (10, 40), (40, 80), (140, 230), (400, 500)] {
             tx.srtt = Duration::from_millis(rtt);
             tx.rtt_samples.clear();
+            tx.mb_gaps.clear();
             assert_eq!(tx.rto(), Duration::from_millis(wait), "{rtt} ms");
         }
+        // Jitter adds headroom (e.g., Wi-Fi stalls) on top of 1.5x RTT + 20 ms.
+        tx.srtt = Duration::from_millis(40);
+        tx.mb_gaps = [10_000, 10_000, 10_000, 10_000, 10_000, 10_000, 10_000, 10_000, 10_000, 60_000].into_iter().collect();
+        assert_eq!(tx.rto(), Duration::from_millis(130));
+        tx.mb_gaps.clear();
+
+        let rto = tx.rto();
         tx.queue_reliable(0x55, &[1; 8]);
         tx.flush(&mut Vec::new());
         for n in 1..6 {
             tx.flush(&mut Vec::new());
             assert_eq!(tx.stats.resends, n - 1, "not before its time");
-            tx.retained[0].sent -= RESEND_MAX;
+            tx.retained[0].sent -= rto;
             tx.flush(&mut Vec::new());
-            assert_eq!(tx.stats.resends, n, "every 60 ms");
+            assert_eq!(tx.stats.resends, n, "each RTO");
         }
+    }
+
+    /// A reordered older packet whose `mailack` steps backwards is ignored
+    /// instead of moving `last_mailack` back or recording a stale RTT sample.
+    #[test]
+    fn reordered_mailack_does_not_step_backwards() {
+        let (mut tx, _) = pair();
+        let now = Instant::now();
+        for f in 0..4usize {
+            tx.mb_sent[f] = Some(now - Duration::from_millis(20));
+        }
+        tx.on_mailack(3);
+        assert_eq!(tx.last_mailack, 3);
+        assert_eq!(tx.rtt_samples.len(), 1);
+        // Reordered older packet carrying ack=1 is ignored.
+        tx.on_mailack(1);
+        assert_eq!(tx.last_mailack, 3);
+        assert_eq!(tx.rtt_samples.len(), 1);
+        assert!(tx.mb_sent[0].is_some());
+        // Next forward ack=4 advances normally.
+        tx.on_mailack(4);
+        assert_eq!(tx.last_mailack, 4);
+        assert_eq!(tx.rtt_samples.len(), 2);
     }
 
     /// Everything of one tick is one mailbox frame, however large, with only
