@@ -1,7 +1,7 @@
 //! Updates from the project's GitHub releases.
 //!
 //! On start (and on "Check for updates") the launcher asks GitHub for the
-//! newest release of `echo-vrce/Echo-RS`, takes this platform's zip
+//! newest release of `echovrce/Echo-RS`, takes this platform's zip
 //! (`echo-rust-server-windows.zip` / `-linux.zip`) and, when it is not the one
 //! already installed, downloads it and replaces the server and launcher
 //! executables next to the launcher. Nothing else in the folder is touched
@@ -27,10 +27,10 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-const LATEST: &str = "https://api.github.com/repos/echo-vrce/Echo-RS/releases/latest";
+const LATEST: &str = "https://api.github.com/repos/echovrce/Echo-RS/releases/latest";
 /// The one pre-release the workflow replaces on every push to `beta`.
-const BETA: &str = "https://api.github.com/repos/echo-vrce/Echo-RS/releases/tags/beta-build";
-const DOWNLOAD_PREFIX: &str = "https://github.com/echo-vrce/Echo-RS/releases/download/";
+const BETA: &str = "https://api.github.com/repos/echovrce/Echo-RS/releases/tags/beta-build";
+const DOWNLOAD_PREFIX: &str = "https://github.com/echovrce/Echo-RS/releases/download/";
 const MAX_ZIP: u64 = 300 * 1024 * 1024;
 const AGENT: &str = "echo-server-launcher";
 
@@ -331,7 +331,7 @@ mod tests {
         .to_string();
         assert_eq!(read_release(&r, true).expect("beta").0, "Beta 0.8.8 (5d29791)");
         assert_eq!(read_release(&r, false).expect("release").0, "beta-build");
-        assert!(read_release(&r.replace("https://github.com/echo-vrce/", "https://example.com/"), true).is_err());
+        assert!(read_release(&r.replace("https://github.com/echovrce/", "https://example.com/"), true).is_err());
     }
 
     /// Switching drops what was downloaded for the other channel's sake only
