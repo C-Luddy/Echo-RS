@@ -18,13 +18,67 @@ launcher share one version number.
   `--loading-limit`, `--custom-map-rewards` and `--script-times`.
 
 ### Changed
-- Matches on levels that aren't the game's own give no wins, statistics or XP, unless
-  `--custom-map-rewards` is set.
+- Matches on levels that aren't the game's own give no wins, statistics or XP, and no
+  gold, silver and bronze, unless `--custom-map-rewards` is set.
 - An own goal tells the speed and distance of its throw, and gives the points of the
   place it came from.
 - `handicapping_disc_respawn_left_offset`, `_up_offset` and `_towards_offset` in the
   balance settings now decide where the disc starts after a goal. The server ignored
   them before. The usual values change nothing.
+
+## 0.9.6 (2026-12-29)
+
+### Fixed
+- **ECE delta table eviction desync**: The server's delta-encoding table now
+  evicts entries strictly on the 1,023-slot FIFO boundary that `echovr.exe`
+  uses, instead of growing past it after expired or forgotten IDs. Previously,
+  clients dropped thousands of state updates with decode failures even at 0%
+  packet loss, showing up as rubber-banding and late disc/player updates.
+- **Server frame clock pacing**: Uses a high-resolution waitable timer on
+  Windows with a short final spin only while players are connected, and stops
+  skipping a full 8.33 ms frame whenever a wakeup lands slightly past the
+  100 µs wake margin.
+- **Immediate reliable delivery & adaptive resend timeout**: Grabs, stuns,
+  blocks, and goal messages now flush immediately after packet receive, host
+  commands, and resend timers instead of waiting for the next server frame tick,
+  while keeping mailbox state strictly on one frame per tick. Reliable resend
+  timeouts now adapt to measured RTT + arrival jitter within 40–500 ms (instead
+  of no floor and a 60 ms cap that caused 2–3× resend storms for >60 ms players
+  and immediate resends on LAN), and `on_mailack` ignores reordered backwards
+  acks.
+- **Self-contained disc and block/stun updates**: Arena disc physics (both
+  relayed holder disc and server disc) and `PLAYER_STATE` updates where
+  blocking, stun, invulnerability, grab, or hand-attach flags change now go out
+  self-contained (`relative = false`), so a single dropped packet cannot stall
+  disc flight or a raised block/stun for a full round trip.
+- **Goal latency and rubber-banding**:
+  - Immediate goal events (`EV_GOAL_A`/`EV_GOAL_B`/`EV_GAME_SCORE`) now go out
+    right alongside `POST_SCORE`, the shooter's raw overshoot copy is no longer
+    relayed after an immediate goal, and the post-goal flying frame and warped
+    pinned disc go out on consecutive frames without waiting for the 45 Hz
+    throttle.
+  - **Smart Goalie Ping Advantage (ON)**: Open-net shots with no defending
+    player in reachable range of the goal score with 0 ms wait; when a defender
+    is nearby, the wait scales to their measured RTT + jitter + 30 ms (capped
+    at `goalie_ping_window`) instead of always holding for 150 ms.
+  - **Goal-vs-grab ordering (Goalie Ping Advantage OFF)**: Restores takeover
+    timestamp ordering so an in-flight shot that crossed the goal strictly
+    before a lower-ping goalie's grab still scores and advances `disc_resets`
+    past the catch instead of pulling the disc back out.
+- **Ping echo estimation**: Ignores startup zeros and >2 s stalls in
+  `on_ping_response` and avoids adding an extra wire tick on boundary arrivals.
+- **Headless UDP probe**: Fixed `PLAYER_STATE` header/timestamp offsets in
+  `--probe-udp` so relayed player states are no longer dropped by the server's
+  monotonic stamp check.
+
+### Changed
+- Launcher updates now come from `echovrce/Echo-RS` (preparing for the
+  repository migration from `echo-vrce/Echo-RS`).
+
+### Added
+- Diagnostic logging (`late thrown-disc interception`) recording `view_behind_ms`,
+  `hand_dist_m`, and both players' pings when a thrown disc is intercepted with
+  a stale view or large apparent hand distance.
 
 ## 0.9.5 (2026-12-27)
 

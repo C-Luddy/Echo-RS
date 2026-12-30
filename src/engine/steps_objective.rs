@@ -386,7 +386,9 @@ mod tests {
         assert!(s.goal_takes(index, [0; 3]));
         s.score_goal(index, hit, 0, Some(TEAM_BLUE), true);
         assert_eq!((s.arena.blue, s.arena.red), (2, 0), "whoever had it last");
-        assert_eq!(heard(&mut s), [(ENTERED, 0xa2, FLAG_BASE), (SCORED, 0xa2, FLAG_BASE)]);
+        let told = heard(&mut s);
+        assert_eq!(told[..2], [(ENTERED, 0xa2, FLAG_BASE), (SCORED, 0xa2, FLAG_BASE)]);
+        assert!(told[2..].iter().any(|e| e.0 == msg::EV_GAME_SCORE), "scripts hear the match's events too");
         assert!(!s.goal_takes(1, [0; 3]));
         run(&mut s, "R15NetFlagBaseEnableScoring", r#"{"actor": {"s": "00000000000000a2"}}"#);
         s.goal_takes(1, [0; 3]);

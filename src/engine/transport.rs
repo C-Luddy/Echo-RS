@@ -11,7 +11,7 @@
 //! The primitives (packet crypto, header bits, message codec) are in
 //! `crate::wire`.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use crate::wire::codec::{DecodedMessage, MessageDecoder, MessageEncoder};
@@ -25,8 +25,12 @@ const WINDOW: u16 = 511;
 /// A mailbox frame this little behind the last one taken is a late or
 /// repeated one and is dropped; any other frame is taken, however far ahead.
 const MB_STALE: u16 = 64;
-/// Reliable resends (`Transport::rto`): native's 60 ms at most.
-const RESEND_MAX: Duration = Duration::from_millis(60);
+/// Reliable resend bounds (`Transport::rto`): at least 40 ms so LAN/low-ping
+/// peers do not resend before the client's next frame acks, and up to 500 ms
+/// so >60 ms players are not flooded with 2-3x duplicate reliable packets
+/// before their first ack can physically return.
+const RESEND_MIN: Duration = Duration::from_millis(40);
+const RESEND_MAX: Duration = Duration::from_millis(500);
 /// Client receive buffer is 1264 bytes; leave room for MAC(32), seq, padding,
 /// header and the fragment index words.
 pub const MAX_CHUNK: usize = 1264 - 32 - 8 - 16 - 8 - 4;
@@ -160,6 +164,9 @@ pub struct Transport {
     dstid: u8,
     pub queued_reliable: Vec<(u64, Vec<u8>)>,
     pub queued_mailbox: Vec<(u64, u64, Vec<u8>)>,
+    /// Mailbox `(key, type)` pairs queued for this frame that must go out
+    /// self-contained (`relative = false` on their existing ECE id).
+    pub(crate) queued_mailbox_whole: HashSet<(u64, u64)>,
     from_scripts: super::script_gate::Share,
     /// Join trace: every message type queued to this peer (type, mailbox, len) -> count.
     pub trace: bool,
@@ -330,6 +337,7 @@ impl Transport {
             dstid: 0xff,
             queued_reliable: Vec::new(),
             queued_mailbox: Vec::new(),
+            queued_mailbox_whole: HashSet::new(),
             from_scripts: Default::default(),
             trace: false,
             alias: None,
@@ -496,10 +504,15 @@ impl Transport {
         }
     }
 
-    /// A mailack that moved times the frame just before it: a real network
-    /// round trip (plus at most one client frame), with nothing added.
+    /// A mailack that moved forward times the frame just before it: a real
+    /// network round trip (plus at most one client frame), with nothing added.
     fn on_mailack(&mut self, ack: u16) {
         if ack >= FRAME_RING || ack == self.last_mailack {
+            return;
+        }
+        // Ignore a reordered older packet whose mailack steps backwards (up to
+        // `MB_STALE`, matching `receive()` so a long stall can still jump ahead).
+        if self.last_mailack < FRAME_RING && ring_ahead(ack, self.last_mailack) <= MB_STALE {
             return;
         }
         self.last_mailack = ack;
@@ -645,11 +658,25 @@ impl Transport {
         self.queued_mailbox.push((ty, key, self.for_client(ty, data)));
     }
 
+    /// Like `queue_mailbox`, but encoded against zero (`relative = false`) so
+    /// a lost prior frame cannot stall decoding of this update.
+    pub fn queue_mailbox_whole(&mut self, ty: u64, key: u64, data: &[u8]) {
+        self.queued_mailbox_whole.insert((key, ty));
+        self.queue_mailbox(ty, key, data);
+    }
+
     /// A record another player sent, relayed to this one: queued like any
     /// mailbox record, and timed from now until it goes out.
     pub fn queue_relay(&mut self, ty: u64, key: u64, data: &[u8]) {
         self.relay_queued.get_or_insert_with(Instant::now);
         self.queue_mailbox(ty, key, data);
+    }
+
+    /// Like `queue_relay`, but self-contained (`relative = false`) for
+    /// loss-resilient disc states and block/stun pose transitions.
+    pub fn queue_relay_whole(&mut self, ty: u64, key: u64, data: &[u8]) {
+        self.queued_mailbox_whole.insert((key, ty));
+        self.queue_relay(ty, key, data);
     }
 
     /// This peer's traffic and relay waits since the last call.
@@ -700,18 +727,19 @@ impl Transport {
         self.retained.front().is_some_and(|r| r.first.elapsed() > ACK_TIMEOUT)
     }
 
-    /// The reliable resend timeout, native's (`SBroadcasterData::SendReliable`,
-    /// 0x00f8b5d0): two smoothed round trips, 60 ms at the latest, the same
-    /// for every try.
+    /// Reliable resend timeout: 1.5x measured RTT plus arrival jitter and a
+    /// 20 ms client-frame margin, clamped to `[RESEND_MIN, RESEND_MAX]`
+    /// (40-500 ms). Avoids resending on LAN before the peer's next frame and
+    /// avoids 2-3x duplicate reliable storms for peers above 60 ms RTT.
     pub fn rto(&self) -> Duration {
-        // A link past 60 ms has every frame sent twice, so none of them is
-        // timed: the mailbox acks' round trip stands in for it.
         let measured = self.rtt_samples.iter().copied().min().map_or(Duration::ZERO, |us| Duration::from_micros(u64::from(us)));
-        (self.srtt.max(measured) * 2).min(RESEND_MAX)
+        let base = self.srtt.max(measured);
+        let jitter = Duration::from_micros(u64::from(self.jitter_us()));
+        let wait = base + base / 2 + jitter + Duration::from_millis(20);
+        wait.clamp(RESEND_MIN, RESEND_MAX)
     }
 
     /// When the next reliable resend is due, if anything waits for an ack.
-    #[cfg(test)]
     pub fn next_resend_at(&self) -> Option<Instant> {
         let rto = self.rto();
         self.retained.iter().map(|r| r.due(rto)).min()
@@ -744,13 +772,39 @@ impl Transport {
 
     /// Build every datagram owed this frame, in native's order: the mailbox
     /// frame, resends and new reliable frames, and a bare ack if nothing else
-    /// carries it. Native sends nothing between its frames.
+    /// carries it.
     pub fn flush(&mut self, out: &mut Vec<Vec<u8>>) {
         let start = out.len();
         let now = Instant::now();
         self.report_undecoded();
         self.flush_mailbox(now, out);
+        self.flush_reliable_at(now, out);
 
+        if out.len() > start {
+            self.ack_owed = false;
+        } else if self.ack_owed {
+            self.ack_owed = false;
+            let mut plain = vec![0u8; 8];
+            let hdr = self.header(false, false, self.mb_next, self.mb_encoded);
+            Self::stamp(&mut plain, hdr);
+            self.seal(&plain, out);
+        }
+    }
+
+    /// Emit due reliable resends and newly queued reliable messages right away
+    /// between server frames, without touching the mailbox channel. Reliable
+    /// frames carry their own sequence ring (`rel_next`) and in-order
+    /// reassembly (`parked`), so flushing them immediately cannot reorder or
+    /// drop mailbox state frames.
+    pub fn flush_reliable(&mut self, out: &mut Vec<Vec<u8>>) {
+        let start = out.len();
+        self.flush_reliable_at(Instant::now(), out);
+        if out.len() > start {
+            self.ack_owed = false;
+        }
+    }
+
+    fn flush_reliable_at(&mut self, now: Instant, out: &mut Vec<Vec<u8>>) {
         // Resends first, restamped with current acks.
         let rto = self.rto();
         let mut resend = Vec::new();
@@ -803,16 +857,6 @@ impl Transport {
                 self.rel_ece_pending = true;
                 self.mb_ece_pending = true;
             }
-        }
-
-        if out.len() > start {
-            self.ack_owed = false;
-        } else if self.ack_owed {
-            self.ack_owed = false;
-            let mut plain = vec![0u8; 8];
-            let hdr = self.header(false, false, self.mb_next, self.mb_encoded);
-            Self::stamp(&mut plain, hdr);
-            self.seal(&plain, out);
         }
     }
 
@@ -887,14 +931,20 @@ impl Transport {
             self.mb_encoded = true;
             self.mb_ece_pending = false;
         }
+        let whole = std::mem::take(&mut self.queued_mailbox_whole);
         let mut newest: BTreeMap<(u64, u64), Vec<u8>> = BTreeMap::new();
         for (ty, key, data) in self.queued_mailbox.drain(..) {
             newest.insert((key, ty), data);
         }
         self.mb_enc.begin_frame();
         for ((key, ty), data) in newest {
-            if !self.mb_enc.encode(ty, key, &data) {
+            let is_whole = whole.contains(&(key, ty));
+            let ok = if is_whole { self.mb_enc.encode_self_contained(ty, key, &data) } else { self.mb_enc.encode(ty, key, &data) };
+            if !ok {
                 // Past 256: with the next frame.
+                if is_whole {
+                    self.queued_mailbox_whole.insert((key, ty));
+                }
                 self.queued_mailbox.push((ty, key, data));
             }
         }
@@ -1051,25 +1101,56 @@ mod tests {
         assert_eq!(rx.stats.mb_late, 1);
     }
 
-    /// Native's resend times: twice the round trip, 60 ms at most, the same
-    /// for every try.
+    /// Reliable resend timeout adapts to RTT and arrival jitter within
+    /// `[RESEND_MIN, RESEND_MAX]` (40-500 ms) and resends after each RTO.
     #[test]
-    fn reliable_frames_are_resent_as_native_does() {
+    fn reliable_resends_follow_rtt_and_jitter_bounds() {
         let (mut tx, _) = pair();
-        for (rtt, wait) in [(2, 4), (10, 20), (25, 50), (30, 60), (100, 60), (300, 60)] {
+        for (rtt, wait) in [(0, 40), (2, 40), (10, 40), (40, 80), (140, 230), (400, 500)] {
             tx.srtt = Duration::from_millis(rtt);
             tx.rtt_samples.clear();
+            tx.mb_gaps.clear();
             assert_eq!(tx.rto(), Duration::from_millis(wait), "{rtt} ms");
         }
+        // Jitter adds headroom (e.g., Wi-Fi stalls) on top of 1.5x RTT + 20 ms.
+        tx.srtt = Duration::from_millis(40);
+        tx.mb_gaps = [10_000, 10_000, 10_000, 10_000, 10_000, 10_000, 10_000, 10_000, 10_000, 60_000].into_iter().collect();
+        assert_eq!(tx.rto(), Duration::from_millis(130));
+        tx.mb_gaps.clear();
+
+        let rto = tx.rto();
         tx.queue_reliable(0x55, &[1; 8]);
         tx.flush(&mut Vec::new());
         for n in 1..6 {
             tx.flush(&mut Vec::new());
             assert_eq!(tx.stats.resends, n - 1, "not before its time");
-            tx.retained[0].sent -= RESEND_MAX;
+            tx.retained[0].sent -= rto;
             tx.flush(&mut Vec::new());
-            assert_eq!(tx.stats.resends, n, "every 60 ms");
+            assert_eq!(tx.stats.resends, n, "each RTO");
         }
+    }
+
+    /// A reordered older packet whose `mailack` steps backwards is ignored
+    /// instead of moving `last_mailack` back or recording a stale RTT sample.
+    #[test]
+    fn reordered_mailack_does_not_step_backwards() {
+        let (mut tx, _) = pair();
+        let now = Instant::now();
+        for f in 0..4usize {
+            tx.mb_sent[f] = Some(now - Duration::from_millis(20));
+        }
+        tx.on_mailack(3);
+        assert_eq!(tx.last_mailack, 3);
+        assert_eq!(tx.rtt_samples.len(), 1);
+        // Reordered older packet carrying ack=1 is ignored.
+        tx.on_mailack(1);
+        assert_eq!(tx.last_mailack, 3);
+        assert_eq!(tx.rtt_samples.len(), 1);
+        assert!(tx.mb_sent[0].is_some());
+        // Next forward ack=4 advances normally.
+        tx.on_mailack(4);
+        assert_eq!(tx.last_mailack, 4);
+        assert_eq!(tx.rtt_samples.len(), 2);
     }
 
     /// Everything of one tick is one mailbox frame, however large, with only
@@ -1262,5 +1343,53 @@ mod tests {
         assert!(w.packets_per_s > 0.0 && w.mb_packets_per_s > 0.0);
         let w = tx.window();
         assert_eq!(w.relay_samples, 0, "the window starts over");
+    }
+
+    /// Immediate reliable flush sends reliable traffic without emitting or
+    /// advancing the mailbox channel.
+    #[test]
+    fn flush_reliable_leaves_mailbox_untouched() {
+        let (mut tx, mut rx) = pair();
+        tx.queue_mailbox(0x1234, 7, &[1; 16]);
+        tx.queue_reliable(0x55, &[9; 8]);
+        let mut out = Vec::new();
+        tx.flush_reliable(&mut out);
+        assert_eq!(out.len(), 1);
+        let got = rx.receive(&out[0]).unwrap();
+        assert_eq!(got.reliable.len(), 1);
+        assert!(got.mailbox.is_empty());
+        assert_eq!(tx.mb_next, 0, "mailbox frame counter did not move");
+        assert_eq!(tx.queued_mailbox.len(), 1, "mailbox record still waits for the server frame");
+    }
+
+    /// A self-contained mailbox update (`queue_mailbox_whole`) decodes
+    /// immediately even if the previous frame on that id was dropped.
+    #[test]
+    fn whole_mailbox_recovers_without_encoding_fail() {
+        use crate::engine::msg::ENABLE_COMPRESSION;
+        let (mut server, mut player) = pair();
+        let mut out = Vec::new();
+        server.queue_reliable(ENABLE_COMPRESSION, &[]);
+        server.flush(&mut out);
+        for p in out.drain(..) {
+            player.receive(&p);
+        }
+        let step = |server: &mut Transport, player: &mut Transport, b: u8, whole: bool, arrives: bool| -> Option<u8> {
+            let mut pkts = Vec::new();
+            if whole {
+                server.queue_mailbox_whole(0x1234, 7, &[b; 64]);
+            } else {
+                server.queue_mailbox(0x1234, 7, &[b; 64]);
+            }
+            server.flush(&mut pkts);
+            let got: Vec<u8> = pkts.iter().filter(|_| arrives).filter_map(|p| player.receive(p)).flat_map(|r| r.mailbox).map(|m| m.data[0]).collect();
+            got.first().copied()
+        };
+        assert_eq!(step(&mut server, &mut player, 1, false, true), Some(1));
+        assert_eq!(step(&mut server, &mut player, 2, false, false), None);
+        assert_eq!(step(&mut server, &mut player, 3, true, true), Some(3), "self-contained decodes despite lost frame 2");
+        assert_eq!(player.stats.undecoded, 0);
+        assert_eq!(step(&mut server, &mut player, 4, false, true), Some(4), "subsequent delta decodes cleanly");
+        assert_eq!(player.stats.undecoded, 0);
     }
 }

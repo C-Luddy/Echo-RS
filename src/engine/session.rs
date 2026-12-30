@@ -442,6 +442,9 @@ struct Peer {
     pose_prev: Option<Vec<u8>>,
     /// The stamp of the newest `PLAYER_STATE` passed on (their clock, µs).
     state_stamp: Option<u64>,
+    /// What their last pose had them doing ([`pose_act`]): a change goes out
+    /// self-contained (`relative = false`) so a lost frame cannot stall it.
+    act_out: Option<u128>,
     poses_logged: (u64, u64),
     /// Combat match totals.
     cstats: CombatStats,
@@ -550,6 +553,26 @@ const PROPS_HZ: u64 = 45;
 /// A `PLAYER_STATE` stamped this far (µs) behind the last is no late one: the
 /// player's clock started again.
 const STATE_CLOCK_RESTART_US: u64 = 2_000_000;
+
+/// Where a `PLAYER_STATE` has its 28 flags, then the player each hand holds
+/// on to (`[slot u16][generation u16]`, ff for none; EchoDecomp's
+/// `PlayerState`), and the flags that are an act: stunned (0), invulnerable
+/// (3), either hand attached (5, 6), grabbing (7), blocking with the head or
+/// a hand (12-14).
+const ACT_AT: usize = 260;
+const ACT_FLAGS: u128 = 0b0111_0000_1110_1001;
+const ACT_HOLDS: u128 = (u64::MAX as u128) << 28;
+
+/// What a pose has the player doing to others: blocking, stunned, hands on
+/// something or someone. When this changes, the pose goes out self-contained
+/// (`relative = false`) so a dropped packet cannot stall a raised block or stun.
+fn pose_act(d: &[u8]) -> Option<u128> {
+    if d.len() != 64 {
+        return None;
+    }
+    let bits = u128::from_le_bytes(d[ACT_AT / 8..ACT_AT / 8 + 16].try_into().expect("16")) >> (ACT_AT % 8);
+    Some(bits & (ACT_FLAGS | ACT_HOLDS))
+}
 
 /// Percent of a player's poses that repeat the one before, from `same`
 /// of `all`.
@@ -751,6 +774,7 @@ impl Peer {
             poses_same: 0,
             pose_prev: None,
             state_stamp: None,
+            act_out: None,
             poses_logged: (0, 0),
             cstats: CombatStats::default(),
             on_payload: false,
@@ -938,6 +962,47 @@ impl TouchEntry {
 // (the tube countdown, the doors) run on this clock.
 /// Echo ages kept per player for the ping estimate (native keeps 450).
 const ECHO_SAMPLES: usize = 450;
+/// Echo ages outside `1..=ECHO_AGE_MAX_US` (2 s / 240 frames at 120 Hz) are
+/// dropped so a startup zero or multi-second hitch cannot distort `deviation`
+/// or overflow `u64` in `ping_estimate`.
+const ECHO_AGE_MAX_US: u64 = 2_000_000;
+/// Smart `GoalieWait`: base distance (m) from the goal centre within which a
+/// defender can plausibly make a save (goal diamond corners 1.56 m + arm reach
+/// + lunge), plus their closing speed over the window.
+const GOALIE_REACH_BASE_M: f32 = 5.5;
+/// Extra safety margin (µs) added to a nearby defender's measured RTT + jitter
+/// when sizing `GoalieWait` (covers client frame wait and small spikes).
+const GOALIE_MARGIN_US: u32 = 30_000;
+/// After a grab takes the disc from another player (when goalie ping advantage
+/// is off), how long the previous holder's in-flight disc states are still
+/// checked against the goals ([`Takeover`]).
+const TAKEOVER_WINDOW: Duration = Duration::from_millis(200);
+/// Largest round trip counted for takeover ordering (bounds lag-comp rewind).
+const TAKEOVER_MAX_RTT_US: u32 = 400_000;
+
+/// A grant that took the disc from another player while goalie ping advantage
+/// is off: if the previous holder's late disc state was sent before the catch
+/// (`now - shooter_rtt/2 < touched_at`) and crossed the goal plane, the goal
+/// stands instead of rubber-banding back out into the goalie's hand.
+#[derive(Clone)]
+struct Takeover {
+    from: u32,
+    to: u32,
+    generation: u32,
+    touched_at: Instant,
+    until: Instant,
+    /// The previous holder's last disc position and tracker before the catch,
+    /// kept separate so the catcher's own incoming states cannot overwrite the
+    /// shooter's goal segment or shot credit.
+    last_disc: Option<(i32, i32, i32)>,
+    tracker: DiscTracker,
+}
+
+/// Whether disc owner count `a` is ahead of `b` on the 0..14 ring.
+fn resets_ahead(a: u32, b: u32) -> bool {
+    let diff = (a % DISC_COUNTS + DISC_COUNTS - b % DISC_COUNTS) % DISC_COUNTS;
+    (1..=DISC_COUNTS / 2).contains(&diff)
+}
 
 /// Public arena: a lead this large ends the match (the mercy rule); the
 /// host can change it (mp_arena_rules).
@@ -1179,6 +1244,9 @@ struct Arena {
     disc_slot: Option<u64>,
     /// A disc in the goal while the goalie may still have had it.
     goalie_wait: Option<GoalieWait>,
+    /// The last grab that took the disc from another player (when goalie ping
+    /// advantage is off), so late pre-grab goal states can still score.
+    takeover: Option<Takeover>,
     /// The state of the goal the last granted grab was made with, by the
     /// grabber's own game.
     grab_goal: u16,
@@ -1347,6 +1415,7 @@ impl Arena {
             disc_warps: 1,
             disc_slot: None,
             goalie_wait: None,
+            takeover: None,
             grab_goal: 0,
             granted: u32::MAX,
             holder_state: None,
@@ -2564,7 +2633,7 @@ const COMBAT_ASSIST_WINDOW: Duration = Duration::from_secs(10);
 /// Monday (native on 2026-11-16, a Monday: both that date).
 /// One player's arena match as a server profile update: `{"stats":{"arena":
 /// {name: {"op","val","cnt"}}}}`, the shape nakama's `ArenaStatistics` reads.
-fn arena_profile_delta(s: &Stats, blue: bool, result: std::cmp::Ordering) -> serde_json::Value {
+fn arena_profile_delta(s: &Stats, blue: bool, result: std::cmp::Ordering, xp: u64) -> serde_json::Value {
     use std::cmp::Ordering::*;
     let mut st = serde_json::Map::new();
     let mut put = |k: &str, op: &str, v: serde_json::Value| {
@@ -2593,7 +2662,28 @@ fn arena_profile_delta(s: &Stats, blue: bool, result: std::cmp::Ordering) -> ser
     };
     put(outcome, "add", serde_json::json!(1));
     put("GamesPlayed", "add", serde_json::json!(1));
+    if xp > 0 {
+        put("XP", "add", serde_json::json!(xp));
+    }
     serde_json::json!({ "stats": { "arena": st } })
+}
+
+/// The arena MVP's XP.
+const ARENA_MVP_XP: u64 = 100;
+
+/// XP for a public arena match (the game's own `player_rewards.json`): 1200
+/// for a win, 1000 for a loss or a draw, for a player there for most of it;
+/// + `award`: the MVP's or the tier reward's. Arena's own, for the arena level
+/// only: combat has `combat_xp`, and neither counts for the other.
+fn arena_xp(blue: bool, result: std::cmp::Ordering, stayed: bool, award: u64) -> u64 {
+    use std::cmp::Ordering::*;
+    let won = matches!((result, blue), (Greater, true) | (Less, false));
+    let base = match (stayed, won) {
+        (false, _) => 0,
+        (true, true) => 1200,
+        (true, false) => 1000,
+    };
+    base + award
 }
 
 fn profile_periods(unix: u64) -> (String, String) {
@@ -3636,29 +3726,41 @@ impl Session {
             let own = props::message_of(d, &own);
             self.props_of(from, set, SHARED_ENTRY + 1).observe(from, &own);
         }
-        self.relay_to(from, PHYSICS, key, &whole, Some(xmas));
+        self.relay_to(from, PHYSICS, key, &whole, Some(xmas), false);
         if !disc.is_empty() {
             let disc = props::message_of(d, &disc);
             self.props.observe(from, &disc);
-            self.relay_to(from, PHYSICS, key, &disc, Some(!xmas));
+            self.relay_to(from, PHYSICS, key, &disc, Some(!xmas), false);
         }
     }
 
     fn relay_mailbox(&mut self, from: SocketAddr, ty: u64, key: u64, data: &[u8]) {
+        self.relay_mailbox_mode(from, ty, key, data, false);
+    }
+
+    fn relay_mailbox_whole(&mut self, from: SocketAddr, ty: u64, key: u64, data: &[u8]) {
+        self.relay_mailbox_mode(from, ty, key, data, true);
+    }
+
+    fn relay_mailbox_mode(&mut self, from: SocketAddr, ty: u64, key: u64, data: &[u8], whole: bool) {
         let object = data.get(4..8).map_or(0, |b| u32::from_le_bytes(b.try_into().expect("4")));
         // The stock lobby's objects never reach a christmas player, nor theirs a stock one.
         let kind = (self.social && is_seasonal(ty, object)).then(|| self.in_xmas(from));
-        self.relay_to(from, ty, key, data, kind);
+        self.relay_to(from, ty, key, data, kind, whole);
     }
 
     /// Relay to the other players (`kind`: only those in the christmas
-    /// lobby, or only those who are not).
-    fn relay_to(&mut self, from: SocketAddr, ty: u64, key: u64, data: &[u8], kind: Option<bool>) {
+    /// lobby, or only those who are not; `whole`: encode against zero).
+    fn relay_to(&mut self, from: SocketAddr, ty: u64, key: u64, data: &[u8], kind: Option<bool>, whole: bool) {
         let body_state = is_body_state(ty);
         let sender = self.peers.get(&from).and_then(|p| p.slot);
         for (a, p) in self.peers.iter_mut() {
             if *a != from && p.stage == Stage::Joined && (!body_state || p.spawned()) && !p.hides(sender) && kind.is_none_or(|k| p.xmas == k) {
-                p.t.queue_relay(ty, key, data);
+                if whole {
+                    p.t.queue_relay_whole(ty, key, data);
+                } else {
+                    p.t.queue_relay(ty, key, data);
+                }
             }
         }
     }
@@ -4118,7 +4220,13 @@ impl Session {
             }
             return;
         }
-        self.relay_mailbox(from, ty, key, d);
+        let act_changed = ty == PLAYER_STATE
+            && pose_act(d).is_some_and(|act| self.peers.get_mut(&from).and_then(|p| p.act_out.replace(act)).is_some_and(|prev| prev != act));
+        if act_changed {
+            self.relay_mailbox_whole(from, ty, key, d);
+        } else {
+            self.relay_mailbox(from, ty, key, d);
+        }
     }
 
     /// Whether team-only voice is on for this match right now: public
@@ -4169,12 +4277,25 @@ impl Session {
             return;
         }
         // Taken, as native takes it, on the clock of the frame about to run
-        // (16,666 µs for a client on a LAN).
-        if echoed_us <= now {
-            if p.echo_ages.len() >= ECHO_SAMPLES {
-                p.echo_ages.pop_front();
+        // (16,666 µs for a client on a LAN). Using `self.frame_us + tick` when
+        // current prevents double-counting a tick if a packet arrives just
+        // after a wire boundary before `server_frame` runs; bounding to
+        // `1..=ECHO_AGE_MAX_US` prevents startup zeros or huge stalls from
+        // inflating `ping_estimate`'s deviation or overflowing `u64`.
+        let tick = wire_tick_us();
+        let next_us = if self.frame_us > 0 && now.saturating_sub(self.frame_us) <= tick {
+            self.frame_us + tick
+        } else {
+            now + tick
+        };
+        if echoed_us > 0 && echoed_us < next_us {
+            let age = next_us - echoed_us;
+            if age <= ECHO_AGE_MAX_US {
+                if p.echo_ages.len() >= ECHO_SAMPLES {
+                    p.echo_ages.pop_front();
+                }
+                p.echo_ages.push_back(age);
             }
-            p.echo_ages.push_back(now + wire_tick_us() - echoed_us);
         }
         if let Some(loss) = d.get(0x1c..0x20) {
             p.echo_loss.copy_from_slice(loss);
@@ -4867,6 +4988,46 @@ impl Session {
                     }
                 }
                 self.arena.grab_goal = acked;
+                // Diagnostic telemetry on interceptions/steals from another
+                // player: how old the grabber's view of the disc was and how
+                // far their closest hand was from the server's latest disc.
+                if e.owner != u32::MAX && e.owner != new_owner {
+                    let view_behind_ms = (e.sent > 0).then(|| e.sent.saturating_sub(stamp) / 1000);
+                    let rtt_ms = |a: Option<SocketAddr>| a.and_then(|a| self.peers.get(&a)).and_then(|p| p.rtt_us()).map(|u| (u + 500) / 1000);
+                    let prev_addr = self.slot_addr.get((e.owner & 0xffff) as usize).copied().flatten();
+                    let hand_dist_m = self.arena.disc_at.and_then(|disc| {
+                        let p = self.peers.get(&from)?;
+                        let (l, r) = hand_positions(p.tape_body.as_ref(), p.tape_pose.as_ref())?;
+                        let dm = disc.map(|v| v as f32 / 1000.0);
+                        let dist = |h: [f32; 3]| ((h[0] - dm[0]).powi(2) + (h[1] - dm[1]).powi(2) + (h[2] - dm[2]).powi(2)).sqrt();
+                        Some(dist(l).min(dist(r)))
+                    });
+                    if !e.held && (view_behind_ms.is_some_and(|ms| ms >= 150) || hand_dist_m.is_some_and(|d| d >= 1.5)) {
+                        info!(
+                            from_slot = e.owner & 0xffff,
+                            from_ping_ms = ?rtt_ms(prev_addr),
+                            to_slot = new_owner & 0xffff,
+                            to_ping_ms = ?rtt_ms(Some(from)),
+                            ?view_behind_ms,
+                            hand_dist_m = ?hand_dist_m.map(|d| (d * 100.0).round() / 100.0),
+                            "late thrown-disc interception"
+                        );
+                    } else {
+                        debug!(
+                            from_slot = e.owner & 0xffff,
+                            from_ping_ms = ?rtt_ms(prev_addr),
+                            to_slot = new_owner & 0xffff,
+                            to_ping_ms = ?rtt_ms(Some(from)),
+                            held = e.held,
+                            ?view_behind_ms,
+                            ?hand_dist_m,
+                            "disc taken from another player"
+                        );
+                    }
+                }
+                if !self.goalie_advantage_on() {
+                    self.note_takeover(from, new_owner, self.arena.disc_resets);
+                }
                 if self.arena.granted != new_owner {
                     self.arena.granted_at = Instant::now();
                     self.arena.let_go = None;
@@ -4966,14 +5127,150 @@ impl Session {
         }
     }
 
+    /// Whether goalie ping advantage is enabled for this arena match.
+    fn goalie_advantage_on(&self) -> bool {
+        if self.arena.private { self.arena.rules.goalie_ping_advantage() } else { self.arena.public().goalie_advantage }
+    }
+
+    /// How long (seconds) a goal into `goal_idx` should wait for a defender's
+    /// in-flight save before scoring.
+    ///
+    /// Returns 0 immediately when goalie ping advantage is off or when no
+    /// defending player is within reachable distance of the goal box; when a
+    /// defender *is* near the goal, bounds the wait to their measured RTT plus
+    /// jitter and safety margin (capped at `goalie_ping_window`) instead of
+    /// unconditionally holding every goal for 150 ms.
+    ///
+    /// A map's goal may be larger than the arena's: a save reaches that much
+    /// further. In a goal nobody defends, all but the thrower's team
+    /// (`shot_by`) can save.
+    fn goalie_wait_secs(&self, goal_idx: usize, shot_by: Option<u8>) -> f32 {
+        let max_ms = self.arena.public().goalie_window_ms;
+        if !self.goalie_advantage_on() || max_ms <= 0.0 {
+            return 0.0;
+        }
+        let goal = &self.arena.goals[goal_idx];
+        let defends = |team: u8| match goal.defended_by {
+            Some(defending) => team == defending,
+            None => matches!(team, TEAM_BLUE | TEAM_ORANGE) && Some(team) != shot_by,
+        };
+        let goal_center = goal.area.center;
+        let half = |area: &goal::GoalBox| area.half.into_iter().fold(0.0, f32::max);
+        let reach = GOALIE_REACH_BASE_M + (half(&goal.area) - half(&goal::BLUE_GOAL)).max(0.0);
+        let max_s = max_ms * 0.001;
+        let mut wait_ms: Option<f32> = None;
+        for p in self.peers.values().filter(|p| p.stage == Stage::Joined && defends(p.team)) {
+            let reachable = match p.tape_body.as_deref().and_then(super::replay::decode_body) {
+                Some(b) => {
+                    let dx = [goal_center[0] - b.pos[0], goal_center[1] - b.pos[1], goal_center[2] - b.pos[2]];
+                    let dist = (dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2]).sqrt();
+                    let toward = if dist > 1e-4 {
+                        ((b.vel[0] * dx[0] + b.vel[1] * dx[1] + b.vel[2] * dx[2]) / dist).max(0.0)
+                    } else {
+                        0.0
+                    };
+                    dist <= reach + toward * max_s
+                }
+                // Defender has not reported a body pose yet: err on keeping the window.
+                None => true,
+            };
+            if !reachable {
+                continue;
+            }
+            let needed = match p.t.raw_rtt_us() {
+                Some(rtt) => ((rtt.saturating_add(p.t.jitter_us()).saturating_add(GOALIE_MARGIN_US)) as f32 / 1000.0).min(max_ms),
+                None => max_ms,
+            };
+            wait_ms = Some(wait_ms.map_or(needed, |cur| cur.max(needed)));
+        }
+        wait_ms.unwrap_or(0.0) * 0.001
+    }
+
+    /// Record a grab that took the disc from another player while goalie ping
+    /// advantage is off, so the previous holder's in-flight disc states that
+    /// crossed the goal plane *before* the catch still score.
+    fn note_takeover(&mut self, from: SocketAddr, to: u32, generation: u32) {
+        let prev = self.arena.granted;
+        self.arena.takeover = None;
+        if prev == u32::MAX
+            || prev == to
+            || self.arena.phase != Phase::Playing
+            || self.arena.frozen.is_some()
+            || self.arena.server_disc
+            || !self.handle_present(prev)
+        {
+            return;
+        }
+        let Some(rtt) = self.peers.get(&from).and_then(|p| p.rtt_us()) else { return };
+        let now = Instant::now();
+        let half = Duration::from_micros(u64::from(rtt.min(TAKEOVER_MAX_RTT_US) / 2));
+        self.arena.takeover = Some(Takeover {
+            from: prev,
+            to,
+            generation,
+            touched_at: now.checked_sub(half).unwrap_or(now),
+            until: now + TAKEOVER_WINDOW,
+            last_disc: self.arena.last_disc,
+            tracker: self.arena.tracker.clone(),
+        });
+    }
+
+    /// A late disc state from the player the disc was just taken from (when
+    /// goalie ping advantage is off): if it was sent strictly before the catch
+    /// on the server's clock, test it against the goals (without relaying it).
+    fn replay_before_takeover(&mut self, from: SocketAddr, handle: u32, d: &[u8]) {
+        let Some(mut t) = self.arena.takeover.take() else { return };
+        let now = Instant::now();
+        if now > t.until || self.arena.phase != Phase::Playing || !self.arena.goals_armed || self.arena.frozen.is_some() || self.arena.server_disc || t.to != self.arena.granted {
+            return;
+        }
+        if t.from != handle {
+            self.arena.takeover = Some(t);
+            return;
+        }
+        let Some(rtt) = self.peers.get(&from).and_then(|p| p.rtt_us()) else {
+            return;
+        };
+        let half = Duration::from_micros(u64::from(rtt.min(TAKEOVER_MAX_RTT_US) / 2));
+        if now.checked_sub(half).unwrap_or(now) >= t.touched_at {
+            return;
+        }
+        let catcher = std::mem::replace(&mut self.arena.granted, handle);
+        let cur_last = std::mem::replace(&mut self.arena.last_disc, t.last_disc);
+        let cur_tracker = std::mem::replace(&mut self.arena.tracker, t.tracker);
+        let cur_holder = self.arena.holder_state.replace(d.to_vec());
+        let cur_at = self.arena.disc_at;
+        let cur_held = self.arena.disc_held;
+        let cur_owner = self.arena.disc_owner;
+        self.observe_disc(from, d);
+        if self.arena.frozen.is_some() {
+            // Goal stood: ensure the goal pin's owner count is ahead of the
+            // catcher's grant so the catcher snaps cleanly to the goal instead
+            // of keeping their local grabbed copy.
+            self.arena.granted = u32::MAX;
+            if !resets_ahead(self.arena.disc_resets, t.generation) {
+                self.arena.disc_resets = (t.generation + 1) % DISC_COUNTS;
+            }
+            debug!(scorer = handle & 0xffff, catcher = t.to & 0xffff, resets = self.arena.disc_resets, "takeover: disc entered goal before catch; goal stands");
+        } else {
+            t.last_disc = std::mem::replace(&mut self.arena.last_disc, cur_last);
+            t.tracker = std::mem::replace(&mut self.arena.tracker, cur_tracker);
+            self.arena.holder_state = cur_holder;
+            self.arena.disc_at = cur_at;
+            self.arena.disc_held = cur_held;
+            self.arena.disc_owner = cur_owner;
+            self.arena.granted = catcher;
+            self.arena.takeover = Some(t);
+        }
+    }
+
     /// The disc went into a goal. With the goalie's ping advantage (private:
     /// the RULES screen's; public: the host's `goalie_ping_advantage_public`)
-    /// the goal waits `goalie_ping_window` for a grab the goalie made before
-    /// it went in; else it is scored at once.
+    /// the goal waits up to `goalie_ping_window` (sized to nearby defenders)
+    /// for a grab the goalie made before it went in; else it is scored at once.
     fn disc_enters_goal(&mut self, goal_idx: usize, hit: [i32; 3], owner: u16, team: Option<u8>) {
-        let on = if self.arena.private { self.arena.rules.goalie_ping_advantage() } else { self.arena.public().goalie_advantage };
-        let left = self.arena.public().goalie_window_ms * 0.001;
-        if !on || left <= 0.0 {
+        let left = self.goalie_wait_secs(goal_idx, team);
+        if left <= 0.0 {
             self.score_goal(goal_idx, hit, owner, team, true);
             return;
         }
@@ -5037,6 +5334,9 @@ impl Session {
         let Some(p) = self.peers.get(&from) else { return };
         let handle = (u32::from(p.generation.unwrap_or(0)) << 16) | p.slot.unwrap_or(usize::MAX) as u32;
         if handle != self.arena.granted || p.slot != Some(usize::from(owner)) {
+            if p.slot == Some(usize::from(owner)) && !self.goalie_advantage_on() && self.arena.takeover.is_some() {
+                self.replay_before_takeover(from, handle, d);
+            }
             return;
         }
         self.check_disc(from, d);
@@ -5053,23 +5353,28 @@ impl Session {
         for e in self.disc_touches() {
             e.saw(sent, held, at.map(|v| v as f32 / 1000.0), now_us);
         }
-        // As native: with the next server frame, once.
-        match &mut self.disc_judged {
-            Some(count) => *count = Some(self.arena.disc_resets as u8),
-            None => self.relay_mailbox(from, PHYSICS, key, &f),
-        }
-        if held {
-            self.note_held_disc(from, key, &f);
-            self.arena.flight_fill = None;
-        } else {
-            self.arena.disc_fill = None;
-            self.note_flight(from, key, &f);
-        }
         if self.tape.is_some() {
             self.tape_disc = Some(f.clone());
         }
-        self.arena.holder_state = Some(f);
+        self.arena.holder_state = Some(f.clone());
         self.observe_disc(from, d);
+        // If this state scored immediately, the server now owns and pins the
+        // disc: don't also relay the shooter's raw overshoot copy. Otherwise
+        // relay self-contained (`relative = false`) so a lost packet never
+        // stalls the disc for a full RTT waiting on `ENCODING_FAIL`.
+        if !self.arena.server_disc && self.arena.frozen.is_none() {
+            match &mut self.disc_judged {
+                Some(count) => *count = Some(self.arena.disc_resets as u8),
+                None => self.relay_mailbox_whole(from, PHYSICS, key, &f),
+            }
+            if held {
+                self.note_held_disc(from, key, &f);
+                self.arena.flight_fill = None;
+            } else {
+                self.arena.disc_fill = None;
+                self.note_flight(from, key, &f);
+            }
+        }
     }
 
     fn player_handle(&self, slot: u16) -> Option<u32> {
@@ -5291,10 +5596,13 @@ impl Session {
                 });
             }
         }
-        self.arena.goal_flight = if self.arena.holder_state.is_some() { (frame_hz() / 60).max(1) as u32 } else { 0 };
+        self.arena.goal_flight = u32::from(self.arena.holder_state.is_some());
         if self.arena.goal_flight == 0 {
             self.arena.warp_disc();
         }
+        // Clear the 45 Hz throttle so the post-goal flying state (and then the
+        // pinned disc on the following frame) goes out without a 22 ms wait.
+        self.arena.disc_slot = None;
         self.arena.disc_live = false;
         self.arena.last_disc = None;
         self.arena.tracker.reset();
@@ -5302,7 +5610,31 @@ impl Session {
         if self.script_points {
             self.tell_scripts_of_goal(blue_scored);
         } else {
-            self.arena.goal(self.arena.tick, blue_scored, g.points);
+            let goal_tick = self.arena.tick;
+            self.arena.goal(goal_tick, blue_scored, g.points);
+            // Emit the immediate `goal_tick` reliable goal events (`EV_GOAL_A`,
+            // `EV_GOAL_B`, `EV_GAME_SCORE`) right alongside `POST_SCORE` so they
+            // flush immediately instead of waiting for the next `arena_rules` tick.
+            let mut now_events = Vec::new();
+            self.arena.schedule.retain(|&(at, act)| {
+                if at <= goal_tick && let Act::Event(sym, module, filter) = act {
+                    now_events.push((sym, module, filter));
+                    false
+                } else {
+                    true
+                }
+            });
+            let handles = self.handles;
+            let joined = self.joined();
+            for (sym, module, filter) in now_events {
+                self.tell_of_rules(sym, handles.for_module(module), module);
+                let ev = component_event(sym, module, handles.for_module(module), filter);
+                for a in &joined {
+                    if let Some(p) = self.peers.get_mut(a) {
+                        p.t.queue_reliable(COMPONENT_EVENT, &ev);
+                    }
+                }
+            }
             self.decide_by_score();
         }
         info!(blue = self.arena.blue, orange = self.arena.red, points = g.points, scorer = owner, assister = ?g.assister, speed = g.speed, distance = g.distance, "goal");
@@ -5843,6 +6175,17 @@ impl Session {
         }
     }
 
+    /// Emit due reliable resends and queued reliable messages immediately
+    /// between server frames (grabs, stuns, goals), without touching the
+    /// mailbox channel.
+    pub fn flush_reliable(&mut self) {
+        let mut pkts = Vec::new();
+        for (a, p) in self.peers.iter_mut() {
+            p.t.flush_reliable(&mut pkts);
+            self.udp_out.extend(pkts.drain(..).map(|d| (*a, d)));
+        }
+    }
+
     /// The tick drive's service pass (every 10 ms): the state checks and the
     /// timed work.
     pub fn service(&mut self) {
@@ -5898,7 +6241,7 @@ impl Session {
     /// map switch and the replication wait after it, loadout saves, the
     /// spectators-only grace and a finished match's end.
     pub fn next_deadline(&self, now: Instant) -> Option<Instant> {
-        let peers = self.peers.values().flat_map(|p| [p.loadout_save_at, p.next_resave_at()]).flatten().min();
+        let peers = self.peers.values().flat_map(|p| [p.t.next_resend_at(), p.loadout_save_at, p.next_resave_at()]).flatten().min();
         let times = [
             peers,
             self.gear.next_due(now),
@@ -5932,6 +6275,7 @@ impl Session {
                 self.reliable_to(*a, o.ty, &o.body);
             }
         }
+        self.flush_reliable();
     }
 
     /// EchoCombat's post-match map buttons (VeilNet `C` WANT_MAP | `k`, map
@@ -7036,8 +7380,9 @@ impl Session {
         self.disc_frame(frozen);
     }
 
-    /// Possession: frames the disc is in someone's hand (not in flight).
+    /// Possession: frames the disc is in someone's hand (not in flight). And everyone's time in play.
     fn count_possession(&mut self, frames: u32) {
+        let dt = frames as f32 / frame_hz() as f32;
         let holding = self.arena.tracker.holding().filter(|_| self.arena.phase == Phase::Playing);
         for p in self.peers.values_mut() {
             if holding.is_some_and(|h| p.slot == Some(usize::from(h))) {
@@ -7045,6 +7390,9 @@ impl Session {
                 p.extra.holding(frames);
             } else {
                 p.extra.possession_run = 0;
+            }
+            if self.arena.phase == Phase::Playing && matches!(p.team, TEAM_BLUE | TEAM_ORANGE) {
+                p.extra.played += dt;
             }
         }
     }
@@ -7163,12 +7511,25 @@ impl Session {
             }
             // Native sends its own objects 45 times a second.
             let slot = self.arena.disc_us * PROPS_HZ / 1_000_000;
-            if self.arena.disc_slot.replace(slot) != Some(slot) && !self.loose_carries(&d) {
-                let key = key_world_physics(wf, 0x10);
-                for a in &joined {
-                    if let Some(p) = self.peers.get_mut(a) {
-                        p.t.queue_mailbox(PHYSICS, key, &d);
+            let sent = self.arena.disc_slot.replace(slot);
+            if sent != Some(slot) {
+                if self.loose_carries(&d) {
+                    if sent.is_none() {
+                        // It cannot wait: neither does the message it is in.
+                        self.props_slot = None;
                     }
+                } else {
+                    let key = key_world_physics(wf, 0x10);
+                    for a in &joined {
+                        if let Some(p) = self.peers.get_mut(a) {
+                            p.t.queue_mailbox_whole(PHYSICS, key, &d);
+                        }
+                    }
+                }
+                if warp_after {
+                    // Emit the newly warped pinned disc on the very next frame
+                    // instead of waiting up to 22 ms for the next 45 Hz slot.
+                    self.arena.disc_slot = None;
                 }
             }
             if self.tape.is_some() {
@@ -7769,8 +8130,8 @@ impl Session {
             self.send_combat_stats();
             self.send_combat_awards();
         } else {
-            self.send_top_awards();
-            self.send_arena_profile_updates();
+            let award_xp = self.send_top_awards();
+            self.send_arena_profile_updates(&award_xp);
         }
     }
 
@@ -7788,8 +8149,9 @@ impl Session {
     /// silver, then bronze, in eliminations, objective eliminations and
     /// objective time: the best player without one yet), and each player's
     /// profile change (`SNSRefreshProfileFromServer`: their stats and XP),
-    /// which the backend also keeps.
+    /// which the backend also keeps. XP and tier rewards: `gives_xp`.
     fn send_combat_awards(&mut self) {
+        let gives_xp = self.gives_xp();
         let (winner, capture) = match &self.combat {
             Some(c) => {
                 let winner = match c.winner {
@@ -7835,7 +8197,8 @@ impl Session {
         let defs = &super::awards::COMBAT;
         let values: Vec<Vec<f32>> = players.iter().map(|p| defs.iter().map(|d| p.s.award_value(d.1)).collect()).collect();
         let chosen = super::awards::choose(defs, &values);
-        let mvp = chosen.first().map(|&(i, ..)| players[i].slot);
+        // Nobody with a point: no MVP (native).
+        let mvp = chosen.first().filter(|c| c.2 > 0).map(|&(i, ..)| players[i].slot);
         let picks: Vec<AwardPick> = chosen
             .iter()
             .map(|&(i, k, value)| {
@@ -7861,12 +8224,12 @@ impl Session {
         ];
         let mut tier_xp: HashMap<usize, u64> = HashMap::new();
         let mut rewards = Vec::new();
-        for (tier, xp) in [(TIER_GOLD, 150u64), (TIER_SILVER, 100), (TIER_BRONZE, 50)] {
+        for (tier, xp) in [(TIER_GOLD, 150u64), (TIER_SILVER, 100), (TIER_BRONZE, 50)].into_iter().filter(|_| gives_xp) {
             for (name, get) in &tier_stats {
                 let best = players
                     .iter()
-                    // One reward a player: not the MVP, not twice.
-                    .filter(|p| mvp != Some(p.slot) && !tier_xp.contains_key(&p.slot) && get(&p.s) > 0.0)
+                    // One a player, the MVP too (native Dyson: 1450 XP).
+                    .filter(|p| !tier_xp.contains_key(&p.slot) && get(&p.s) > 0.0)
                     .max_by(|a, b| get(&a.s).total_cmp(&get(&b.s)).then(b.slot.cmp(&a.slot)));
                 let Some(p) = best else { continue };
                 let mut b = [0u8; 32];
@@ -7891,7 +8254,7 @@ impl Session {
             let stayed = longest > 0.0 && p.s.played >= 0.5 * longest;
             let is_mvp = mvp == Some(p.slot);
             let w = won(p);
-            let xp = super::stats::combat_xp(w, stayed, is_mvp, tier_xp.get(&p.slot).copied().unwrap_or(0));
+            let xp = if !gives_xp { 0 } else { super::stats::combat_xp(w, stayed, is_mvp, tier_xp.get(&p.slot).copied().unwrap_or(0)) };
             let mut st = serde_json::Map::new();
             let mut add = |k: &str, v: serde_json::Value| {
                 st.insert(k.to_string(), serde_json::json!({"op": "add", "val": v, "cnt": 1}));
@@ -8008,16 +8371,22 @@ impl Session {
     /// its statistics boards, as it does a combat match's). Native's game
     /// server reports arena stats in post-match remote logs over a login
     /// session of its own, which this server does not have.
-    fn send_arena_profile_updates(&mut self) {
+    /// `award_xp`: the MVP's and the tier rewards' XP by slot. Which matches
+    /// give XP: `gives_xp`.
+    fn send_arena_profile_updates(&mut self, award_xp: &HashMap<usize, u64>) {
         if !self.counts_for_accounts() {
             return;
         }
-        let a = &self.arena;
+        let (a, gives_xp) = (&self.arena, self.gives_xp());
+        let longest = self.peers.values().map(|p| p.extra.played).fold(0.0f32, f32::max);
         let result = if a.private && a.blue_rounds != a.red_rounds { a.blue_rounds.cmp(&a.red_rounds) } else { a.blue.cmp(&a.red) };
         let mut out = Vec::new();
         for p in self.peers.values().filter(|p| p.stage == Stage::Joined && matches!(p.team, TEAM_BLUE | TEAM_ORANGE)) {
             let Some([platform, account]) = p.xpid else { continue };
-            let delta = arena_profile_delta(&p.stats, p.team == TEAM_BLUE, result);
+            let stayed = longest > 0.0 && p.extra.played >= 0.5 * longest;
+            let award = p.slot.and_then(|slot| award_xp.get(&slot)).copied().unwrap_or(0);
+            let xp = if !gives_xp { 0 } else { arena_xp(p.team == TEAM_BLUE, result, stayed, award) };
+            let delta = arena_profile_delta(&p.stats, p.team == TEAM_BLUE, result, xp);
             out.push(env(Em::UserServerProfileUpdateRequest(pb::SnsUserServerProfileUpdateRequestMessage {
                 user_id: Some(pb::XPlatformId { id: crate::sns::XpId { platform, account }.token() }),
                 payload: serde_json::json!({
@@ -8037,7 +8406,8 @@ impl Session {
     /// (u64), handles (u32), teams (u16), names (32 bytes), and a u16 each.
     /// Native sends four (MVP and three stat awards); ours sent only the MVP
     /// and the end-of-match board showed only that. Then the tier rewards.
-    fn send_top_awards(&mut self) {
+    /// Returns the XP of these awards, by slot.
+    fn send_top_awards(&mut self) -> HashMap<usize, u64> {
         let hz = frame_hz() as f32;
         let players: Vec<(usize, u32, u16, Vec<u8>, Stats, super::stats::ArenaExtra)> = self
             .peers
@@ -8069,8 +8439,12 @@ impl Session {
                 AwardPick { id, stat, value, slot: p.0, handle: p.1, team: p.2, name: p.3.clone() }
             })
             .collect();
+        let mut award_xp = HashMap::new();
         if picks.is_empty() {
-            return;
+            return award_xp;
+        }
+        if picks[0].value > 0 {
+            award_xp.insert(picks[0].slot, ARENA_MVP_XP);
         }
         let m = top_awards_msg(&picks);
         let names: Vec<&str> = chosen.iter().map(|&(_, k, _)| k.map_or("mvp", |k| defs[k].0)).collect();
@@ -8079,14 +8453,16 @@ impl Session {
             self.reliable_to(a, TOP_AWARDS, &m);
         }
         // Tier rewards: gold, silver, bronze (150/100/50 XP) in Goals,
-        // Assists and Saves, golds first. One reward a player: nobody who
-        // already has a top award, and nobody twice.
+        // Assists and Saves, golds first: each to the best player who has none
+        // yet (the first on a tie), top award or not: native sent six in a
+        // match with four top awards.
         let mut tiers = Vec::new();
-        let mut given: Vec<usize> = picks.iter().map(|p| p.slot).collect();
+        let mut given: Vec<usize> = Vec::new();
         self.keep_awards(picks);
-        for (tier, xp) in [(TIER_GOLD, 150u64), (TIER_SILVER, 100), (TIER_BRONZE, 50)] {
+        let gives_xp = self.gives_xp();
+        for (tier, xp) in [(TIER_GOLD, 150u64), (TIER_SILVER, 100), (TIER_BRONZE, 50)].into_iter().filter(|_| gives_xp) {
             for s in [Stat::Goals, Stat::Assists, Stat::Saves] {
-                let best = players.iter().filter(|p| p.4.get(s) > 0 && !given.contains(&p.0)).max_by_key(|p| (p.4.get(s), p.4.get(Stat::Points)));
+                let best = players.iter().filter(|p| p.4.get(s) > 0 && !given.contains(&p.0)).max_by_key(|p| (p.4.get(s), std::cmp::Reverse(p.0)));
                 let Some(p) = best else { continue };
                 let mut b = [0u8; 32];
                 b[0..8].copy_from_slice(&TEAM_STATS[s as usize].to_le_bytes());
@@ -8094,6 +8470,7 @@ impl Session {
                 b[16..24].copy_from_slice(&(p.0 as u64).to_le_bytes());
                 b[24..32].copy_from_slice(&xp.to_le_bytes());
                 given.push(p.0);
+                *award_xp.entry(p.0).or_default() += xp;
                 tiers.push((p.0, b));
             }
         }
@@ -8102,6 +8479,7 @@ impl Session {
                 self.reliable_to(a, TIER_REWARD, &b);
             }
         }
+        award_xp
     }
 
     // ── Replicated variables ───────────────────────────────────────────────
@@ -9119,13 +9497,20 @@ impl Session {
         !self.lobby && self.combat.as_ref().map_or(!self.arena.private, |c| !c.is_private())
     }
 
+    /// Only public arena and public combat give XP, and gold, silver and bronze
+    /// with it (native, `player_rewards.json`): no private match, no tournament,
+    /// and no match that doesn't count for the players' accounts.
+    fn gives_xp(&self) -> bool {
+        self.counts_for_accounts() && [crate::sns::symbol("echo_arena"), crate::sns::symbol("echo_combat")].contains(&self.info.mode)
+    }
+
     /// A backend that does not know `keeps_dropped` gives the seat of a player
     /// it lost to someone else after a while, though they play on: that made
     /// a 5v4. In a full public match the one it lost goes then, from the
     /// newcomer's team if there is one.
     fn free_refilled_seat(&mut self, newcomer: SocketAddr) {
         let (b, o) = self.team_counts();
-        if !self.public_match() || max_per_team() > 5 || b + o < 8 {
+        if !self.public_match() || max_per_team() > 5 || b + o < 2 * self.team_max() {
             return;
         }
         let Some(want) = self.peers.get(&newcomer).map(|p| p.requested_team) else { return };
@@ -9416,6 +9801,126 @@ mod server_mute_tests {
         assert_eq!(now(&s), (150.0, Some(9), 150.0));
         s.private_reset(false);
         assert_eq!(now(&s), (150.0, Some(6), 150.0));
+    }
+
+    /// The XP a finished match's updates to the backend hold, by player.
+    /// Arena XP is for the arena level only and combat XP for the combat level
+    /// only: an update has nothing at all for the other one.
+    fn xp_kept(s: &Session, group: &str, other: &str) -> Vec<Option<u64>> {
+        let mut kept: Vec<_> = s
+            .fleet_out
+            .iter()
+            .filter_map(|e| match &e.message {
+                Some(Em::UserServerProfileUpdateRequest(m)) => {
+                    let v: serde_json::Value = serde_json::from_str(&m.payload).unwrap();
+                    let stats = &v["update"]["stats"];
+                    assert!(stats[group].is_object() && stats.get(other).is_none(), "{stats}");
+                    Some((m.user_id.as_ref().unwrap().id.clone(), stats[group]["XP"]["val"].as_u64()))
+                }
+                _ => None,
+            })
+            .collect();
+        kept.sort();
+        kept.into_iter().map(|k| k.1).collect()
+    }
+
+    /// The tier rewards (gold, silver, bronze) that went to these players' games.
+    fn tier_rewards(s: &Session, a: &[SocketAddr]) -> Vec<usize> {
+        a.iter().map(|x| s.peers[x].t.queued_reliable.iter().filter(|m| m.0 == TIER_REWARD).count()).collect()
+    }
+
+    /// An arena match in this mode is over, with these goals and points of
+    /// each player (three blue, two orange; the last one came late): the XP
+    /// in their updates, and how many tier rewards they got.
+    fn arena_over(mode: &str, players: [(u32, u32); 5]) -> (Vec<Option<u64>>, Vec<usize>) {
+        let (mut s, a) = arena_with(&[(0, TEAM_BLUE), (1, TEAM_BLUE), (2, TEAM_BLUE), (3, TEAM_ORANGE), (4, TEAM_ORANGE)]);
+        s.info.mode = crate::sns::symbol(mode);
+        s.arena.private = s.info.mode == MODE_ARENA_PRIVATE;
+        let goals = |of: &[(u32, u32)]| of.iter().map(|p| p.0).sum::<u32>();
+        (s.arena.blue, s.arena.red, s.arena.phase) = (goals(&players[..3]), goals(&players[3..]), Phase::Over);
+        for (x, ((goals, points), played)) in a.iter().zip(players.into_iter().zip([300.0, 290.0, 300.0, 300.0, 100.0])) {
+            let p = s.peers.get_mut(x).unwrap();
+            p.stats.add(Stat::Goals, goals);
+            p.stats.add(Stat::Points, points);
+            p.extra.played = played;
+        }
+        s.arena.awards_due = true;
+        s.arena_rules();
+        assert!(a.iter().all(|x| s.peers[x].t.queued_reliable.iter().all(|m| m.0 != REFRESH_PROFILE)));
+        (xp_kept(&s, "arena", "combat"), tier_rewards(&s, &a))
+    }
+
+    /// Each player's update carries their arena XP: the winners' and losers',
+    /// with the MVP's and the gold, silver and bronze on top (one a player,
+    /// the MVP too), none for who came in the second half. None of it is for
+    /// combat, and no player's game is told of any.
+    #[test]
+    fn an_arena_match_s_end_sends_everyones_arena_xp() {
+        let played = [(5, 10), (3, 6), (1, 2), (0, 0), (0, 0)];
+        assert_eq!(arena_over("echo_arena", played), (vec![Some(1450), Some(1300), Some(1250), Some(1000), None], vec![1, 1, 1, 0, 0]));
+        for mode in ["echo_arena_private", "echo_arena_tournament"] {
+            assert_eq!(arena_over(mode, played), (vec![None; 5], vec![0; 5]), "{mode}");
+        }
+        // As many goals: the first one's gold, whoever has more points.
+        let tie = [(2, 4), (2, 6), (0, 0), (0, 0), (0, 0)];
+        assert_eq!(arena_over("echo_arena", tie), (vec![Some(1450), Some(1300), Some(1200), Some(1000), None], vec![1, 1, 0, 0, 0]));
+        // Nobody did anything: a draw, and no MVP.
+        assert_eq!(arena_over("echo_arena", [(0, 0); 5]), (vec![Some(1000), Some(1000), Some(1000), Some(1000), None], vec![0; 5]));
+    }
+
+    /// The same for combat, where the players' games are told as well. None of
+    /// it is for arena.
+    #[test]
+    fn a_combat_match_s_end_sends_everyones_combat_xp() {
+        let over = |mode: &str, won: u32| {
+            let mode = crate::sns::symbol(mode);
+            let mut s = Session::new(SessionInfo { lobby: Uuid::nil(), mode, level: super::super::combat::LEVEL_DYSON }, 1);
+            let mut a = Vec::new();
+            // The MVP with a gold, a silver, a loser, who came in the second half.
+            for (slot, team, eliminations, played) in [(0, TEAM_BLUE, 9 * won, 300.0), (1, TEAM_BLUE, 2 * won, 290.0), (2, TEAM_ORANGE, 0, 300.0), (3, TEAM_ORANGE, 0, 100.0)] {
+                let addr: SocketAddr = format!("10.0.1.{}:1", slot + 1).parse().unwrap();
+                let mut p = joined_peer(Uuid::from_u128(100 + slot as u128));
+                (p.team, p.slot, p.xpid) = (team, Some(slot), Some([1, 100 + slot as u64]));
+                (p.cstats.eliminations, p.cstats.kills, p.cstats.played) = (eliminations, eliminations, played);
+                s.slot_addr[slot] = Some(addr);
+                s.peers.insert(addr, p);
+                a.push(addr);
+            }
+            s.combat.as_mut().unwrap().winner = Some(super::super::combat::Winner::Blue);
+            s.combat_outs(vec![super::super::combat::Out::Awards]);
+            let told = a.iter().map(|x| {
+                let b = s.peers[x].t.queued_reliable.iter().find(|m| m.0 == REFRESH_PROFILE).map(|m| m.1.to_vec()).unwrap();
+                let v: serde_json::Value = serde_json::from_slice(&b[16..b.len() - 1]).unwrap();
+                assert!(v["stats"].get("arena").is_none(), "{v}");
+                v["stats"]["combat"]["XP"]["val"].as_u64()
+            });
+            (xp_kept(&s, "combat", "arena"), told.collect::<Vec<_>>(), tier_rewards(&s, &a))
+        };
+        let all = vec![Some(1450), Some(1300), Some(1000), None];
+        assert_eq!(over("echo_combat", 1), (all.clone(), all, vec![1, 1, 0, 0]));
+        for mode in ["echo_combat_private", "echo_combat_tournament"] {
+            assert_eq!(over(mode, 1), (vec![None; 4], vec![None; 4], vec![0; 4]), "{mode}");
+        }
+        // Nobody did anything: no MVP.
+        let none = vec![Some(1200), Some(1200), Some(1000), None];
+        assert_eq!(over("echo_combat", 0), (none.clone(), none, vec![0; 4]));
+    }
+
+    /// The time that decides who gets the XP: play only, on a team only.
+    #[test]
+    fn an_arena_player_s_time_counts_while_play_is_on() {
+        let (mut s, a) = arena_with(&[(0, TEAM_BLUE), (1, TEAM_ORANGE), (2, TEAM_SPECTATOR)]);
+        let mut run = |phase: Phase| {
+            for _ in 0..frame_hz() {
+                s.arena.phase = phase;
+                s.arena_rules();
+            }
+            a.iter().map(|x| s.peers[x].extra.played.round() as u32).collect::<Vec<_>>()
+        };
+        assert_eq!(run(Phase::Goal), [0, 0, 0], "a goal's celebration");
+        assert_eq!(run(Phase::Playing), [1, 1, 0]);
+        assert_eq!(run(Phase::Playing), [2, 2, 0]);
+        assert_eq!(run(Phase::Over), [2, 2, 0]);
     }
 
     /// Public matches: a joiner keeps the matchmaker's team, even the
@@ -11064,7 +11569,8 @@ mod server_mute_tests {
 
     /// A player the backend lost plays on. Someone sent for their seat in a
     /// full public match takes it, so there is no 5v4; until then, once the
-    /// backend has them back, and in a private match, nobody goes.
+    /// backend has them back, and in a private match, nobody goes. Public
+    /// combat is full with ten.
     #[test]
     fn a_lost_players_refilled_seat_makes_no_five_v_four() {
         let eight: Vec<(u8, u8)> = (0..8).map(|i| (i, if i < 4 { TEAM_BLUE } else { TEAM_ORANGE })).collect();
@@ -11074,9 +11580,9 @@ mod server_mute_tests {
             let eid = Uuid::from_u128(900);
             let mut p = joined_peer(eid);
             p.stage = Stage::AwaitingAccept;
-            p.slot = Some(8);
+            p.slot = Some(10);
             p.requested_team = Some(team);
-            s.slot_addr[8] = Some(addr);
+            s.slot_addr[10] = Some(addr);
             s.peers.insert(addr, p);
             s.on_accept(&[eid.to_string()], true, 0);
         };
@@ -11115,11 +11621,23 @@ mod server_mute_tests {
         lose(&mut s, a[1]);
         newcomer(&mut s, TEAM_BLUE);
         assert!(s.peers.contains_key(&a[1]), "there was a free seat");
-        let (mut s, a) = arena_with(&eight);
+        let ten: Vec<(u8, u8)> = (0..10).map(|i| (i, if i % 2 == 0 { TEAM_BLUE } else { TEAM_ORANGE })).collect();
+        let (mut s, a) = arena_with(&ten);
         s.arena.private = true;
         lose(&mut s, a[1]);
         newcomer(&mut s, TEAM_BLUE);
         assert!(s.peers.contains_key(&a[1]), "private");
+
+        // Public combat, 4v4, 5v4 and 5v5.
+        for players in 8..=10 {
+            let (seated, a) = arena_with(&ten[..players]);
+            let info = SessionInfo { lobby: Uuid::nil(), mode: crate::sns::symbol("echo_combat"), level: super::super::combat::LEVEL_DYSON };
+            let mut s = Session { peers: seated.peers, slot_addr: seated.slot_addr, ..Session::new(info, 1) };
+            lose(&mut s, a[2]);
+            newcomer(&mut s, TEAM_BLUE);
+            assert_eq!(s.peers.contains_key(&a[2]), players < 10, "{players} players");
+            assert_eq!(s.team_counts(), if players == 8 { (5, 4) } else { (5, 5) }, "{players} players");
+        }
     }
 
     /// EchoCombat's map buttons: the lobby shows the new level and "not in
@@ -12234,11 +12752,212 @@ mod server_mute_tests {
         s.goalie_window(0.2);
         assert!(s.arena.blue > 0 && s.arena.frozen.is_some(), "it was in already");
 
-        let (mut s, _) = private();
+        let (mut s, shooter, _) = shot_on_goal(40, 150);
+        s.arena.private = true;
+        s.arena.rules.set(rules::ROW_GOALIE_PING, 1);
+        s.on_mailbox(shooter, PHYSICS, 7, &disc_state(0, 37_000, 1_011_000));
+        assert!(s.arena.goalie_wait.is_some());
         s.goalie_window(0.1);
         assert_eq!(s.arena.blue, 0);
         s.goalie_window(0.06);
         assert!(s.arena.blue > 0, "the 150 ms are over");
+    }
+
+    fn body_state(slot: u16, pos: [f32; 3], vel: [f32; 3]) -> Vec<u8> {
+        let mut d = [0u8; 64];
+        d[0..2].copy_from_slice(&slot.to_le_bytes());
+        d[4..8].copy_from_slice(&super::super::gear::BODY_OBJECT);
+        super::super::replay::encode_body(&mut d, pos, [0.0, 0.0, 0.0, 1.0], vel);
+        d.to_vec()
+    }
+
+    /// Smart `GoalieWait`: an open net (no defender near the goal) scores with
+    /// 0 ms delay, while a nearby defender waits only their RTT + jitter + 30 ms
+    /// (capped at 150 ms), factoring closing speed into reachability.
+    #[test]
+    fn smart_goalie_wait_scores_open_nets_immediately_and_adapts_to_defender_rtt() {
+        // Open net: orange defender is at midfield (36 m from orange's goal).
+        let (mut s, shooter, goalie) = shot_on_goal(40, 120);
+        s.arena.private = true;
+        s.arena.rules.set(rules::ROW_GOALIE_PING, 1);
+        s.peers.get_mut(&goalie).unwrap().tape_body = Some(body_state(1, [0.0, 0.0, 0.0], [0.0; 3]));
+        s.on_mailbox(shooter, PHYSICS, 7, &disc_state(0, 37_000, 1_011_000));
+        assert!(s.arena.goalie_wait.is_none(), "open net scores without waiting");
+        assert_eq!(s.arena.blue, 2);
+        assert!(s.arena.frozen.is_some());
+
+        // Nearby 40 ms defender (6.5 m out, closing at 10 m/s -> within 5.5 + 1.5 m):
+        // waits ~70 ms (40 + 30), not the full 150 ms cap.
+        let (mut s, shooter, goalie) = shot_on_goal(40, 40);
+        s.arena.private = true;
+        s.arena.rules.set(rules::ROW_GOALIE_PING, 1);
+        s.peers.get_mut(&goalie).unwrap().tape_body = Some(body_state(1, [0.0, 0.0, 29.5], [0.0, 0.0, 10.0]));
+        s.on_mailbox(shooter, PHYSICS, 7, &disc_state(0, 37_000, 1_011_000));
+        assert!(s.arena.goalie_wait.is_some(), "closing defender is reachable");
+        s.goalie_window(0.05);
+        assert_eq!(s.arena.blue, 0, "still inside 70 ms adaptive window");
+        s.goalie_window(0.03);
+        assert_eq!(s.arena.blue, 2, "scored once 70 ms adaptive window elapsed");
+
+        // Same 6.5 m defender moving AWAY from goal: out of reach -> 0 ms.
+        let (mut s, shooter, goalie) = shot_on_goal(40, 120);
+        s.arena.private = true;
+        s.arena.rules.set(rules::ROW_GOALIE_PING, 1);
+        s.peers.get_mut(&goalie).unwrap().tape_body = Some(body_state(1, [0.0, 0.0, 29.5], [0.0, 0.0, -5.0]));
+        s.on_mailbox(shooter, PHYSICS, 7, &disc_state(0, 37_000, 1_011_000));
+        assert!(s.arena.goalie_wait.is_none() && s.arena.blue == 2);
+    }
+
+    /// With goalie ping advantage OFF, a higher-ping shooter's in-flight goal
+    /// state sent strictly before a lower-ping goalie's grab still scores (even
+    /// if the goalie's own disc state already arrived), advancing `disc_resets`
+    /// past the grab; with goalie ping advantage ON, `Takeover` stays inactive.
+    #[test]
+    fn takeover_lets_pre_grab_goal_stand_when_goalie_advantage_is_off() {
+        let (mut s, shooter, goalie) = shot_on_goal(120, 20);
+        s.arena.private = true;
+        s.arena.rules.set(rules::ROW_GOALIE_PING, 0);
+        goalie_grabs(&mut s, goalie, 1_000_000, 0);
+        let grab_gen = s.arena.disc_resets;
+        assert!(s.arena.takeover.is_some());
+        // Goalie's own disc state pulls away from goal before the shooter's
+        // pre-grab packet finishes traversing the wire.
+        s.on_mailbox(goalie, PHYSICS, 9, &disc_state(1, 33_000, 1_005_000));
+        assert_eq!(s.arena.last_disc, Some((0, 0, 33_000)));
+        // Shooter's goal-crossing packet arrives (120 ms RTT => sent 60 ms ago,
+        // strictly before goalie's catch 10 ms ago).
+        s.on_mailbox(shooter, PHYSICS, 7, &disc_state(0, 37_000, 1_011_000));
+        assert_eq!(s.arena.blue, 2, "pre-grab goal stands");
+        assert!(s.arena.frozen.is_some() && s.arena.server_disc);
+        assert!(resets_ahead(s.arena.disc_resets, grab_gen), "resets moved past catcher's grant");
+
+        // With goalie ping advantage ON, takeover does not override the grab.
+        let (mut s, shooter, goalie) = shot_on_goal(120, 20);
+        s.arena.private = true;
+        s.arena.rules.set(rules::ROW_GOALIE_PING, 1);
+        goalie_grabs(&mut s, goalie, 1_000_000, 0);
+        assert!(s.arena.takeover.is_none());
+        s.on_mailbox(shooter, PHYSICS, 7, &disc_state(0, 37_000, 1_011_000));
+        assert_eq!(s.arena.blue, 0);
+        assert!(s.arena.frozen.is_none());
+    }
+
+    /// Immediate goal signaling & pinning: `POST_SCORE` and the `goal_tick`
+    /// events (`EV_GOAL_A`/`EV_GOAL_B`/`EV_GAME_SCORE`) are queued right in
+    /// `score_goal`, the shooter's overshoot copy is not relayed, and the
+    /// server emits 1 flying frame followed immediately by the warped pinned
+    /// disc on the next frame without waiting for the 45 Hz throttle.
+    #[test]
+    fn score_goal_emits_goal_events_immediately_and_pins_without_45hz_wait() {
+        let (mut s, shooter, goalie) = shot_on_goal(40, 40);
+        s.arena.private = true;
+        s.arena.rules.set(rules::ROW_GOALIE_PING, 0);
+        for p in s.peers.values_mut() {
+            p.equipment = Some(vec![1; 56]);
+            p.t.queued_reliable.clear();
+            p.t.queued_mailbox.clear();
+        }
+        // Pre-fill `disc_slot` to the exact slot of `frame_us = 1_000_000`
+        // (slot 45) so we prove `score_goal` and `warp_after` bypass the 22 ms wait.
+        s.frame_us = 1_000_000;
+        s.arena.disc_slot = Some(s.frame_us * PROPS_HZ / 1_000_000);
+        s.on_mailbox(shooter, PHYSICS, 7, &disc_state(0, 37_000, 1_011_000));
+        assert_eq!(s.arena.blue, 2);
+        // Overshoot shooter disc was NOT relayed to the goalie.
+        assert!(queued(&s, goalie, PHYSICS).is_empty(), "overshoot state not relayed");
+        // Reliable goal messages are already queued before `arena_rules` runs.
+        let rel = &s.peers[&goalie].t.queued_reliable;
+        assert!(rel.iter().any(|(ty, _)| *ty == POST_SCORE), "POST_SCORE immediate");
+        let events: Vec<u64> = rel
+            .iter()
+            .filter(|(ty, d)| *ty == COMPONENT_EVENT && d.len() >= 16)
+            .map(|(_, d)| u64::from_le_bytes(d[0..8].try_into().unwrap()))
+            .collect();
+        assert!(events.contains(&EV_GOAL_A) && events.contains(&EV_GOAL_B) && events.contains(&EV_GAME_SCORE), "goal events immediate: {events:x?}");
+
+        // Frame 1 (1_000_000 µs, slot 45): emits the 1 flying frame.
+        s.arena_rules();
+        let f1 = queued(&s, goalie, PHYSICS);
+        assert_eq!(f1.len(), 1, "flying frame emitted immediately");
+        let warp1 = f1[0][24] >> 4;
+        assert_eq!(s.arena.goal_flight, 0);
+
+        // Frame 2 (1_008_333 µs, STILL slot 45): emits the warped pinned disc immediately.
+        s.peers.get_mut(&goalie).unwrap().t.queued_mailbox.clear();
+        s.frame_us = 1_008_333;
+        assert_eq!(1_008_333 * PROPS_HZ / 1_000_000, 1_000_000 * PROPS_HZ / 1_000_000);
+        s.arena_rules();
+        let f2 = queued(&s, goalie, PHYSICS);
+        assert_eq!(f2.len(), 1, "pinned disc emitted on very next frame without 45 Hz wait");
+        let warp2 = f2[0][24] >> 4;
+        assert_eq!(warp2, (warp1 + 1) % DISC_COUNTS as u8, "pinned disc carries bumped warp count");
+        assert_eq!(msg::disc_transform(&f2[0]).map(|(_, x, y, z)| (x, y, z)), s.arena.frozen);
+    }
+
+    /// `on_ping_response` ignores startup zeros and >2 s stalls, and uses
+    /// `self.frame_us + tick` when current so boundary arrivals don't add an
+    /// extra 8.33 ms tick.
+    #[test]
+    fn ping_response_ignores_zero_and_outlier_ages_and_avoids_double_tick() {
+        let (mut s, a) = arena_with(&[(0, TEAM_BLUE)]);
+        let (_, now) = s.clock();
+        let tick = wire_tick_us();
+        s.frame_us = now;
+        let send = |s: &mut Session, echoed: u64, token: u64| {
+            let mut d = [0u8; 32];
+            d[8..16].copy_from_slice(&echoed.to_le_bytes());
+            d[16..24].copy_from_slice(&token.to_le_bytes());
+            s.on_ping_response(a[0], &d);
+        };
+        send(&mut s, 0, 1);
+        assert!(s.peers[&a[0]].echo_ages.is_empty(), "zero echo ignored");
+        send(&mut s, now.saturating_sub(ECHO_AGE_MAX_US + 500_000), 2);
+        assert!(s.peers[&a[0]].echo_ages.is_empty(), ">2 s outlier ignored");
+        send(&mut s, now, 3);
+        assert_eq!(s.peers[&a[0]].echo_ages.len(), 1);
+        assert_eq!(s.peers[&a[0]].echo_ages[0], tick, "current frame echo is 1 tick");
+    }
+
+    /// Block/stun/grab transitions on `PLAYER_STATE` and Arena disc `PHYSICS`
+    /// go out self-contained (`relative = false`) so a lost packet never stalls
+    /// a block, stun, or disc flight.
+    #[test]
+    fn pose_act_transition_and_disc_send_self_contained() {
+        let (mut s, shooter, goalie) = shot_on_goal(40, 40);
+        for p in s.peers.values_mut() {
+            p.equipment = Some(vec![1; 56]);
+            p.t.queued_mailbox.clear();
+            p.t.queued_mailbox_whole.clear();
+        }
+        // Arena disc `PHYSICS` is always marked self-contained on relay.
+        s.on_mailbox(shooter, PHYSICS, 7, &disc_state(0, 34_500, 1_005_000));
+        assert_eq!(queued(&s, goalie, PHYSICS).len(), 1);
+        assert!(s.peers[&goalie].t.queued_mailbox_whole.contains(&(7, PHYSICS)));
+        s.peers.get_mut(&goalie).unwrap().t.queued_mailbox.clear();
+        s.peers.get_mut(&goalie).unwrap().t.queued_mailbox_whole.clear();
+        let pose = |stamp: u64, block_head: bool| {
+            let mut d = [0u8; 64];
+            d[8..16].copy_from_slice(&stamp.to_le_bytes());
+            if block_head {
+                d[34] |= 0x01; // bit 272 = ACT_AT (260) + bit 12 (head block)
+            }
+            d
+        };
+        // First pose (normal): relayed and delta-encoded.
+        s.on_mailbox(shooter, PLAYER_STATE, 11, &pose(10_000, false));
+        assert_eq!(queued(&s, goalie, PLAYER_STATE).len(), 1);
+        assert!(!s.peers[&goalie].t.queued_mailbox_whole.contains(&(11, PLAYER_STATE)));
+        // Raising block flips `pose_act`: self-contained!
+        s.peers.get_mut(&goalie).unwrap().t.queued_mailbox.clear();
+        s.on_mailbox(shooter, PLAYER_STATE, 11, &pose(20_000, true));
+        assert_eq!(queued(&s, goalie, PLAYER_STATE).len(), 1);
+        assert!(s.peers[&goalie].t.queued_mailbox_whole.contains(&(11, PLAYER_STATE)));
+        // Steady block on next frame: relayed and back to delta-encoded.
+        s.peers.get_mut(&goalie).unwrap().t.queued_mailbox.clear();
+        s.peers.get_mut(&goalie).unwrap().t.queued_mailbox_whole.clear();
+        s.on_mailbox(shooter, PLAYER_STATE, 11, &pose(30_000, true));
+        assert_eq!(queued(&s, goalie, PLAYER_STATE).len(), 1);
+        assert!(!s.peers[&goalie].t.queued_mailbox_whole.contains(&(11, PLAYER_STATE)));
     }
 
     /// The server's own disc as native sends it: 45 times a second, its warp
@@ -12901,17 +13620,32 @@ mod arena_profile_tests {
         let mut s = Stats::default();
         s.add(Stat::Goals, 2);
         s.add(Stat::Saves, 3);
-        let d = arena_profile_delta(&s, true, std::cmp::Ordering::Greater);
+        let d = arena_profile_delta(&s, true, std::cmp::Ordering::Greater, 0);
         let a = &d["stats"]["arena"];
         assert_eq!(a["Goals"], serde_json::json!({"op": "add", "val": 2, "cnt": 1}));
         assert_eq!(a["HighestSaves"]["op"], "max");
         assert_eq!(a["ArenaWins"]["val"], 1);
         assert_eq!(a["GamesPlayed"]["val"], 1);
         assert!(a.get("Stuns").is_none(), "zeros left out");
-        let lost = arena_profile_delta(&s, false, std::cmp::Ordering::Greater);
+        let lost = arena_profile_delta(&s, false, std::cmp::Ordering::Greater, 0);
         assert_eq!(lost["stats"]["arena"]["ArenaLosses"]["val"], 1);
-        let tie = arena_profile_delta(&s, false, std::cmp::Ordering::Equal);
+        let tie = arena_profile_delta(&s, false, std::cmp::Ordering::Equal, 0);
         assert_eq!(tie["stats"]["arena"]["ArenaTies"]["val"], 1);
+    }
+
+    /// The backend works out the arena level from the XP it is sent: without
+    /// it nobody's level ever moves.
+    #[test]
+    fn a_public_arena_match_gives_arena_xp() {
+        use std::cmp::Ordering::*;
+        assert_eq!(arena_xp(true, Greater, true, ARENA_MVP_XP + 150), 1450, "blue won, the MVP with a gold");
+        assert_eq!(arena_xp(false, Greater, true, 150), 1150, "orange lost, a gold");
+        assert_eq!(arena_xp(false, Less, true, 0), 1200, "orange won");
+        assert_eq!(arena_xp(true, Equal, true, 0), 1000, "a draw has no winner");
+        assert_eq!(arena_xp(true, Greater, false, 50), 50, "a late joiner: the tier reward only");
+        let d = arena_profile_delta(&Stats::default(), true, Greater, 1450);
+        assert_eq!(d["stats"]["arena"]["XP"], serde_json::json!({"op": "add", "val": 1450, "cnt": 1}));
+        assert!(arena_profile_delta(&Stats::default(), true, Greater, 0)["stats"]["arena"].get("XP").is_none());
     }
 
     #[test]

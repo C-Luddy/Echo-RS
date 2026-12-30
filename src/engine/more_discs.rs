@@ -516,6 +516,7 @@ mod tests {
             let still = |list: &[u32]| list.iter().map(|&e| (e as u8, 40.0, 1)).collect::<Vec<_>>();
             let message = |z, count, ms| all_in_one(set, &[still(before), vec![(main, z, count)], still(after)].concat(), ms);
             assert_eq!(told(&mut s, &message(22.0, 1, 0)), [(7, message(22.0, 2, 0))], "{name}");
+            assert!(s.peers[&s.slot_addr[0].unwrap()].t.queued_mailbox_whole.contains(&(7, PHYSICS)), "{name}");
             told(&mut s, &message(19.5, 1, 20));
             assert_eq!(s.arena.last_goal.as_ref().map(|g| (g.team, g.scorer)), Some((TEAM_ORANGE, 1)), "{name}");
             // The server holds it in the goal: his game's word on it comes out of the message.
@@ -523,6 +524,36 @@ mod tests {
             let rest = all_in_one(set, &[still(before), still(after)].concat(), 40);
             assert_eq!(told(&mut s, &message(18.0, 1, 40)), [(7, rest)], "{name}");
         }
+    }
+
+    /// Guards the disc after a goal where it goes out with a level's other objects: once still flying and in the next frame
+    /// pinned, both self-contained and without the wait between two states of an object.
+    #[test]
+    fn a_scored_disc_among_other_objects_is_pinned_in_the_next_frame() {
+        use crate::engine::props;
+        let (mut s, set, main) = in_play("one_message_pinned");
+        has_main_disc(&mut s, 1);
+        grab(&mut s, 1, set, 7);
+        told(&mut s, &all_in_one(set, &[(main, 22.0, 1), (7, 40.0, 1)], 0));
+        (s.arena.disc_slot, s.props_slot) = (Some(PROPS_HZ), Some(PROPS_HZ));
+        s.arena.goals_armed = true;
+        let past_the_goal = told(&mut s, &all_in_one(set, &[(main, 19.5, 1), (7, 40.0, 1)], 20));
+        assert_eq!(past_the_goal, [(7, all_in_one(set, &[(7, 40.0, 1)], 20))]);
+        let pinned = s.arena.frozen.expect("scored").2 as f32 / 1000.0;
+        let blue = s.slot_addr[0].unwrap();
+        let places = [1_000_000, 1_008_333].map(|us| {
+            let t = &mut s.peers.get_mut(&blue).unwrap().t;
+            t.queued_mailbox.clear();
+            t.queued_mailbox_whole.clear();
+            s.frame_us = us;
+            s.disc_frame(false);
+            s.loose_frame(1, us);
+            let t = &s.peers[&blue].t;
+            let discs = t.queued_mailbox.iter().filter(|m| m.0 == PHYSICS && t.queued_mailbox_whole.contains(&(m.1, m.0)) && m.2[4..8] == set.to_le_bytes());
+            discs.flat_map(|m| props::records(&m.2)).filter(|r| props::entry_of(r) == main).map(|r| props::place(&r)[2]).collect::<Vec<f32>>()
+        });
+        let near = |list: &[f32], z: f32| list.len() == 1 && (list[0] - z).abs() < 0.01;
+        assert!(near(&places[0], 19.5) && near(&places[1], pinned) && (pinned - 19.5).abs() > 0.05, "{places:?} {pinned}");
     }
 
     /// Guards against a game that names objects it doesn't have beside those it has: each is judged alone.

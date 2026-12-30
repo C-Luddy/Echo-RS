@@ -277,10 +277,13 @@ impl Session {
         if records.is_empty() {
             return true;
         }
+        // The disc goes out self-contained, alone (`on_disc_state`) or among others.
+        let disc = self.fixtures.as_ref().and_then(|f| f.file.disc);
+        let whole = records.iter().any(|r| disc == Some((set, props::entry_of(r))));
         if stamped || records.len() != before {
-            self.relay_mailbox(from, PHYSICS, key, &props::message_of(d, &records));
+            self.relay_mailbox_mode(from, PHYSICS, key, &props::message_of(d, &records), whole);
         } else {
-            self.relay_mailbox(from, PHYSICS, key, d);
+            self.relay_mailbox_mode(from, PHYSICS, key, d, whole);
         }
         true
     }
@@ -392,10 +395,17 @@ impl Session {
         if self.props_slot.replace(slot) == Some(slot) {
             return;
         }
+        let server_disc = self.arena.server_disc;
         let (Some(live), peers) = (self.fixtures.as_mut(), &mut self.peers) else { return };
+        let disc_set = live.file.disc.filter(|_| server_disc).map(|(set, _)| set);
         live.loose.broadcast(frame, now_us, |key, body| {
+            let whole = disc_set == Some(u32_at(body, 4));
             for p in peers.values_mut().filter(|p| p.stage == Stage::Joined) {
-                p.t.queue_mailbox(PHYSICS, key, body);
+                if whole {
+                    p.t.queue_mailbox_whole(PHYSICS, key, body);
+                } else {
+                    p.t.queue_mailbox(PHYSICS, key, body);
+                }
             }
         });
     }

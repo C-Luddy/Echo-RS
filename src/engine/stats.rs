@@ -82,6 +82,8 @@ pub struct ArenaExtra {
     pub top_speed: f32,
     /// The last body state's speed (0 after a push).
     pub last_speed: f32,
+    /// Seconds of play on a team (not sent: it decides the XP).
+    pub played: f32,
 }
 
 /// SPEEDSTER counts only speeds from this (m/s).
