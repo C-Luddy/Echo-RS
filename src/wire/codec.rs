@@ -502,7 +502,10 @@ pub struct MessageEncoder {
     ids: HashMap<u64, Sent>,
     /// Type + key -> id: the game tells two pairs apart by their sum alone.
     sums: HashMap<u64, u64>,
-    /// Ids, the one announced first in front (gone ones are skipped).
+    /// Announced ids in FIFO order, including ones already forgotten on this
+    /// side. The client's decoder (`0x00f8c230`) holds the last `MAX_IDS`
+    /// announced ids without learning when the sender expired an older one, so
+    /// eviction must track `order.len()`, not `ids.len()`.
     order: VecDeque<u64>,
     /// Raw frames: `(type, key, data)`.
     raw: Vec<(u64, u64, Vec<u8>)>,
@@ -572,19 +575,27 @@ impl MessageEncoder {
         self.ids.insert(id, Sent { type_, key, frame: 0, last: None });
         self.sums.insert(sum, id);
         self.order.push_back(id);
-        while self.ids.len() > MAX_IDS {
+        while self.order.len() > MAX_IDS {
             let Some(old) = self.order.pop_front() else { break };
             self.forget(old);
-        }
-        // Forgotten ids leave the order late: not without end.
-        if self.order.len() > 4 * MAX_IDS {
-            self.order.retain(|i| self.ids.contains_key(i));
         }
         (id, true)
     }
 
     /// Stage one message; `false` once the frame holds 256.
     pub fn encode(&mut self, type_: u64, key: u64, data: &[u8]) -> bool {
+        self.encode_inner(type_, key, data, false)
+    }
+
+    /// Stage one message encoded against zero (`relative = false`) while still
+    /// reusing its id. If an earlier frame on this id was lost, this record
+    /// still decodes immediately instead of stalling a full round trip for
+    /// `ENCODING_FAIL`.
+    pub fn encode_self_contained(&mut self, type_: u64, key: u64, data: &[u8]) -> bool {
+        self.encode_inner(type_, key, data, true)
+    }
+
+    fn encode_inner(&mut self, type_: u64, key: u64, data: &[u8], self_contained: bool) -> bool {
         if self.raw.len() + self.staged.len() >= MAX_MESSAGES {
             return false;
         }
@@ -604,7 +615,7 @@ impl MessageEncoder {
             })
             .collect();
         let sent = self.ids.get_mut(&id).expect("just looked up");
-        let (frame, prev) = (sent.frame, sent.last.take().unwrap_or_default());
+        let (frame, prev) = (sent.frame, if self_contained { Vec::new() } else { sent.last.take().unwrap_or_default() });
         let form = Form::cheapest(&words, &prev);
         let mut payload = BitWriter::default();
         form.write(&mut payload, &words, &prev);
@@ -1252,6 +1263,87 @@ pub(crate) mod tests {
             }
             println!("frames {} messages {sent}: whole {whole} B, changes {changes} B ({:.0}%); lost with their frame {lost}, not decodable after {}; {:.2} us a message", frames.len(), changes as f64 * 100.0 / whole as f64, dec.undecoded, spent.as_secs_f64() * 1e6 / sent as f64);
         }
+    }
+
+    /// Against a strict `MAX_IDS` FIFO client decoder (like `echovr.exe`
+    /// `0x00f8c230`), expiring hot ids at `LAST_FRAME` must not leave older
+    /// ids alive past the client's 1,023-entry window.
+    #[test]
+    fn strict_fifo_client_never_evicts_a_live_id() {
+        let mut enc = MessageEncoder::new(true);
+        enc.enable_ece();
+        let mut cli_ids: HashMap<u64, (u64, u64)> = HashMap::new();
+        let mut cli_fifo: VecDeque<u64> = VecDeque::new();
+        // 8-player Arena mix: 90-bucket server frame / repvars, 8*90 ping ests,
+        // and fast per-slot player states that expire past LAST_FRAME every ~1 s.
+        for f in 0..4_000u64 {
+            enc.begin_frame();
+            assert!(enc.encode(0xc57e_c389_13be_8582, f % 90, &f.to_le_bytes()));
+            assert!(enc.encode(0x2ded_551b_abc4_6dbf, 0x1cd4 + (f % 90) * 16, &f.to_le_bytes()));
+            for slot in 0..8u64 {
+                if (f + slot).is_multiple_of(2) {
+                    assert!(enc.encode(0xf85f_d729_6f26_8b1b, 0x05fa + (f % 90) * 16 + slot, &f.to_le_bytes()));
+                }
+            }
+            for slot in 1..8u64 {
+                assert!(enc.encode(0xc6bb_60e8_d9e9_a3d3, 0x100 + slot, &f.to_le_bytes()));
+            }
+            let body = enc.end_frame();
+            // Decode headers directly against a strict MAX_IDS FIFO table.
+            let words: Vec<u64> = body
+                .chunks(8)
+                .map(|c| {
+                    let mut b = [0u8; 8];
+                    b[..c.len()].copy_from_slice(c);
+                    u64::from_le_bytes(b)
+                })
+                .collect();
+            let mut r = BitReader { words: &words, pos: 0, end: words.len() * 64 };
+            let h = Ranges::read(&mut r, true);
+            for _ in 0..h.count {
+                let rec = Record::read(&mut r, &h);
+                if rec.fresh {
+                    if cli_ids.insert(rec.id, (rec.type_, rec.key)).is_none() {
+                        cli_fifo.push_back(rec.id);
+                        while cli_ids.len() > MAX_IDS {
+                            let old = cli_fifo.pop_front().expect("non-empty");
+                            cli_ids.remove(&old);
+                        }
+                    }
+                } else {
+                    assert!(cli_ids.contains_key(&rec.id), "frame {f}: id {} was evicted by strict {MAX_IDS}-entry FIFO", rec.id);
+                }
+                r.skip(rec.bits as usize);
+            }
+        }
+    }
+
+    /// A self-contained (`relative = false`) record reuses its existing id and
+    /// decodes immediately even when the previous frame on that id was lost,
+    /// and the next normal delta decodes cleanly against it.
+    #[test]
+    fn self_contained_record_decodes_after_a_lost_frame() {
+        let (mut enc, mut dec) = encoded_pair();
+        let take = |dec: &mut MessageDecoder, body: Vec<u8>| {
+            let mut out = Vec::new();
+            dec.decode(&body, &mut out);
+            out.first().map(|m| m.data[0])
+        };
+        let first = frame(&mut enc, &[(7, 3, &[10; 64])]);
+        assert_eq!(take(&mut dec, first), Some(10));
+        let _lost = frame(&mut enc, &[(7, 3, &[20; 64])]);
+        // Frame 2 goes self-contained on the same id (no extra id allocated).
+        let ids_before = enc.next_id;
+        enc.begin_frame();
+        assert!(enc.encode_self_contained(7, 3, &[30; 64]));
+        let recovered = enc.end_frame();
+        assert_eq!(enc.next_id, ids_before, "reuses existing id");
+        assert_eq!(take(&mut dec, recovered), Some(30));
+        assert_eq!(dec.undecoded, 0);
+        // Frame 3 goes back to normal delta encoding against frame 2.
+        let delta = frame(&mut enc, &[(7, 3, &[40; 64])]);
+        assert_eq!(take(&mut dec, delta), Some(40));
+        assert_eq!(dec.undecoded, 0);
     }
 
     #[test]
