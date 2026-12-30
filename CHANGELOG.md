@@ -3,7 +3,7 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
-## 0.9.7 (2026-12-30)
+## 0.10.0 (2026-12-30)
 
 ### Added
 - **Arena matches can go to Apollo**, which looks for cheaters. Only with a
