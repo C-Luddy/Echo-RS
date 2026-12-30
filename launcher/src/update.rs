@@ -27,10 +27,6 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-/// This server is not in the public releases: an update from there would put
-/// the normal one back, which sends nothing to the central server.
-pub const ON: bool = false;
-
 const LATEST: &str = "https://api.github.com/repos/echovrce/Echo-RS/releases/latest";
 /// The one pre-release the workflow replaces on every push to `beta`.
 const BETA: &str = "https://api.github.com/repos/echovrce/Echo-RS/releases/tags/beta-build";
@@ -261,9 +257,6 @@ impl Updater {
     /// the release: it must never put an older server back. `force` (the
     /// button) installs the newest release regardless.
     pub fn check(&self, dir: PathBuf, force: bool, wake: impl Fn() + Send + 'static) {
-        if !ON {
-            return;
-        }
         let beta;
         {
             let mut i = self.inner.lock().expect("updater");

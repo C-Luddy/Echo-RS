@@ -217,7 +217,7 @@ impl Default for Setup {
             cheat_checks: CheatChecks::Log,
             echocombat: true,
             balance: serde_json::Map::new(),
-            auto_update: false,
+            auto_update: true,
             beta_updates: false,
             start_with_windows: false,
             debug_log: false,
@@ -892,10 +892,6 @@ impl App {
 
     /// The update line under the header: what the updater is doing, and its controls.
     fn update_row(&mut self, ui: &mut egui::Ui, live: bool) {
-        if !update::ON {
-            ui.label(RichText::new("New versions are sent to you by hand").size(13.0).color(c_muted())).on_hover_text("Updates from the public releases are off: they would put the normal server back.");
-            return;
-        }
         use update::Status;
         let draining = self.shared.draining_since();
         // (short text, colour, detail on hover)
@@ -2066,7 +2062,7 @@ impl App {
                 let r = &mut self.setup.replays;
                 ui.checkbox(&mut r.on, RichText::new("Record arena matches").strong());
                 ui.indent("replays-on", |ui| {
-                    hint(ui, "Leave this on: when somebody is flagged, Apollo asks for the replay of that match. Each match is saved as a .butter file, which opens in the Demo Viewer and Spark: about 5 MB each.");
+                    hint(ui, "Each match is saved as a .butter file, which opens in the Demo Viewer and Spark: about 170 KB a minute of play. Leave this on if you host with Apollo (a central.json).");
                 });
                 if r.on {
                     ui.add_space(4.0);

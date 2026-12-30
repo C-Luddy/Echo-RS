@@ -3,6 +3,19 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.9.7 (2026-12-30)
+
+### Added
+- **Arena matches can go to Apollo**, which looks for cheaters. Only with a
+  `central.json` beside the server, which each host gets for themselves:
+  without it nothing is sent and nothing changes. What is sent, and how to set
+  it up: `APOLLO.md`. Combat and lobbies are never sent.
+- Match replays show which hand holds the disc.
+
+### Changed
+- The launcher records arena matches by default (kept for 7 days) when there is
+  a `central.json`. For everybody else the default stays off.
+
 ## 0.9.6 (2026-12-29)
 
 ### Fixed
