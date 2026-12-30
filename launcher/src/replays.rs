@@ -54,8 +54,10 @@ pub struct Replays {
 }
 
 impl Default for Replays {
+    /// On, as Apollo asks for the replay of a match in which somebody was flagged. It does
+    /// so within hours, and a week is enough also when it was off for a while.
     fn default() -> Self {
-        Self { on: false, hz: 60, which: Which::All, min_secs: 60, keep_days: 0, upload: false }
+        Self { on: true, hz: 60, which: Which::All, min_secs: 60, keep_days: 7, upload: false }
     }
 }
 

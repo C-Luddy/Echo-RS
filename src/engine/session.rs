@@ -330,6 +330,9 @@ fn replay_goal_type(t: u16) -> u8 {
     }
 }
 
+#[path = "apollo.rs"]
+mod apollo;
+
 struct Peer {
     t: Transport,
     stage: Stage,
@@ -2186,6 +2189,11 @@ pub fn data_level(mode: u64, level: u64) -> u64 {
 
 pub struct Session {
     pub info: SessionInfo,
+    /// This match, for the central server.
+    apollo: apollo::Apollo,
+    /// Which of this machine's game servers it runs on, from 1 as the
+    /// launcher shows them. 0 when it isn't known.
+    pub server: u32,
     social: bool,
     arena_level: bool,
     /// A combat match (Dyson, Combustion, Fission, Gauss): its round flow.
@@ -2273,6 +2281,8 @@ pub struct Session {
     /// The match replay being written (`tape`), and the disc state last sent out.
     tape: Option<TapeRec>,
     tape_disc: Option<Vec<u8>>,
+    /// Who the replay last showed with the disc in a hand, and which (right: true).
+    tape_hand: Option<(u16, bool)>,
     /// Per slot: its player's own newest voice frame number, and the offset
     /// added to their numbers once god voice used the seat.
     voice_seq: [Option<u16>; MAX_SLOTS],
@@ -2628,6 +2638,7 @@ fn top_awards_msg(picks: &[AwardPick]) -> Vec<u8> {
 
 impl Session {
     pub fn new(info: SessionInfo, min_per_team: usize) -> Self {
+        let lobby = info.lobby;
         let data = info.data();
         if data != info.level {
             info!(level = %super::filter::level_name(info.level), runs_as = %super::filter::level_name(data), "a level this server has no data for: hosted with its game type's usual map's");
@@ -2650,6 +2661,7 @@ impl Session {
         if combat.is_some() {
             gear.set_match(data);
         }
+        let apollo = apollo::Apollo::new(arena_level, lobby);
         Self {
             info,
             social,
@@ -2657,6 +2669,8 @@ impl Session {
             combat,
             combat_at: None,
             arena_checks: Default::default(),
+            apollo,
+            server: 0,
             ec_clients: HashSet::new(),
             veil_bcast: HashSet::new(),
             veil_inbox: Vec::new(),
@@ -2701,6 +2715,7 @@ impl Session {
             god_spoke: None,
             tape: None,
             tape_disc: None,
+            tape_hand: None,
             voice_seq: [None; MAX_SLOTS],
             rules_gen: super::balance::generation(),
             own_balance: serde_json::Map::new(),
@@ -3662,6 +3677,7 @@ impl Session {
             if ty == PHYSICS {
                 self.check_body(from, d);
             }
+            self.apollo_message(from, ty, d);
         }
         if ty == PLAYER_STATE || ty == PHYSICS {
             if d.len() >= 4 {
@@ -4710,7 +4726,9 @@ impl Session {
         let cur_at = self.arena.disc_at;
         let cur_held = self.arena.disc_held;
         let cur_owner = self.arena.disc_owner;
+        self.apollo.again = true;
         self.observe_disc(from, d);
+        self.apollo.again = false;
         if self.arena.frozen.is_some() {
             // Goal stood: ensure the goal pin's owner count is ahead of the
             // catcher's grant so the catcher snaps cleanly to the goal instead
@@ -4797,6 +4815,7 @@ impl Session {
         self.watch_goal_disc(from, owner, at, d);
         if self.arena.server_disc {
             self.arena_checks.server_disc();
+            self.apollo_server_disc(owner);
             return;
         }
         let Some(p) = self.peers.get(&from) else { return };
@@ -4807,6 +4826,7 @@ impl Session {
             }
             return;
         }
+        self.apollo_disc(from, owner, d);
         self.check_disc(from, d);
         self.arena.disc_heard = Instant::now();
         let mut f = d.to_vec();
@@ -4889,7 +4909,8 @@ impl Session {
             let client_us = u32::from_le_bytes([d[8], d[9], d[10], d[11]]);
             self.arena.tracker.held_at = self.arena.disc_held;
             self.arena.tracker.sample(now, Some(client_us), owner, owner_team, [x, y, depth], held, hit);
-            for (slot, speed) in std::mem::take(&mut self.arena.tracker.throw_speeds) {
+            for (slot, speed) in self.apollo_throws() {
+                self.apollo_threw(slot, speed);
                 if speed > super::checks::MAX_THROW_SPEED + super::checks::THROW_SPEED_MARGIN
                     && let Some(addr) = self.slot_addr.get(usize::from(slot)).copied().flatten()
                 {
@@ -5262,6 +5283,8 @@ impl Session {
             return;
         }
         p.last_stun = Some(Instant::now());
+        self.apollo_message(from, STUN, d);
+        let Some(p) = self.peers.get_mut(&from) else { return };
         let hands = hand_positions(p.tape_body.as_ref(), p.tape_pose.as_ref());
         // `[victim slot u16][gen u16][attacker slot u16]..`
         if super::checks::mode() != super::checks::Mode::Off
@@ -5303,6 +5326,7 @@ impl Session {
             x.forget(addr);
         }
         self.arena_checks.forget(addr);
+        self.apollo_left(addr);
         // Saved again on the way out even when already saved: the backend may
         // have written its own older copy of the profile since.
         if p.loadout_save_at.is_some() || p.loadout_changed {
@@ -6373,6 +6397,7 @@ impl Session {
             self.rules_done += 1;
             self.arena_rules();
             self.tape_frame();
+            self.apollo_frame();
         }
         self.update_join_lock();
     }
@@ -7050,6 +7075,7 @@ impl Session {
             self.tape = Some(TapeRec { rec, n: 0, last_score: None, score: (self.arena.blue, self.arena.red), over_at: None, summary });
             // Fresh poses only: nothing from before the match.
             self.tape_disc = None;
+            self.tape_hand = None;
         }
         // The match ended (and the awards played), or went back to waiting.
         let t = self.tape.as_mut().expect("tape");
@@ -7106,6 +7132,10 @@ impl Session {
         let last_score = t.last_score.clone();
         // The disc holder, as the server has it.
         let holder = (!self.arena.server_disc && self.arena.disc_owner != u32::MAX).then_some((self.arena.disc_owner & 0xffff) as u16);
+        // Where it is while in a hand, as its holder says.
+        let in_hand = self.tape_disc.as_deref().filter(|d| d.len() == 64 && d[25] & 0xf == 2).and_then(replay::decode_body);
+        let was = self.tape_hand;
+        let mut tape_hand = None;
         let hz_f = frame_hz() as f32;
         let mut players = Vec::new();
         for (slot, team, p) in self.tape_roster() {
@@ -7113,6 +7143,13 @@ impl Session {
             let pose = p.tape_pose.as_deref().and_then(replay::decode_pose);
             let (head, body_xf, lhand, rhand) = replay::poses(&body, pose.as_ref());
             let v = |s: Stat| p.stats.v[s as usize];
+            let disc_hand = in_hand
+                .as_ref()
+                .filter(|_| holder == Some(slot) && pose.is_some())
+                .map(|d| replay::disc_hand(d.pos, lhand.pos, rhand.pos, was.filter(|w| w.0 == slot).map(|w| w.1)));
+            if let Some(right) = disc_hand {
+                tape_hand = Some((slot, right));
+            }
             players.push(replay::PlayerFrame {
                 slot,
                 team: match team {
@@ -7130,6 +7167,7 @@ impl Session {
                 rhand,
                 vel: body.vel,
                 possession: holder == Some(slot),
+                disc_hand,
                 stunned: false,
                 ping: p.t.ping_us().map_or(0, |u| (u / 1000).min(9999) as u16),
                 stats: replay::Stats {
@@ -7148,6 +7186,7 @@ impl Session {
                 },
             });
         }
+        self.tape_hand = tape_hand;
         let disc = self.tape_disc.as_deref().and_then(replay::decode_body).map(|b| replay::Disc { xf: replay::Xf { pos: b.pos, ori: b.ori }, vel: b.vel });
         let status = match phase {
             Phase::Waiting | Phase::Countdown => replay::status::PRE_MATCH,
@@ -8163,6 +8202,7 @@ impl Session {
 
     pub fn host_balance(&mut self, changes: serde_json::Map<String, serde_json::Value>) -> usize {
         self.own_balance = changes;
+        self.apollo.rules_changed();
         self.arena.own_public = super::balance::arena_for_match(&self.own_balance);
         let send: Vec<SocketAddr> = self.joined().into_iter().filter(|a| !self.balance_wait.contains_key(a)).collect();
         for &a in &send {

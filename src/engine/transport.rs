@@ -190,7 +190,14 @@ pub struct Transport {
     pub stats: LinkStats,
     /// `stats` at the last `link_window`.
     link_from: LinkStats,
+    /// `stats` about every `RECENT_STEP`, going back `RECENT`, oldest first
+    /// (`recent_link`).
+    recent: VecDeque<(Instant, LinkStats)>,
 }
+
+/// How far back `recent_link` looks, and how often a mark is kept for it.
+const RECENT: Duration = Duration::from_secs(5);
+const RECENT_STEP: Duration = Duration::from_millis(250);
 
 /// Relay wait samples kept per window (the rest are not recorded).
 const MAX_RELAY_SAMPLES: usize = 16_384;
@@ -347,6 +354,7 @@ impl Transport {
             window_from: (Instant::now(), 0, 0),
             stats: LinkStats::default(),
             link_from: LinkStats::default(),
+            recent: VecDeque::new(),
         }
     }
 
@@ -372,6 +380,7 @@ impl Transport {
         if seq >= first {
             self.stats.seq_hi = self.stats.seq_hi.max(seq);
         }
+        self.mark_link(Instant::now());
         if plain.len() < 8 {
             return None;
         }
@@ -687,6 +696,27 @@ impl Transport {
             undecoded: b.undecoded - a.undecoded,
             stall_ms: b.mb_stall_ms - a.mb_stall_ms,
         }
+    }
+
+    /// Keeps a mark of the counters for `recent_link`, one just older than
+    /// `RECENT` staying as where it starts.
+    fn mark_link(&mut self, now: Instant) {
+        if self.recent.back().is_none_or(|(at, _)| now.saturating_duration_since(*at) >= RECENT_STEP) {
+            self.recent.push_back((now, self.stats));
+            while self.recent.get(1).is_some_and(|(at, _)| now.saturating_duration_since(*at) >= RECENT) {
+                self.recent.pop_front();
+            }
+        }
+    }
+
+    /// The last 5 seconds of the link: the peer's packets that never got
+    /// here, in percent, and how long their states stood still (ms).
+    pub fn recent_link(&self) -> (f32, u64) {
+        let Some((_, a)) = self.recent.front() else { return (0.0, 0) };
+        let b = &self.stats;
+        let span = b.seq_hi.saturating_sub(a.seq_hi);
+        let lost = span.saturating_sub(b.pkts_ok - a.pkts_ok);
+        (if span == 0 { 0.0 } else { lost as f32 * 100.0 / span as f32 }, b.mb_stall_ms - a.mb_stall_ms)
     }
 
     /// Seconds the oldest unacked reliable frame has been waiting.
@@ -1202,6 +1232,35 @@ mod tests {
         let d = rx.link_window();
         assert_eq!(d.dropped_here + d.pkts, 2, "{d:?}");
         assert!(rx.stats.net_loss_pct() < 10.0);
+    }
+
+    /// Loss shows while it is recent, and is gone 5 seconds after.
+    #[test]
+    fn recent_loss_is_of_the_last_seconds() {
+        let (mut tx, mut rx) = pair();
+        let mut send = |rx: &mut Transport, n: usize, lose: usize| {
+            for i in 0..n {
+                let mut out = Vec::new();
+                tx.mailbox_now(0x1234, 7, &[1; 16], &mut out);
+                if lose == 0 || i % lose != lose / 2 {
+                    rx.receive(&out.pop().unwrap());
+                }
+            }
+        };
+        let age = |rx: &mut Transport, by: Duration| rx.recent.iter_mut().for_each(|m| m.0 -= by);
+        assert_eq!(rx.recent_link().0, 0.0);
+        send(&mut rx, 100, 0);
+        assert_eq!(rx.recent_link().0, 0.0);
+        send(&mut rx, 100, 5);
+        let l = rx.recent_link().0;
+        assert!((8.0..13.0).contains(&l), "20 of 200: {l}");
+        // Six seconds on, with marks along the way, none of it is recent.
+        for _ in 0..24 {
+            age(&mut rx, RECENT_STEP);
+            send(&mut rx, 10, 0);
+        }
+        assert_eq!(rx.recent_link().0, 0.0);
+        assert!(rx.recent.len() <= 22, "{} marks", rx.recent.len());
     }
 
     /// The christmas lobby's 36 objects in one message (1304 bytes, as
