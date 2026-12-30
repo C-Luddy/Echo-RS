@@ -426,6 +426,9 @@ struct Peer {
     pose_prev: Option<Vec<u8>>,
     /// The stamp of the newest `PLAYER_STATE` passed on (their clock, µs).
     state_stamp: Option<u64>,
+    /// What their last pose had them doing ([`pose_act`]): a change goes out
+    /// self-contained (`relative = false`) so a lost frame cannot stall it.
+    act_out: Option<u128>,
     poses_logged: (u64, u64),
     /// Combat match totals.
     cstats: CombatStats,
@@ -501,6 +504,26 @@ const PROPS_HZ: u64 = 45;
 /// A `PLAYER_STATE` stamped this far (µs) behind the last is no late one: the
 /// player's clock started again.
 const STATE_CLOCK_RESTART_US: u64 = 2_000_000;
+
+/// Where a `PLAYER_STATE` has its 28 flags, then the player each hand holds
+/// on to (`[slot u16][generation u16]`, ff for none; EchoDecomp's
+/// `PlayerState`), and the flags that are an act: stunned (0), invulnerable
+/// (3), either hand attached (5, 6), grabbing (7), blocking with the head or
+/// a hand (12-14).
+const ACT_AT: usize = 260;
+const ACT_FLAGS: u128 = 0b0111_0000_1110_1001;
+const ACT_HOLDS: u128 = (u64::MAX as u128) << 28;
+
+/// What a pose has the player doing to others: blocking, stunned, hands on
+/// something or someone. When this changes, the pose goes out self-contained
+/// (`relative = false`) so a dropped packet cannot stall a raised block or stun.
+fn pose_act(d: &[u8]) -> Option<u128> {
+    if d.len() != 64 {
+        return None;
+    }
+    let bits = u128::from_le_bytes(d[ACT_AT / 8..ACT_AT / 8 + 16].try_into().expect("16")) >> (ACT_AT % 8);
+    Some(bits & (ACT_FLAGS | ACT_HOLDS))
+}
 
 /// Percent of a player's poses that repeat the one before, from `same`
 /// of `all`.
@@ -685,6 +708,7 @@ impl Peer {
             poses_same: 0,
             pose_prev: None,
             state_stamp: None,
+            act_out: None,
             poses_logged: (0, 0),
             cstats: CombatStats::default(),
             on_payload: false,
@@ -865,6 +889,47 @@ impl TouchEntry {
 // (the tube countdown, the doors) run on this clock.
 /// Echo ages kept per player for the ping estimate (native keeps 450).
 const ECHO_SAMPLES: usize = 450;
+/// Echo ages outside `1..=ECHO_AGE_MAX_US` (2 s / 240 frames at 120 Hz) are
+/// dropped so a startup zero or multi-second hitch cannot distort `deviation`
+/// or overflow `u64` in `ping_estimate`.
+const ECHO_AGE_MAX_US: u64 = 2_000_000;
+/// Smart `GoalieWait`: base distance (m) from the goal centre within which a
+/// defender can plausibly make a save (goal diamond corners 1.56 m + arm reach
+/// + lunge), plus their closing speed over the window.
+const GOALIE_REACH_BASE_M: f32 = 5.5;
+/// Extra safety margin (µs) added to a nearby defender's measured RTT + jitter
+/// when sizing `GoalieWait` (covers client frame wait and small spikes).
+const GOALIE_MARGIN_US: u32 = 30_000;
+/// After a grab takes the disc from another player (when goalie ping advantage
+/// is off), how long the previous holder's in-flight disc states are still
+/// checked against the goals ([`Takeover`]).
+const TAKEOVER_WINDOW: Duration = Duration::from_millis(200);
+/// Largest round trip counted for takeover ordering (bounds lag-comp rewind).
+const TAKEOVER_MAX_RTT_US: u32 = 400_000;
+
+/// A grant that took the disc from another player while goalie ping advantage
+/// is off: if the previous holder's late disc state was sent before the catch
+/// (`now - shooter_rtt/2 < touched_at`) and crossed the goal plane, the goal
+/// stands instead of rubber-banding back out into the goalie's hand.
+#[derive(Clone)]
+struct Takeover {
+    from: u32,
+    to: u32,
+    generation: u32,
+    touched_at: Instant,
+    until: Instant,
+    /// The previous holder's last disc position and tracker before the catch,
+    /// kept separate so the catcher's own incoming states cannot overwrite the
+    /// shooter's goal segment or shot credit.
+    last_disc: Option<(i32, i32, i32)>,
+    tracker: DiscTracker,
+}
+
+/// Whether disc owner count `a` is ahead of `b` on the 0..14 ring.
+fn resets_ahead(a: u32, b: u32) -> bool {
+    let diff = (a % DISC_COUNTS + DISC_COUNTS - b % DISC_COUNTS) % DISC_COUNTS;
+    (1..=DISC_COUNTS / 2).contains(&diff)
+}
 
 /// Public arena: a lead this large ends the match (the mercy rule); the
 /// host can change it (mp_arena_rules).
@@ -1113,6 +1178,9 @@ struct Arena {
     disc_slot: Option<u64>,
     /// A disc in the goal while the goalie may still have had it.
     goalie_wait: Option<GoalieWait>,
+    /// The last grab that took the disc from another player (when goalie ping
+    /// advantage is off), so late pre-grab goal states can still score.
+    takeover: Option<Takeover>,
     /// The state of the goal the last granted grab was made with, by the
     /// grabber's own game.
     grab_goal: u16,
@@ -1240,6 +1308,7 @@ impl Arena {
             disc_warps: 1,
             disc_slot: None,
             goalie_wait: None,
+            takeover: None,
             grab_goal: 0,
             granted: u32::MAX,
             holder_state: None,
@@ -3227,29 +3296,41 @@ impl Session {
             let own = props::message_of(d, &own);
             self.props_of(from, set, SHARED_ENTRY + 1).observe(from, &own);
         }
-        self.relay_to(from, PHYSICS, key, &whole, Some(xmas));
+        self.relay_to(from, PHYSICS, key, &whole, Some(xmas), false);
         if !disc.is_empty() {
             let disc = props::message_of(d, &disc);
             self.props.observe(from, &disc);
-            self.relay_to(from, PHYSICS, key, &disc, Some(!xmas));
+            self.relay_to(from, PHYSICS, key, &disc, Some(!xmas), false);
         }
     }
 
     fn relay_mailbox(&mut self, from: SocketAddr, ty: u64, key: u64, data: &[u8]) {
+        self.relay_mailbox_mode(from, ty, key, data, false);
+    }
+
+    fn relay_mailbox_whole(&mut self, from: SocketAddr, ty: u64, key: u64, data: &[u8]) {
+        self.relay_mailbox_mode(from, ty, key, data, true);
+    }
+
+    fn relay_mailbox_mode(&mut self, from: SocketAddr, ty: u64, key: u64, data: &[u8], whole: bool) {
         let object = data.get(4..8).map_or(0, |b| u32::from_le_bytes(b.try_into().expect("4")));
         // The stock lobby's objects never reach a christmas player, nor theirs a stock one.
         let kind = (self.social && is_seasonal(ty, object)).then(|| self.in_xmas(from));
-        self.relay_to(from, ty, key, data, kind);
+        self.relay_to(from, ty, key, data, kind, whole);
     }
 
     /// Relay to the other players (`kind`: only those in the christmas
-    /// lobby, or only those who are not).
-    fn relay_to(&mut self, from: SocketAddr, ty: u64, key: u64, data: &[u8], kind: Option<bool>) {
+    /// lobby, or only those who are not; `whole`: encode against zero).
+    fn relay_to(&mut self, from: SocketAddr, ty: u64, key: u64, data: &[u8], kind: Option<bool>, whole: bool) {
         let body_state = is_body_state(ty);
         let sender = self.peers.get(&from).and_then(|p| p.slot);
         for (a, p) in self.peers.iter_mut() {
             if *a != from && p.stage == Stage::Joined && (!body_state || p.spawned()) && !p.hides(sender) && kind.is_none_or(|k| p.xmas == k) {
-                p.t.queue_relay(ty, key, data);
+                if whole {
+                    p.t.queue_relay_whole(ty, key, data);
+                } else {
+                    p.t.queue_relay(ty, key, data);
+                }
             }
         }
     }
@@ -3648,7 +3729,13 @@ impl Session {
             }
             return;
         }
-        self.relay_mailbox(from, ty, key, d);
+        let act_changed = ty == PLAYER_STATE
+            && pose_act(d).is_some_and(|act| self.peers.get_mut(&from).and_then(|p| p.act_out.replace(act)).is_some_and(|prev| prev != act));
+        if act_changed {
+            self.relay_mailbox_whole(from, ty, key, d);
+        } else {
+            self.relay_mailbox(from, ty, key, d);
+        }
     }
 
     /// Whether team-only voice is on for this match right now: public
@@ -3698,12 +3785,25 @@ impl Session {
             return;
         }
         // Taken, as native takes it, on the clock of the frame about to run
-        // (16,666 µs for a client on a LAN).
-        if echoed_us <= now {
-            if p.echo_ages.len() >= ECHO_SAMPLES {
-                p.echo_ages.pop_front();
+        // (16,666 µs for a client on a LAN). Using `self.frame_us + tick` when
+        // current prevents double-counting a tick if a packet arrives just
+        // after a wire boundary before `server_frame` runs; bounding to
+        // `1..=ECHO_AGE_MAX_US` prevents startup zeros or huge stalls from
+        // inflating `ping_estimate`'s deviation or overflowing `u64`.
+        let tick = wire_tick_us();
+        let next_us = if self.frame_us > 0 && now.saturating_sub(self.frame_us) <= tick {
+            self.frame_us + tick
+        } else {
+            now + tick
+        };
+        if echoed_us > 0 && echoed_us < next_us {
+            let age = next_us - echoed_us;
+            if age <= ECHO_AGE_MAX_US {
+                if p.echo_ages.len() >= ECHO_SAMPLES {
+                    p.echo_ages.pop_front();
+                }
+                p.echo_ages.push_back(age);
             }
-            p.echo_ages.push_back(now + wire_tick_us() - echoed_us);
         }
         if let Some(loss) = d.get(0x1c..0x20) {
             p.echo_loss.copy_from_slice(loss);
@@ -4374,6 +4474,46 @@ impl Session {
                     }
                 }
                 self.arena.grab_goal = acked;
+                // Diagnostic telemetry on interceptions/steals from another
+                // player: how old the grabber's view of the disc was and how
+                // far their closest hand was from the server's latest disc.
+                if e.owner != u32::MAX && e.owner != new_owner {
+                    let view_behind_ms = (e.sent > 0).then(|| e.sent.saturating_sub(stamp) / 1000);
+                    let rtt_ms = |a: Option<SocketAddr>| a.and_then(|a| self.peers.get(&a)).and_then(|p| p.rtt_us()).map(|u| (u + 500) / 1000);
+                    let prev_addr = self.slot_addr.get((e.owner & 0xffff) as usize).copied().flatten();
+                    let hand_dist_m = self.arena.disc_at.and_then(|disc| {
+                        let p = self.peers.get(&from)?;
+                        let (l, r) = hand_positions(p.tape_body.as_ref(), p.tape_pose.as_ref())?;
+                        let dm = disc.map(|v| v as f32 / 1000.0);
+                        let dist = |h: [f32; 3]| ((h[0] - dm[0]).powi(2) + (h[1] - dm[1]).powi(2) + (h[2] - dm[2]).powi(2)).sqrt();
+                        Some(dist(l).min(dist(r)))
+                    });
+                    if !e.held && (view_behind_ms.is_some_and(|ms| ms >= 150) || hand_dist_m.is_some_and(|d| d >= 1.5)) {
+                        info!(
+                            from_slot = e.owner & 0xffff,
+                            from_ping_ms = ?rtt_ms(prev_addr),
+                            to_slot = new_owner & 0xffff,
+                            to_ping_ms = ?rtt_ms(Some(from)),
+                            ?view_behind_ms,
+                            hand_dist_m = ?hand_dist_m.map(|d| (d * 100.0).round() / 100.0),
+                            "late thrown-disc interception"
+                        );
+                    } else {
+                        debug!(
+                            from_slot = e.owner & 0xffff,
+                            from_ping_ms = ?rtt_ms(prev_addr),
+                            to_slot = new_owner & 0xffff,
+                            to_ping_ms = ?rtt_ms(Some(from)),
+                            held = e.held,
+                            ?view_behind_ms,
+                            ?hand_dist_m,
+                            "disc taken from another player"
+                        );
+                    }
+                }
+                if !self.goalie_advantage_on() {
+                    self.note_takeover(from, new_owner, self.arena.disc_resets);
+                }
                 if self.arena.granted != new_owner {
                     self.arena.granted_at = Instant::now();
                 }
@@ -4465,14 +4605,140 @@ impl Session {
         }
     }
 
+    /// Whether goalie ping advantage is enabled for this arena match.
+    fn goalie_advantage_on(&self) -> bool {
+        if self.arena.private { self.arena.rules.goalie_ping_advantage() } else { self.arena.public().goalie_advantage }
+    }
+
+    /// How long (seconds) a goal into `goal_idx` should wait for a defender's
+    /// in-flight save before scoring.
+    ///
+    /// Returns 0 immediately when goalie ping advantage is off or when no
+    /// defending player is within reachable distance of the goal box; when a
+    /// defender *is* near the goal, bounds the wait to their measured RTT plus
+    /// jitter and safety margin (capped at `goalie_ping_window`) instead of
+    /// unconditionally holding every goal for 150 ms.
+    fn goalie_wait_secs(&self, goal_idx: usize) -> f32 {
+        let max_ms = self.arena.public().goalie_window_ms;
+        if !self.goalie_advantage_on() || max_ms <= 0.0 {
+            return 0.0;
+        }
+        let defending = if goal_idx == 0 { TEAM_BLUE } else { TEAM_ORANGE };
+        let goal_center = if goal_idx == 0 { goal::BLUE_GOAL.center } else { goal::ORANGE_GOAL.center };
+        let max_s = max_ms * 0.001;
+        let mut wait_ms: Option<f32> = None;
+        for p in self.peers.values().filter(|p| p.stage == Stage::Joined && p.team == defending) {
+            let reachable = match p.tape_body.as_deref().and_then(super::replay::decode_body) {
+                Some(b) => {
+                    let dx = [goal_center[0] - b.pos[0], goal_center[1] - b.pos[1], goal_center[2] - b.pos[2]];
+                    let dist = (dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2]).sqrt();
+                    let toward = if dist > 1e-4 {
+                        ((b.vel[0] * dx[0] + b.vel[1] * dx[1] + b.vel[2] * dx[2]) / dist).max(0.0)
+                    } else {
+                        0.0
+                    };
+                    dist <= GOALIE_REACH_BASE_M + toward * max_s
+                }
+                // Defender has not reported a body pose yet: err on keeping the window.
+                None => true,
+            };
+            if !reachable {
+                continue;
+            }
+            let needed = match p.t.raw_rtt_us() {
+                Some(rtt) => ((rtt.saturating_add(p.t.jitter_us()).saturating_add(GOALIE_MARGIN_US)) as f32 / 1000.0).min(max_ms),
+                None => max_ms,
+            };
+            wait_ms = Some(wait_ms.map_or(needed, |cur| cur.max(needed)));
+        }
+        wait_ms.unwrap_or(0.0) * 0.001
+    }
+
+    /// Record a grab that took the disc from another player while goalie ping
+    /// advantage is off, so the previous holder's in-flight disc states that
+    /// crossed the goal plane *before* the catch still score.
+    fn note_takeover(&mut self, from: SocketAddr, to: u32, generation: u32) {
+        let prev = self.arena.granted;
+        self.arena.takeover = None;
+        if prev == u32::MAX
+            || prev == to
+            || self.arena.phase != Phase::Playing
+            || self.arena.frozen.is_some()
+            || self.arena.server_disc
+            || !self.handle_present(prev)
+        {
+            return;
+        }
+        let Some(rtt) = self.peers.get(&from).and_then(|p| p.rtt_us()) else { return };
+        let now = Instant::now();
+        let half = Duration::from_micros(u64::from(rtt.min(TAKEOVER_MAX_RTT_US) / 2));
+        self.arena.takeover = Some(Takeover {
+            from: prev,
+            to,
+            generation,
+            touched_at: now.checked_sub(half).unwrap_or(now),
+            until: now + TAKEOVER_WINDOW,
+            last_disc: self.arena.last_disc,
+            tracker: self.arena.tracker.clone(),
+        });
+    }
+
+    /// A late disc state from the player the disc was just taken from (when
+    /// goalie ping advantage is off): if it was sent strictly before the catch
+    /// on the server's clock, test it against the goals (without relaying it).
+    fn replay_before_takeover(&mut self, from: SocketAddr, handle: u32, d: &[u8]) {
+        let Some(mut t) = self.arena.takeover.take() else { return };
+        let now = Instant::now();
+        if now > t.until || self.arena.phase != Phase::Playing || !self.arena.goals_armed || self.arena.frozen.is_some() || self.arena.server_disc || t.to != self.arena.granted {
+            return;
+        }
+        if t.from != handle {
+            self.arena.takeover = Some(t);
+            return;
+        }
+        let Some(rtt) = self.peers.get(&from).and_then(|p| p.rtt_us()) else {
+            return;
+        };
+        let half = Duration::from_micros(u64::from(rtt.min(TAKEOVER_MAX_RTT_US) / 2));
+        if now.checked_sub(half).unwrap_or(now) >= t.touched_at {
+            return;
+        }
+        let catcher = std::mem::replace(&mut self.arena.granted, handle);
+        let cur_last = std::mem::replace(&mut self.arena.last_disc, t.last_disc);
+        let cur_tracker = std::mem::replace(&mut self.arena.tracker, t.tracker);
+        let cur_holder = self.arena.holder_state.replace(d.to_vec());
+        let cur_at = self.arena.disc_at;
+        let cur_held = self.arena.disc_held;
+        let cur_owner = self.arena.disc_owner;
+        self.observe_disc(from, d);
+        if self.arena.frozen.is_some() {
+            // Goal stood: ensure the goal pin's owner count is ahead of the
+            // catcher's grant so the catcher snaps cleanly to the goal instead
+            // of keeping their local grabbed copy.
+            self.arena.granted = u32::MAX;
+            if !resets_ahead(self.arena.disc_resets, t.generation) {
+                self.arena.disc_resets = (t.generation + 1) % DISC_COUNTS;
+            }
+            debug!(scorer = handle & 0xffff, catcher = t.to & 0xffff, resets = self.arena.disc_resets, "takeover: disc entered goal before catch; goal stands");
+        } else {
+            t.last_disc = std::mem::replace(&mut self.arena.last_disc, cur_last);
+            t.tracker = std::mem::replace(&mut self.arena.tracker, cur_tracker);
+            self.arena.holder_state = cur_holder;
+            self.arena.disc_at = cur_at;
+            self.arena.disc_held = cur_held;
+            self.arena.disc_owner = cur_owner;
+            self.arena.granted = catcher;
+            self.arena.takeover = Some(t);
+        }
+    }
+
     /// The disc went into a goal. With the goalie's ping advantage (private:
     /// the RULES screen's; public: the host's `goalie_ping_advantage_public`)
-    /// the goal waits `goalie_ping_window` for a grab the goalie made before
-    /// it went in; else it is scored at once.
+    /// the goal waits up to `goalie_ping_window` (sized to nearby defenders)
+    /// for a grab the goalie made before it went in; else it is scored at once.
     fn disc_enters_goal(&mut self, goal_idx: usize, hit: [i32; 3], owner: u16, team: Option<u8>) {
-        let on = if self.arena.private { self.arena.rules.goalie_ping_advantage() } else { self.arena.public().goalie_advantage };
-        let left = self.arena.public().goalie_window_ms * 0.001;
-        if !on || left <= 0.0 {
+        let left = self.goalie_wait_secs(goal_idx);
+        if left <= 0.0 {
             self.score_goal(goal_idx, hit, owner, team, true);
             return;
         }
@@ -4536,6 +4802,9 @@ impl Session {
         let Some(p) = self.peers.get(&from) else { return };
         let handle = (u32::from(p.generation.unwrap_or(0)) << 16) | p.slot.unwrap_or(usize::MAX) as u32;
         if handle != self.arena.granted || p.slot != Some(usize::from(owner)) {
+            if p.slot == Some(usize::from(owner)) && !self.goalie_advantage_on() && self.arena.takeover.is_some() {
+                self.replay_before_takeover(from, handle, d);
+            }
             return;
         }
         self.check_disc(from, d);
@@ -4551,20 +4820,25 @@ impl Session {
         for e in self.touch.values_mut() {
             e.saw(sent, held, at.map(|v| v as f32 / 1000.0), now_us);
         }
-        // As native: with the next server frame, once.
-        self.relay_mailbox(from, PHYSICS, key, &f);
-        if held {
-            self.note_held_disc(from, key, &f);
-            self.arena.flight_fill = None;
-        } else {
-            self.arena.disc_fill = None;
-            self.note_flight(from, key, &f);
-        }
         if self.tape.is_some() {
             self.tape_disc = Some(f.clone());
         }
-        self.arena.holder_state = Some(f);
+        self.arena.holder_state = Some(f.clone());
         self.observe_disc(from, d);
+        // If this state scored immediately, the server now owns and pins the
+        // disc: don't also relay the shooter's raw overshoot copy. Otherwise
+        // relay self-contained (`relative = false`) so a lost packet never
+        // stalls the disc for a full RTT waiting on `ENCODING_FAIL`.
+        if !self.arena.server_disc && self.arena.frozen.is_none() {
+            self.relay_mailbox_whole(from, PHYSICS, key, &f);
+            if held {
+                self.note_held_disc(from, key, &f);
+                self.arena.flight_fill = None;
+            } else {
+                self.arena.disc_fill = None;
+                self.note_flight(from, key, &f);
+            }
+        }
     }
 
     /// A player handle (`gen << 16 | slot`) still names a joined player.
@@ -4764,14 +5038,40 @@ impl Session {
                 });
             }
         }
-        self.arena.goal_flight = if self.arena.holder_state.is_some() { (frame_hz() / 60).max(1) as u32 } else { 0 };
+        self.arena.goal_flight = u32::from(self.arena.holder_state.is_some());
         if self.arena.goal_flight == 0 {
             self.arena.warp_disc();
         }
+        // Clear the 45 Hz throttle so the post-goal flying state (and then the
+        // pinned disc on the following frame) goes out without a 22 ms wait.
+        self.arena.disc_slot = None;
         self.arena.disc_live = false;
         self.arena.last_disc = None;
         self.arena.tracker.reset();
-        self.arena.goal(self.arena.tick, blue_scored, g.points);
+        let goal_tick = self.arena.tick;
+        self.arena.goal(goal_tick, blue_scored, g.points);
+        // Emit the immediate `goal_tick` reliable goal events (`EV_GOAL_A`,
+        // `EV_GOAL_B`, `EV_GAME_SCORE`) right alongside `POST_SCORE` so they
+        // flush immediately instead of waiting for the next `arena_rules` tick.
+        let mut now_events = Vec::new();
+        self.arena.schedule.retain(|&(at, act)| {
+            if at <= goal_tick && let Act::Event(sym, module, filter) = act {
+                now_events.push((sym, module, filter));
+                false
+            } else {
+                true
+            }
+        });
+        let handles = self.handles;
+        let joined = self.joined();
+        for (sym, module, filter) in now_events {
+            let ev = component_event(sym, module, handles.for_module(module), filter);
+            for a in &joined {
+                if let Some(p) = self.peers.get_mut(a) {
+                    p.t.queue_reliable(COMPONENT_EVENT, &ev);
+                }
+            }
+        }
         // An overtime goal (private), or the lead reaching the mercy margin
         // (private: the rule; public: always 12), ends the round once the
         // celebration has played. Public has one round, so that ends the match.
@@ -5272,6 +5572,17 @@ impl Session {
         }
     }
 
+    /// Emit due reliable resends and queued reliable messages immediately
+    /// between server frames (grabs, stuns, goals), without touching the
+    /// mailbox channel.
+    pub fn flush_reliable(&mut self) {
+        let mut pkts = Vec::new();
+        for (a, p) in self.peers.iter_mut() {
+            p.t.flush_reliable(&mut pkts);
+            self.udp_out.extend(pkts.drain(..).map(|d| (*a, d)));
+        }
+    }
+
     /// The tick drive's service pass (every 10 ms): the state checks and the
     /// timed work.
     pub fn service(&mut self) {
@@ -5291,7 +5602,7 @@ impl Session {
     /// map switch and the replication wait after it, loadout saves, the
     /// spectators-only grace and a finished match's end.
     pub fn next_deadline(&self, now: Instant) -> Option<Instant> {
-        let peers = self.peers.values().flat_map(|p| [p.loadout_save_at, p.next_resave_at()]).flatten().min();
+        let peers = self.peers.values().flat_map(|p| [p.t.next_resend_at(), p.loadout_save_at, p.next_resave_at()]).flatten().min();
         let times = [
             peers,
             self.gear.next_due(now),
@@ -5326,6 +5637,7 @@ impl Session {
                 self.reliable_to(*a, o.ty, &o.body);
             }
         }
+        self.flush_reliable();
     }
 
     /// EchoCombat's post-match map buttons (VeilNet `C` WANT_MAP | `k`, map
@@ -6522,8 +6834,13 @@ impl Session {
                 let key = key_world_physics(wf, 0x10);
                 for a in &joined {
                     if let Some(p) = self.peers.get_mut(a) {
-                        p.t.queue_mailbox(PHYSICS, key, &d);
+                        p.t.queue_mailbox_whole(PHYSICS, key, &d);
                     }
+                }
+                if warp_after {
+                    // Emit the newly warped pinned disc on the very next frame
+                    // instead of waiting up to 22 ms for the next 45 Hz slot.
+                    self.arena.disc_slot = None;
                 }
             }
             if self.tape.is_some() {
@@ -11335,11 +11652,212 @@ mod server_mute_tests {
         s.goalie_window(0.2);
         assert!(s.arena.blue > 0 && s.arena.frozen.is_some(), "it was in already");
 
-        let (mut s, _) = private();
+        let (mut s, shooter, _) = shot_on_goal(40, 150);
+        s.arena.private = true;
+        s.arena.rules.set(rules::ROW_GOALIE_PING, 1);
+        s.on_mailbox(shooter, PHYSICS, 7, &disc_state(0, 37_000, 1_011_000));
+        assert!(s.arena.goalie_wait.is_some());
         s.goalie_window(0.1);
         assert_eq!(s.arena.blue, 0);
         s.goalie_window(0.06);
         assert!(s.arena.blue > 0, "the 150 ms are over");
+    }
+
+    fn body_state(slot: u16, pos: [f32; 3], vel: [f32; 3]) -> Vec<u8> {
+        let mut d = [0u8; 64];
+        d[0..2].copy_from_slice(&slot.to_le_bytes());
+        d[4..8].copy_from_slice(&super::super::gear::BODY_OBJECT);
+        super::super::replay::encode_body(&mut d, pos, [0.0, 0.0, 0.0, 1.0], vel);
+        d.to_vec()
+    }
+
+    /// Smart `GoalieWait`: an open net (no defender near the goal) scores with
+    /// 0 ms delay, while a nearby defender waits only their RTT + jitter + 30 ms
+    /// (capped at 150 ms), factoring closing speed into reachability.
+    #[test]
+    fn smart_goalie_wait_scores_open_nets_immediately_and_adapts_to_defender_rtt() {
+        // Open net: orange defender is at midfield (36 m from orange's goal).
+        let (mut s, shooter, goalie) = shot_on_goal(40, 120);
+        s.arena.private = true;
+        s.arena.rules.set(rules::ROW_GOALIE_PING, 1);
+        s.peers.get_mut(&goalie).unwrap().tape_body = Some(body_state(1, [0.0, 0.0, 0.0], [0.0; 3]));
+        s.on_mailbox(shooter, PHYSICS, 7, &disc_state(0, 37_000, 1_011_000));
+        assert!(s.arena.goalie_wait.is_none(), "open net scores without waiting");
+        assert_eq!(s.arena.blue, 2);
+        assert!(s.arena.frozen.is_some());
+
+        // Nearby 40 ms defender (6.5 m out, closing at 10 m/s -> within 5.5 + 1.5 m):
+        // waits ~70 ms (40 + 30), not the full 150 ms cap.
+        let (mut s, shooter, goalie) = shot_on_goal(40, 40);
+        s.arena.private = true;
+        s.arena.rules.set(rules::ROW_GOALIE_PING, 1);
+        s.peers.get_mut(&goalie).unwrap().tape_body = Some(body_state(1, [0.0, 0.0, 29.5], [0.0, 0.0, 10.0]));
+        s.on_mailbox(shooter, PHYSICS, 7, &disc_state(0, 37_000, 1_011_000));
+        assert!(s.arena.goalie_wait.is_some(), "closing defender is reachable");
+        s.goalie_window(0.05);
+        assert_eq!(s.arena.blue, 0, "still inside 70 ms adaptive window");
+        s.goalie_window(0.03);
+        assert_eq!(s.arena.blue, 2, "scored once 70 ms adaptive window elapsed");
+
+        // Same 6.5 m defender moving AWAY from goal: out of reach -> 0 ms.
+        let (mut s, shooter, goalie) = shot_on_goal(40, 120);
+        s.arena.private = true;
+        s.arena.rules.set(rules::ROW_GOALIE_PING, 1);
+        s.peers.get_mut(&goalie).unwrap().tape_body = Some(body_state(1, [0.0, 0.0, 29.5], [0.0, 0.0, -5.0]));
+        s.on_mailbox(shooter, PHYSICS, 7, &disc_state(0, 37_000, 1_011_000));
+        assert!(s.arena.goalie_wait.is_none() && s.arena.blue == 2);
+    }
+
+    /// With goalie ping advantage OFF, a higher-ping shooter's in-flight goal
+    /// state sent strictly before a lower-ping goalie's grab still scores (even
+    /// if the goalie's own disc state already arrived), advancing `disc_resets`
+    /// past the grab; with goalie ping advantage ON, `Takeover` stays inactive.
+    #[test]
+    fn takeover_lets_pre_grab_goal_stand_when_goalie_advantage_is_off() {
+        let (mut s, shooter, goalie) = shot_on_goal(120, 20);
+        s.arena.private = true;
+        s.arena.rules.set(rules::ROW_GOALIE_PING, 0);
+        goalie_grabs(&mut s, goalie, 1_000_000, 0);
+        let grab_gen = s.arena.disc_resets;
+        assert!(s.arena.takeover.is_some());
+        // Goalie's own disc state pulls away from goal before the shooter's
+        // pre-grab packet finishes traversing the wire.
+        s.on_mailbox(goalie, PHYSICS, 9, &disc_state(1, 33_000, 1_005_000));
+        assert_eq!(s.arena.last_disc, Some((0, 0, 33_000)));
+        // Shooter's goal-crossing packet arrives (120 ms RTT => sent 60 ms ago,
+        // strictly before goalie's catch 10 ms ago).
+        s.on_mailbox(shooter, PHYSICS, 7, &disc_state(0, 37_000, 1_011_000));
+        assert_eq!(s.arena.blue, 2, "pre-grab goal stands");
+        assert!(s.arena.frozen.is_some() && s.arena.server_disc);
+        assert!(resets_ahead(s.arena.disc_resets, grab_gen), "resets moved past catcher's grant");
+
+        // With goalie ping advantage ON, takeover does not override the grab.
+        let (mut s, shooter, goalie) = shot_on_goal(120, 20);
+        s.arena.private = true;
+        s.arena.rules.set(rules::ROW_GOALIE_PING, 1);
+        goalie_grabs(&mut s, goalie, 1_000_000, 0);
+        assert!(s.arena.takeover.is_none());
+        s.on_mailbox(shooter, PHYSICS, 7, &disc_state(0, 37_000, 1_011_000));
+        assert_eq!(s.arena.blue, 0);
+        assert!(s.arena.frozen.is_none());
+    }
+
+    /// Immediate goal signaling & pinning: `POST_SCORE` and the `goal_tick`
+    /// events (`EV_GOAL_A`/`EV_GOAL_B`/`EV_GAME_SCORE`) are queued right in
+    /// `score_goal`, the shooter's overshoot copy is not relayed, and the
+    /// server emits 1 flying frame followed immediately by the warped pinned
+    /// disc on the next frame without waiting for the 45 Hz throttle.
+    #[test]
+    fn score_goal_emits_goal_events_immediately_and_pins_without_45hz_wait() {
+        let (mut s, shooter, goalie) = shot_on_goal(40, 40);
+        s.arena.private = true;
+        s.arena.rules.set(rules::ROW_GOALIE_PING, 0);
+        for p in s.peers.values_mut() {
+            p.equipment = Some(vec![1; 56]);
+            p.t.queued_reliable.clear();
+            p.t.queued_mailbox.clear();
+        }
+        // Pre-fill `disc_slot` to the exact slot of `frame_us = 1_000_000`
+        // (slot 45) so we prove `score_goal` and `warp_after` bypass the 22 ms wait.
+        s.frame_us = 1_000_000;
+        s.arena.disc_slot = Some(s.frame_us * PROPS_HZ / 1_000_000);
+        s.on_mailbox(shooter, PHYSICS, 7, &disc_state(0, 37_000, 1_011_000));
+        assert_eq!(s.arena.blue, 2);
+        // Overshoot shooter disc was NOT relayed to the goalie.
+        assert!(queued(&s, goalie, PHYSICS).is_empty(), "overshoot state not relayed");
+        // Reliable goal messages are already queued before `arena_rules` runs.
+        let rel = &s.peers[&goalie].t.queued_reliable;
+        assert!(rel.iter().any(|(ty, _)| *ty == POST_SCORE), "POST_SCORE immediate");
+        let events: Vec<u64> = rel
+            .iter()
+            .filter(|(ty, d)| *ty == COMPONENT_EVENT && d.len() >= 16)
+            .map(|(_, d)| u64::from_le_bytes(d[0..8].try_into().unwrap()))
+            .collect();
+        assert!(events.contains(&EV_GOAL_A) && events.contains(&EV_GOAL_B) && events.contains(&EV_GAME_SCORE), "goal events immediate: {events:x?}");
+
+        // Frame 1 (1_000_000 µs, slot 45): emits the 1 flying frame.
+        s.arena_rules();
+        let f1 = queued(&s, goalie, PHYSICS);
+        assert_eq!(f1.len(), 1, "flying frame emitted immediately");
+        let warp1 = f1[0][24] >> 4;
+        assert_eq!(s.arena.goal_flight, 0);
+
+        // Frame 2 (1_008_333 µs, STILL slot 45): emits the warped pinned disc immediately.
+        s.peers.get_mut(&goalie).unwrap().t.queued_mailbox.clear();
+        s.frame_us = 1_008_333;
+        assert_eq!(1_008_333 * PROPS_HZ / 1_000_000, 1_000_000 * PROPS_HZ / 1_000_000);
+        s.arena_rules();
+        let f2 = queued(&s, goalie, PHYSICS);
+        assert_eq!(f2.len(), 1, "pinned disc emitted on very next frame without 45 Hz wait");
+        let warp2 = f2[0][24] >> 4;
+        assert_eq!(warp2, (warp1 + 1) % DISC_COUNTS as u8, "pinned disc carries bumped warp count");
+        assert_eq!(msg::disc_transform(&f2[0]).map(|(_, x, y, z)| (x, y, z)), s.arena.frozen);
+    }
+
+    /// `on_ping_response` ignores startup zeros and >2 s stalls, and uses
+    /// `self.frame_us + tick` when current so boundary arrivals don't add an
+    /// extra 8.33 ms tick.
+    #[test]
+    fn ping_response_ignores_zero_and_outlier_ages_and_avoids_double_tick() {
+        let (mut s, a) = arena_with(&[(0, TEAM_BLUE)]);
+        let (_, now) = s.clock();
+        let tick = wire_tick_us();
+        s.frame_us = now;
+        let send = |s: &mut Session, echoed: u64, token: u64| {
+            let mut d = [0u8; 32];
+            d[8..16].copy_from_slice(&echoed.to_le_bytes());
+            d[16..24].copy_from_slice(&token.to_le_bytes());
+            s.on_ping_response(a[0], &d);
+        };
+        send(&mut s, 0, 1);
+        assert!(s.peers[&a[0]].echo_ages.is_empty(), "zero echo ignored");
+        send(&mut s, now.saturating_sub(ECHO_AGE_MAX_US + 500_000), 2);
+        assert!(s.peers[&a[0]].echo_ages.is_empty(), ">2 s outlier ignored");
+        send(&mut s, now, 3);
+        assert_eq!(s.peers[&a[0]].echo_ages.len(), 1);
+        assert_eq!(s.peers[&a[0]].echo_ages[0], tick, "current frame echo is 1 tick");
+    }
+
+    /// Block/stun/grab transitions on `PLAYER_STATE` and Arena disc `PHYSICS`
+    /// go out self-contained (`relative = false`) so a lost packet never stalls
+    /// a block, stun, or disc flight.
+    #[test]
+    fn pose_act_transition_and_disc_send_self_contained() {
+        let (mut s, shooter, goalie) = shot_on_goal(40, 40);
+        for p in s.peers.values_mut() {
+            p.equipment = Some(vec![1; 56]);
+            p.t.queued_mailbox.clear();
+            p.t.queued_mailbox_whole.clear();
+        }
+        // Arena disc `PHYSICS` is always marked self-contained on relay.
+        s.on_mailbox(shooter, PHYSICS, 7, &disc_state(0, 34_500, 1_005_000));
+        assert_eq!(queued(&s, goalie, PHYSICS).len(), 1);
+        assert!(s.peers[&goalie].t.queued_mailbox_whole.contains(&(7, PHYSICS)));
+        s.peers.get_mut(&goalie).unwrap().t.queued_mailbox.clear();
+        s.peers.get_mut(&goalie).unwrap().t.queued_mailbox_whole.clear();
+        let pose = |stamp: u64, block_head: bool| {
+            let mut d = [0u8; 64];
+            d[8..16].copy_from_slice(&stamp.to_le_bytes());
+            if block_head {
+                d[34] |= 0x01; // bit 272 = ACT_AT (260) + bit 12 (head block)
+            }
+            d
+        };
+        // First pose (normal): relayed and delta-encoded.
+        s.on_mailbox(shooter, PLAYER_STATE, 11, &pose(10_000, false));
+        assert_eq!(queued(&s, goalie, PLAYER_STATE).len(), 1);
+        assert!(!s.peers[&goalie].t.queued_mailbox_whole.contains(&(11, PLAYER_STATE)));
+        // Raising block flips `pose_act`: self-contained!
+        s.peers.get_mut(&goalie).unwrap().t.queued_mailbox.clear();
+        s.on_mailbox(shooter, PLAYER_STATE, 11, &pose(20_000, true));
+        assert_eq!(queued(&s, goalie, PLAYER_STATE).len(), 1);
+        assert!(s.peers[&goalie].t.queued_mailbox_whole.contains(&(11, PLAYER_STATE)));
+        // Steady block on next frame: relayed and back to delta-encoded.
+        s.peers.get_mut(&goalie).unwrap().t.queued_mailbox.clear();
+        s.peers.get_mut(&goalie).unwrap().t.queued_mailbox_whole.clear();
+        s.on_mailbox(shooter, PLAYER_STATE, 11, &pose(30_000, true));
+        assert_eq!(queued(&s, goalie, PLAYER_STATE).len(), 1);
+        assert!(!s.peers[&goalie].t.queued_mailbox_whole.contains(&(11, PLAYER_STATE)));
     }
 
     /// The server's own disc as native sends it: 45 times a second, its warp

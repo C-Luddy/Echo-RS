@@ -625,14 +625,14 @@ async fn udp_play(s: &SessionSuccess, xpid: XpId, id: u16, hold: Duration, net: 
                             _ => {}
                         }
                     }
+                    if m.type_ == JOIN_ACCEPTED && m.data.len() >= 17 {
+                        handle = [m.data[1], m.data[2], m.data[9], m.data[10]];
+                    }
                     if wardrobe.on {
                         use crate::engine::msg::{ITEM_EQUIPPED, LOADOUT_REQUEST, LOADOUT_RESPONSE, SAVE_LOADOUT_SUCCESS};
                         let of = m.data.first().copied().unwrap_or(0);
                         let after = |t: Option<Instant>| t.map_or_else(String::new, |t| format!(", {} ms after the equip", t.elapsed().as_millis()));
                         match m.type_ {
-                            JOIN_ACCEPTED if m.data.len() >= 17 => {
-                                handle = [m.data[1], m.data[2], m.data[9], m.data[10]];
-                            }
                             LOADOUT_REQUEST if m.data.len() == 4 && m.data[..2] == handle[..2] => {
                                 t.queue_reliable(LOADOUT_RESPONSE, &wardrobe.loadout(u16::from(of)));
                             }
@@ -675,12 +675,12 @@ async fn udp_play(s: &SessionSuccess, xpid: XpId, id: u16, hold: Duration, net: 
                     if m.type_ == crate::engine::msg::PHYSICS && let Some(b) = bot.as_mut() {
                         b.on_disc(&m.data);
                     }
-                    if m.type_ != PLAYER_STATE || m.data.len() < 14 {
+                    if m.type_ != PLAYER_STATE || m.data.len() < 16 {
                         continue;
                     }
                     r.relayed += 1;
-                    let from = u16::from_le_bytes([m.data[12], m.data[13]]);
-                    let sent = u64::from_le_bytes(m.data[4..12].try_into().expect("8 bytes"));
+                    let from = u16::from_le_bytes([m.data[4], m.data[5]]);
+                    let sent = u64::from_le_bytes(m.data[8..16].try_into().expect("8 bytes"));
                     if from == id {
                         continue;
                     }
@@ -694,9 +694,10 @@ async fn udp_play(s: &SessionSuccess, xpid: XpId, id: u16, hold: Duration, net: 
                 if r.accepted {
                     seq = seq.wrapping_add(1);
                     let mut state = [0u8; 64];
-                    state[..4].copy_from_slice(&seq.to_le_bytes());
-                    state[4..12].copy_from_slice(&stamp_us().to_le_bytes());
-                    state[12..14].copy_from_slice(&id.to_le_bytes());
+                    state[0..4].copy_from_slice(&handle);
+                    state[4..6].copy_from_slice(&id.to_le_bytes());
+                    state[8..16].copy_from_slice(&stamp_us().to_le_bytes());
+                    state[16..20].copy_from_slice(&seq.to_le_bytes());
                     t.queue_mailbox(PLAYER_STATE, u64::from(id) + 1, &state);
                     // A loadout save now and then: the server's save waits
                     // on a timer of its own (its event drive's deadline wake).

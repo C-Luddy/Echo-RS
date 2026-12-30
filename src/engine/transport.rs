@@ -11,7 +11,7 @@
 //! The primitives (packet crypto, header bits, message codec) are in
 //! `crate::wire`.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use crate::wire::codec::{DecodedMessage, MessageDecoder, MessageEncoder};
@@ -158,6 +158,9 @@ pub struct Transport {
     dstid: u8,
     pub queued_reliable: Vec<(u64, Vec<u8>)>,
     pub queued_mailbox: Vec<(u64, u64, Vec<u8>)>,
+    /// Mailbox `(key, type)` pairs queued for this frame that must go out
+    /// self-contained (`relative = false` on their existing ECE id).
+    pub(crate) queued_mailbox_whole: HashSet<(u64, u64)>,
     /// Join trace: every message type queued to this peer (type, mailbox, len) -> count.
     pub trace: bool,
     pub sent_types: HashMap<(u64, bool, usize), u32>,
@@ -327,6 +330,7 @@ impl Transport {
             dstid: 0xff,
             queued_reliable: Vec::new(),
             queued_mailbox: Vec::new(),
+            queued_mailbox_whole: HashSet::new(),
             trace: false,
             sent_types: HashMap::new(),
             ack_owed: false,
@@ -612,11 +616,25 @@ impl Transport {
         self.queued_mailbox.push((ty, key, data.to_vec()));
     }
 
+    /// Like `queue_mailbox`, but encoded against zero (`relative = false`) so
+    /// a lost prior frame cannot stall decoding of this update.
+    pub fn queue_mailbox_whole(&mut self, ty: u64, key: u64, data: &[u8]) {
+        self.queued_mailbox_whole.insert((key, ty));
+        self.queue_mailbox(ty, key, data);
+    }
+
     /// A record another player sent, relayed to this one: queued like any
     /// mailbox record, and timed from now until it goes out.
     pub fn queue_relay(&mut self, ty: u64, key: u64, data: &[u8]) {
         self.relay_queued.get_or_insert_with(Instant::now);
         self.queue_mailbox(ty, key, data);
+    }
+
+    /// Like `queue_relay`, but self-contained (`relative = false`) for
+    /// loss-resilient disc states and block/stun pose transitions.
+    pub fn queue_relay_whole(&mut self, ty: u64, key: u64, data: &[u8]) {
+        self.queued_mailbox_whole.insert((key, ty));
+        self.queue_relay(ty, key, data);
     }
 
     /// This peer's traffic and relay waits since the last call.
@@ -678,7 +696,6 @@ impl Transport {
     }
 
     /// When the next reliable resend is due, if anything waits for an ack.
-    #[cfg(test)]
     pub fn next_resend_at(&self) -> Option<Instant> {
         let rto = self.rto();
         self.retained.iter().map(|r| r.due(rto)).min()
@@ -711,13 +728,39 @@ impl Transport {
 
     /// Build every datagram owed this frame, in native's order: the mailbox
     /// frame, resends and new reliable frames, and a bare ack if nothing else
-    /// carries it. Native sends nothing between its frames.
+    /// carries it.
     pub fn flush(&mut self, out: &mut Vec<Vec<u8>>) {
         let start = out.len();
         let now = Instant::now();
         self.report_undecoded();
         self.flush_mailbox(now, out);
+        self.flush_reliable_at(now, out);
 
+        if out.len() > start {
+            self.ack_owed = false;
+        } else if self.ack_owed {
+            self.ack_owed = false;
+            let mut plain = vec![0u8; 8];
+            let hdr = self.header(false, false, self.mb_next, self.mb_encoded);
+            Self::stamp(&mut plain, hdr);
+            self.seal(&plain, out);
+        }
+    }
+
+    /// Emit due reliable resends and newly queued reliable messages right away
+    /// between server frames, without touching the mailbox channel. Reliable
+    /// frames carry their own sequence ring (`rel_next`) and in-order
+    /// reassembly (`parked`), so flushing them immediately cannot reorder or
+    /// drop mailbox state frames.
+    pub fn flush_reliable(&mut self, out: &mut Vec<Vec<u8>>) {
+        let start = out.len();
+        self.flush_reliable_at(Instant::now(), out);
+        if out.len() > start {
+            self.ack_owed = false;
+        }
+    }
+
+    fn flush_reliable_at(&mut self, now: Instant, out: &mut Vec<Vec<u8>>) {
         // Resends first, restamped with current acks.
         let rto = self.rto();
         let mut resend = Vec::new();
@@ -770,16 +813,6 @@ impl Transport {
                 self.rel_ece_pending = true;
                 self.mb_ece_pending = true;
             }
-        }
-
-        if out.len() > start {
-            self.ack_owed = false;
-        } else if self.ack_owed {
-            self.ack_owed = false;
-            let mut plain = vec![0u8; 8];
-            let hdr = self.header(false, false, self.mb_next, self.mb_encoded);
-            Self::stamp(&mut plain, hdr);
-            self.seal(&plain, out);
         }
     }
 
@@ -854,14 +887,20 @@ impl Transport {
             self.mb_encoded = true;
             self.mb_ece_pending = false;
         }
+        let whole = std::mem::take(&mut self.queued_mailbox_whole);
         let mut newest: BTreeMap<(u64, u64), Vec<u8>> = BTreeMap::new();
         for (ty, key, data) in self.queued_mailbox.drain(..) {
             newest.insert((key, ty), data);
         }
         self.mb_enc.begin_frame();
         for ((key, ty), data) in newest {
-            if !self.mb_enc.encode(ty, key, &data) {
+            let is_whole = whole.contains(&(key, ty));
+            let ok = if is_whole { self.mb_enc.encode_self_contained(ty, key, &data) } else { self.mb_enc.encode(ty, key, &data) };
+            if !ok {
                 // Past 256: with the next frame.
+                if is_whole {
+                    self.queued_mailbox_whole.insert((key, ty));
+                }
                 self.queued_mailbox.push((ty, key, data));
             }
         }
@@ -1229,5 +1268,53 @@ mod tests {
         assert!(w.packets_per_s > 0.0 && w.mb_packets_per_s > 0.0);
         let w = tx.window();
         assert_eq!(w.relay_samples, 0, "the window starts over");
+    }
+
+    /// Immediate reliable flush sends reliable traffic without emitting or
+    /// advancing the mailbox channel.
+    #[test]
+    fn flush_reliable_leaves_mailbox_untouched() {
+        let (mut tx, mut rx) = pair();
+        tx.queue_mailbox(0x1234, 7, &[1; 16]);
+        tx.queue_reliable(0x55, &[9; 8]);
+        let mut out = Vec::new();
+        tx.flush_reliable(&mut out);
+        assert_eq!(out.len(), 1);
+        let got = rx.receive(&out[0]).unwrap();
+        assert_eq!(got.reliable.len(), 1);
+        assert!(got.mailbox.is_empty());
+        assert_eq!(tx.mb_next, 0, "mailbox frame counter did not move");
+        assert_eq!(tx.queued_mailbox.len(), 1, "mailbox record still waits for the server frame");
+    }
+
+    /// A self-contained mailbox update (`queue_mailbox_whole`) decodes
+    /// immediately even if the previous frame on that id was dropped.
+    #[test]
+    fn whole_mailbox_recovers_without_encoding_fail() {
+        use crate::engine::msg::ENABLE_COMPRESSION;
+        let (mut server, mut player) = pair();
+        let mut out = Vec::new();
+        server.queue_reliable(ENABLE_COMPRESSION, &[]);
+        server.flush(&mut out);
+        for p in out.drain(..) {
+            player.receive(&p);
+        }
+        let step = |server: &mut Transport, player: &mut Transport, b: u8, whole: bool, arrives: bool| -> Option<u8> {
+            let mut pkts = Vec::new();
+            if whole {
+                server.queue_mailbox_whole(0x1234, 7, &[b; 64]);
+            } else {
+                server.queue_mailbox(0x1234, 7, &[b; 64]);
+            }
+            server.flush(&mut pkts);
+            let got: Vec<u8> = pkts.iter().filter(|_| arrives).filter_map(|p| player.receive(p)).flat_map(|r| r.mailbox).map(|m| m.data[0]).collect();
+            got.first().copied()
+        };
+        assert_eq!(step(&mut server, &mut player, 1, false, true), Some(1));
+        assert_eq!(step(&mut server, &mut player, 2, false, false), None);
+        assert_eq!(step(&mut server, &mut player, 3, true, true), Some(3), "self-contained decodes despite lost frame 2");
+        assert_eq!(player.stats.undecoded, 0);
+        assert_eq!(step(&mut server, &mut player, 4, false, true), Some(4), "subsequent delta decodes cleanly");
+        assert_eq!(player.stats.undecoded, 0);
     }
 }

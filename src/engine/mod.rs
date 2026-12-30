@@ -34,7 +34,7 @@ pub mod xmas;
 
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use link::Link;
@@ -77,6 +77,114 @@ pub enum Drive {
 /// How long after a wire frame boundary the frame clock ticks: enough that
 /// the frame has begun when the sessions read the clock.
 const FRAME_WAKE_MARGIN_US: u64 = 100;
+/// Final spin-wait window (µs) while at least one session has connected peers,
+/// absorbing OS sleep overshoot without burning CPU while idle.
+#[cfg(windows)]
+const FRAME_SPIN_US: u64 = 700;
+#[cfg(not(windows))]
+const FRAME_SPIN_US: u64 = 400;
+
+/// Running instances with at least one connected peer (enables the short final
+/// spin in `frame_ticks`).
+static ACTIVE_FRAME_SESSIONS: AtomicUsize = AtomicUsize::new(0);
+
+/// Tracks whether this `serve` task currently counts toward `ACTIVE_FRAME_SESSIONS`.
+struct ActiveClock(bool);
+impl ActiveClock {
+    fn set(&mut self, on: bool) {
+        if self.0 != on {
+            self.0 = on;
+            if on {
+                ACTIVE_FRAME_SESSIONS.fetch_add(1, Ordering::Relaxed);
+            } else {
+                ACTIVE_FRAME_SESSIONS.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+impl Drop for ActiveClock {
+    fn drop(&mut self) {
+        self.set(false);
+    }
+}
+
+#[cfg(windows)]
+struct HighResSleeper(isize);
+
+#[cfg(windows)]
+impl HighResSleeper {
+    fn new() -> Self {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateWaitableTimerExW(
+                attrs: *const std::ffi::c_void,
+                name: *const u16,
+                flags: u32,
+                desired_access: u32,
+            ) -> isize;
+        }
+        const HIGH_RESOLUTION: u32 = 0x0000_0002;
+        const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+        // SAFETY: null pointers ask for an unnamed timer with default security.
+        let h = unsafe { CreateWaitableTimerExW(std::ptr::null(), std::ptr::null(), HIGH_RESOLUTION, TIMER_ALL_ACCESS) };
+        Self(h)
+    }
+
+    fn sleep_us(&self, us: u64) {
+        if self.0 == 0 {
+            std::thread::sleep(Duration::from_micros(us));
+            return;
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetWaitableTimer(
+                timer: isize,
+                due_time: *const i64,
+                period: i32,
+                completion: *const std::ffi::c_void,
+                arg: *const std::ffi::c_void,
+                resume: i32,
+            ) -> i32;
+            fn WaitForSingleObject(handle: isize, millis: u32) -> u32;
+        }
+        let due = -((us.min(i64::MAX as u64 / 10) as i64) * 10);
+        // SAFETY: valid waitable timer handle created in `new`, stack-local due time.
+        let ok = unsafe { SetWaitableTimer(self.0, &due, 0, std::ptr::null(), std::ptr::null(), 0) };
+        if ok != 0 {
+            unsafe { WaitForSingleObject(self.0, 0xFFFF_FFFF) };
+        } else {
+            std::thread::sleep(Duration::from_micros(us));
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HighResSleeper {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn CloseHandle(handle: isize) -> i32;
+            }
+            // SAFETY: closing the handle created in `new`.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+#[cfg(not(windows))]
+struct HighResSleeper;
+
+#[cfg(not(windows))]
+impl HighResSleeper {
+    fn new() -> Self {
+        Self
+    }
+
+    fn sleep_us(&self, us: u64) {
+        std::thread::sleep(Duration::from_micros(us));
+    }
+}
 
 /// Wakes in event drive come at least this far apart, so a deadline that
 /// stays in the past cannot spin the loop.
@@ -192,6 +300,7 @@ fn frame_ticks() -> watch::Receiver<u64> {
             let (tx, _) = watch::channel(0u64);
             let ticker = tx.clone();
             let run = move || {
+                let sleeper = HighResSleeper::new();
                 // When this tick is due, before snapping to a wire boundary
                 // (below 120 Hz a tick spans several wire frames, unevenly).
                 let mut ideal = session::wire_boundary_at_or_after(session::clock_now_us());
@@ -200,14 +309,27 @@ fn frame_ticks() -> watch::Receiver<u64> {
                     let tick = session::wire_tick_us();
                     let now = session::clock_now_us();
                     let mut boundary = session::wire_boundary_at_or_after(ideal.saturating_sub(tick / 4));
-                    if boundary + FRAME_WAKE_MARGIN_US <= now {
-                        // Late (the thread was not scheduled): on to the next.
-                        boundary = session::wire_boundary_at_or_after(now);
+                    if boundary + tick <= now {
+                        // Missed a whole wire frame (OS paused us): jump to the
+                        // current frame and fire immediately instead of skipping
+                        // forward to the next boundary.
+                        let next = session::wire_boundary_at_or_after(now + 1);
+                        boundary = next.saturating_sub(tick);
                         ideal = boundary;
                     }
                     let wake = boundary + FRAME_WAKE_MARGIN_US;
                     if wake > now {
-                        std::thread::sleep(Duration::from_micros(wake - now));
+                        let active = ACTIVE_FRAME_SESSIONS.load(Ordering::Relaxed) > 0;
+                        let spin = if active { FRAME_SPIN_US } else { 0 };
+                        let sleep_for = (wake - now).saturating_sub(spin);
+                        if sleep_for > 0 {
+                            sleeper.sleep_us(sleep_for);
+                        }
+                        if active {
+                            while session::clock_now_us() < wake {
+                                std::hint::spin_loop();
+                            }
+                        }
                     }
                     ticker.send_modify(|n| *n = n.wrapping_add(1));
                 }
@@ -257,6 +379,7 @@ async fn serve(idx: u32, port: u16, socket: &UdpSocket, mut link: Link, stop: &m
     let mut wakes: u64 = 0;
     let mut wakes_logged = Instant::now();
     let mut published = (Instant::now(), false);
+    let mut active_clock = ActiveClock(false);
     // How often the backend dropped the running match without a kick.
     let mut dropped = 0u32;
     loop {
@@ -276,6 +399,7 @@ async fn serve(idx: u32, port: u16, socket: &UdpSocket, mut link: Link, stop: &m
         // finished match's close). A connecting player's first packet makes
         // a peer, and the frames resume.
         let frames_on = session.as_ref().is_some_and(|s| !event || s.peer_count() > 0);
+        active_clock.set(session.as_ref().is_some_and(|s| s.peer_count() > 0));
         // Event drive: sleep to the earliest timed work (or the idle end).
         let now = Instant::now();
         let wake = if event {
@@ -358,8 +482,10 @@ async fn serve(idx: u32, port: u16, socket: &UdpSocket, mut link: Link, stop: &m
                         Err(_) => break,
                     }
                 }
-                // Answers go out with the next server frame (native).
+                // Reliable answers (grabs, stuns, goals) go out immediately on
+                // their own channel; mailbox state still waits for `server_frame`.
                 if let Some(s) = session.as_mut() {
+                    s.flush_reliable();
                     send_udp(socket, s).await;
                     outbox.append(&mut s.fleet_out);
                 }
@@ -393,6 +519,7 @@ async fn serve(idx: u32, port: u16, socket: &UdpSocket, mut link: Link, stop: &m
                             info!(instance = idx, port, lobby = %s.info.lobby, events = n, "open-doors: the match's reached doors sent again");
                         }
                     }
+                    s.flush_reliable();
                     send_udp(socket, s).await;
                 }
             }
