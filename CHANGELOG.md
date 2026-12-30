@@ -48,6 +48,10 @@ launcher share one version number.
   `--probe-udp` so relayed player states are no longer dropped by the server's
   monotonic stamp check.
 
+### Changed
+- Launcher updates now come from `echovrce/Echo-RS` (preparing for the
+  repository migration from `echo-vrce/Echo-RS`).
+
 ### Added
 - Diagnostic logging (`late thrown-disc interception`) recording `view_behind_ms`,
   `hand_dist_m`, and both players' pings when a thrown disc is intercepted with
