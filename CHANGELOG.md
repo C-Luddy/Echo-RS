@@ -16,6 +16,11 @@ launcher share one version number.
 - The launcher records arena matches by default (kept for 7 days) when there is
   a `central.json`. For everybody else the default stays off.
 
+### Fixed
+- The launcher finds its updates again after the move to EchoVRCE. It refused
+  them with "unexpected download address", as GitHub writes the name with
+  capitals. Launchers up to 0.9.6 have to be updated by hand once.
+
 ## 0.9.6 (2026-12-29)
 
 ### Fixed
