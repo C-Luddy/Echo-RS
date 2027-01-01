@@ -487,6 +487,29 @@ pub mod tests {
         assert_eq!((left[..4].to_vec(), props::first_body(&left).unwrap().p), (vec![0xff; 4], there));
     }
 
+    /// Guards taking a map's object from another player: his own request works at the first try, one in his name does not.
+    #[test]
+    fn a_crate_is_taken_from_another_player_at_the_first_try() {
+        let (mut s, [first, second], set) = own_map("mpl_own_crate_taken_test");
+        s.loose_frame(0, 1_000_000);
+        let ask = |s: &mut Session, from: SocketAddr, who: u8, believed: u32| {
+            let mut d = [0u8; 0x30];
+            d[..4].copy_from_slice(&set.to_le_bytes());
+            d[4] = 1;
+            (d[8], d[0x0c]) = (who, who);
+            d[0x10..0x14].copy_from_slice(&believed.to_le_bytes());
+            d[0x14] = CRATE as u8;
+            d[0x18..0x20].fill(0xff);
+            d[0x20] = 1;
+            s.on_touch(from, &d);
+            s.touch[&(u64::from(set), u32::from(CRATE))].owner
+        };
+        assert_eq!(ask(&mut s, first, 0, u32::MAX), 0);
+        s.possessions();
+        assert_eq!(ask(&mut s, first, 1, 0), 0, "asked for by somebody else");
+        assert_eq!(ask(&mut s, second, 1, 0), 1);
+    }
+
     /// Bug: a zone that heals and the regeneration took turns with the regeneration flag, and each time the players' games
     /// started its sound again.
     #[test]

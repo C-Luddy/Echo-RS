@@ -19,12 +19,31 @@ launcher share one version number.
 
 ### Changed
 - Matches on levels that aren't the game's own give no wins, statistics or XP, and no
-  gold, silver and bronze, unless `--custom-map-rewards` is set.
+  gold, silver and bronze, unless `--custom-map-rewards` is set. They are never sent
+  to Apollo.
 - An own goal tells the speed and distance of its throw, and gives the points of the
   place it came from.
 - `handicapping_disc_respawn_left_offset`, `_up_offset` and `_towards_offset` in the
   balance settings now decide where the disc starts after a goal. The server ignored
   them before. The usual values change nothing.
+
+## 0.10.0 (2026-12-30)
+
+### Added
+- **Arena matches can go to Apollo**, which looks for cheaters. Only with a
+  `central.json` beside the server, which each host gets for themselves:
+  without it nothing is sent and nothing changes. What is sent, and how to set
+  it up: `APOLLO.md`. Combat and lobbies are never sent.
+- Match replays show which hand holds the disc.
+
+### Changed
+- The launcher records arena matches by default (kept for 7 days) when there is
+  a `central.json`. For everybody else the default stays off.
+
+### Fixed
+- The launcher finds its updates again after the move to EchoVRCE. It refused
+  them with "unexpected download address", as GitHub writes the name with
+  capitals. Launchers up to 0.9.6 have to be updated by hand once.
 
 ## 0.9.6 (2026-12-29)
 

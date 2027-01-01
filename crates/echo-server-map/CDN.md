@@ -2,7 +2,7 @@
 
 ## For hosts
 
-This is on by default, and there is nothing to set. The server reads the same list as the players' games (EVR-Runtime): `https://raw.githubusercontent.com/echo-vrce/cdn-manifest/main/manifest.json`, with the files on `cdn.readyatdusk.com`. It loads only the server files in it, `server/prod/<map>.server.json`, about 1 to 3 MB each for the game's own levels, and never the levels themselves. Beta folders aren't read.
+This is on by default, and there is nothing to set. The server reads the same list as the players' games (EVR-Runtime): `https://raw.githubusercontent.com/EchoVRCE/cdn-manifest/main/manifest.json`, with the files on `cdn.readyatdusk.com`. It loads only the server files in it, `server/prod/<map>.server.json`, about 1 to 3 MB each for the game's own levels, and never the levels themselves. Beta folders aren't read.
 
 - **To turn it off,** write `maps_cdn=off` under `[server]` in `echocombat.ini` beside the server, or start with `--maps-cdn off` (`ERS_MAPS_CDN`), which goes before the file.
 - **Another address** in the same place (`maps_cdn=https://example.com/maps`) loads `manifest.json` and the files from that folder instead. With `ECHO_NO_CDN=1` in the environment the server takes maps only from an address on the same machine (`http://127.0.0.1`); that is for tests.

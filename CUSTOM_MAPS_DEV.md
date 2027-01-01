@@ -14,7 +14,7 @@ Nothing here is made for one map or one mode. The game's own arena, combat and l
 The server tells its backend which custom maps it has, beside the game's own levels, and tells it again when that changes. So a backend that looks at this list sends matches on a custom map only to servers that have it.
 
 ## Maps from the community's list: on by default
-The server reads the same list as the players' games (`echo-vrce/cdn-manifest`) and downloads only the small server files on it (`server/prod/*.server.json`), never the levels.
+The server reads the same list as the players' games (`EchoVRCE/cdn-manifest`) and downloads only the small server files on it (`server/prod/*.server.json`), never the levels.
 
 - It asks for the list at the start, about every five minutes, and at some match starts, once a minute or less for a map it has. No restart is needed; a running match keeps its map.
 - Every file must have the SHA-256 that the list names. The list itself isn't signed: whoever can change it decides which maps the servers host.
@@ -53,7 +53,7 @@ A damaged or hostile file is refused with a reason in the log, and the server go
 | `--script-times` | Logs how long each match's scripts took |
 
 ## Without a map file
-- Matches on levels that aren't the game's own give no wins, statistics or XP, unless `--custom-map-rewards` is set.
+- Matches on levels that aren't the game's own give no wins, statistics or XP, unless `--custom-map-rewards` is set. They are never sent to Apollo (APOLLO.md).
 - An own goal tells the speed and distance of its throw, and gives the points of the place it came from.
 - The balance settings' `handicapping_disc_respawn_*_offset` decide where the disc starts after a goal.
 

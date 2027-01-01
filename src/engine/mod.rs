@@ -9,6 +9,8 @@
 
 pub mod announcer;
 pub mod arena_checks;
+pub mod feed;
+pub mod wire_apollo;
 pub mod awards;
 pub mod balance;
 pub mod body;
@@ -952,6 +954,7 @@ fn on_fleet(
             );
             let lobby = info.lobby;
             let mut sess = Session::new(info, cfg.arena_min_per_team);
+            sess.server = idx + 1;
             sess.load_ahead();
             #[cfg(test)]
             sess.seat_for_test(&c.settings_json);

@@ -344,6 +344,9 @@ fn replay_goal_type(t: u16) -> u8 {
     }
 }
 
+#[path = "apollo.rs"]
+mod apollo;
+
 struct Peer {
     t: Transport,
     /// Its own hash of a map file's level: the first one it asked ids for (PC and Quest builds differ).
@@ -2399,6 +2402,11 @@ pub struct Session {
     /// What a map file has for a match by its scripts.
     fixtures: Option<fixtures::Live>,
     pub info: SessionInfo,
+    /// This match, for the central server.
+    apollo: apollo::Apollo,
+    /// Which of this machine's game servers it runs on, from 1 as the
+    /// launcher shows them. 0 when it isn't known.
+    pub server: u32,
     social: bool,
     /// People meet here, by whatever rules: nobody is on a team and nothing ends it. The game's own lobby or a map file's.
     lobby: bool,
@@ -2499,6 +2507,8 @@ pub struct Session {
     /// The match replay being written (`tape`), and the disc state last sent out.
     tape: Option<TapeRec>,
     tape_disc: Option<Vec<u8>>,
+    /// Who the replay last showed with the disc in a hand, and which (right: true).
+    tape_hand: Option<(u16, bool)>,
     /// Per slot: its player's own newest voice frame number, and the offset
     /// added to their numbers once god voice used the seat.
     voice_seq: [Option<u16>; MAX_SLOTS],
@@ -2913,6 +2923,8 @@ impl Session {
             arena.countdown = f32::from_bits(c as u32);
         }
         let (combat, gear) = combat_on(map.as_deref(), info.mode, data, &blocks);
+        // What is normal on a custom map, Apollo can't know.
+        let apollo = apollo::Apollo::new(arena_level && super::map_file::has_own_data(info.level), info.lobby);
         let mut session = Self {
             info,
             map,
@@ -2928,6 +2940,8 @@ impl Session {
             combat,
             combat_at: None,
             arena_checks: Default::default(),
+            apollo,
+            server: 0,
             ec_clients: HashSet::new(),
             veil_bcast: HashSet::new(),
             veil_inbox: Vec::new(),
@@ -2974,6 +2988,7 @@ impl Session {
             god_spoke: None,
             tape: None,
             tape_disc: None,
+            tape_hand: None,
             voice_seq: [None; MAX_SLOTS],
             rules_gen: super::balance::generation(),
             own_balance: serde_json::Map::new(),
@@ -4103,6 +4118,13 @@ impl Session {
         if ty == VOIP && self.is_muted(from) {
             return; // server-muted: nobody hears them
         }
+        // probably a better way to do this, but I could not think of anything else
+        if ty == PLAYER_STATE || (ty == PHYSICS && d.len() == 64 && d[4..8] == super::gear::BODY_OBJECT) {
+            if d.len() < 2 || self.peers.get(&from).is_none_or(|p| p.slot != Some(usize::from(u16_at(d, 0)))) {
+                debug!(%from, ty = format_args!("{ty:#018x}"), len = d.len(), "body state in another slot's name (dropped)");
+                return;
+            }
+        }
         if ty == PLAYER_STATE && let Some(p) = self.peers.get_mut(&from) {
             p.pose_at = Some(Instant::now());
             p.poses += 1;
@@ -4145,6 +4167,7 @@ impl Session {
             if ty == PHYSICS && self.arena_level {
                 self.check_body(from, d);
             }
+            self.apollo_message(from, ty, d);
         }
         if ty == PLAYER_STATE || ty == PHYSICS {
             if d.len() >= 4 {
@@ -4850,6 +4873,11 @@ impl Session {
         if idx >= MAX_SLOTS || (sender >> 16) == 0xffff {
             return;
         }
+        let theirs = self.peers.get(&from).is_some_and(|p| p.slot == Some(idx));
+        if !theirs || (new_owner != u32::MAX && new_owner != sender) {
+            debug!(%from, sender, new_owner, "touch request in another player's name (dropped)");
+            return;
+        }
         // The object the entry belongs to is the request's first word (the
         // low half of its id): the lobby's props and disc (`b1c75c04`), its
         // second set (`d33d44b7`), the combat area. Sequence numbers and
@@ -5242,7 +5270,9 @@ impl Session {
         let cur_at = self.arena.disc_at;
         let cur_held = self.arena.disc_held;
         let cur_owner = self.arena.disc_owner;
+        self.apollo.again = true;
         self.observe_disc(from, d);
+        self.apollo.again = false;
         if self.arena.frozen.is_some() {
             // Goal stood: ensure the goal pin's owner count is ahead of the
             // catcher's grant so the catcher snaps cleanly to the goal instead
@@ -5329,6 +5359,7 @@ impl Session {
         self.watch_goal_disc(from, owner, at, d);
         if self.arena.server_disc {
             self.arena_checks.server_disc();
+            self.apollo_server_disc(owner);
             return;
         }
         let Some(p) = self.peers.get(&from) else { return };
@@ -5339,6 +5370,7 @@ impl Session {
             }
             return;
         }
+        self.apollo_disc(from, owner, d);
         self.check_disc(from, d);
         self.arena.disc_heard = Instant::now();
         let mut f = d.to_vec();
@@ -5438,7 +5470,8 @@ impl Session {
             if self.lobby {
                 self.arena.tracker.no_match();
             }
-            for (slot, speed) in std::mem::take(&mut self.arena.tracker.throw_speeds) {
+            for (slot, speed) in self.apollo_throws() {
+                self.apollo_threw(slot, speed);
                 if speed > super::checks::MAX_THROW_SPEED + super::checks::THROW_SPEED_MARGIN
                     && let Some(addr) = self.slot_addr.get(usize::from(slot)).copied().flatten()
                 {
@@ -5855,6 +5888,8 @@ impl Session {
             return;
         }
         p.last_stun = Some(Instant::now());
+        self.apollo_message(from, STUN, d);
+        let Some(p) = self.peers.get_mut(&from) else { return };
         let hands = hand_positions(p.tape_body.as_ref(), p.tape_pose.as_ref());
         // `[victim slot u16][gen u16][attacker slot u16]..`
         if self.arena_level
@@ -5904,6 +5939,7 @@ impl Session {
         }
         self.loose_forget(addr);
         self.arena_checks.forget(addr);
+        self.apollo_left(addr);
         // Saved again on the way out even when already saved: the backend may
         // have written its own older copy of the profile since.
         if p.loadout_save_at.is_some() || p.loadout_changed {
@@ -7040,6 +7076,7 @@ impl Session {
         for _ in 0..self.rules_frames_due() {
             self.arena_rules();
             self.tape_frame();
+            self.apollo_frame();
         }
         self.update_join_lock();
     }
@@ -7741,6 +7778,7 @@ impl Session {
             self.tape = Some(TapeRec { rec, n: 0, last_score: None, score: (self.arena.blue, self.arena.red), over_at: None, summary });
             // Fresh poses only: nothing from before the match.
             self.tape_disc = None;
+            self.tape_hand = None;
         }
         // The match ended (and the awards played), or went back to waiting.
         let t = self.tape.as_mut().expect("tape");
@@ -7797,6 +7835,10 @@ impl Session {
         let last_score = t.last_score.clone();
         // The disc holder, as the server has it.
         let holder = (!self.arena.server_disc && self.arena.disc_owner != u32::MAX).then_some((self.arena.disc_owner & 0xffff) as u16);
+        // Where it is while in a hand, as its holder says.
+        let in_hand = self.tape_disc.as_deref().filter(|d| d.len() == 64 && d[25] & 0xf == 2).and_then(replay::decode_body);
+        let was = self.tape_hand;
+        let mut tape_hand = None;
         let hz_f = frame_hz() as f32;
         let mut players = Vec::new();
         for (slot, team, p) in self.tape_roster() {
@@ -7804,6 +7846,13 @@ impl Session {
             let pose = p.tape_pose.as_deref().and_then(replay::decode_pose);
             let (head, body_xf, lhand, rhand) = replay::poses(&body, pose.as_ref());
             let v = |s: Stat| p.stats.v[s as usize];
+            let disc_hand = in_hand
+                .as_ref()
+                .filter(|_| holder == Some(slot) && pose.is_some())
+                .map(|d| replay::disc_hand(d.pos, lhand.pos, rhand.pos, was.filter(|w| w.0 == slot).map(|w| w.1)));
+            if let Some(right) = disc_hand {
+                tape_hand = Some((slot, right));
+            }
             players.push(replay::PlayerFrame {
                 slot,
                 team: match team {
@@ -7821,6 +7870,7 @@ impl Session {
                 rhand,
                 vel: body.vel,
                 possession: holder == Some(slot),
+                disc_hand,
                 stunned: false,
                 ping: p.t.ping_us().map_or(0, |u| (u / 1000).min(9999) as u16),
                 stats: replay::Stats {
@@ -7839,6 +7889,7 @@ impl Session {
                 },
             });
         }
+        self.tape_hand = tape_hand;
         let disc = self.tape_disc.as_deref().and_then(replay::decode_body).map(|b| replay::Disc { xf: replay::Xf { pos: b.pos, ori: b.ori }, vel: b.vel });
         let status = match phase {
             Phase::Waiting | Phase::Countdown => replay::status::PRE_MATCH,
@@ -8996,6 +9047,7 @@ impl Session {
     pub fn host_balance(&mut self, changes: serde_json::Map<String, serde_json::Value>) -> usize {
         self.own_balance = changes;
         self.scripts.state.players.balance_changed();
+        self.apollo.rules_changed();
         self.arena.own_public = self.own_public();
         let send: Vec<SocketAddr> = self.joined().into_iter().filter(|a| !self.balance_wait.contains_key(a)).collect();
         for &a in &send {
@@ -12654,6 +12706,92 @@ mod server_mute_tests {
         r[6..8].copy_from_slice(&goal_was.to_le_bytes());
         s.on_touch(goalie, &r);
         assert_eq!(s.arena.granted, 1, "the save is granted on arrival");
+    }
+
+    #[test]
+    fn a_body_state_is_only_for_its_sender() {
+        let setup = || {
+            let (mut s, a) = arena_with(&[(0, TEAM_BLUE), (1, TEAM_ORANGE), (2, TEAM_BLUE)]);
+            for at in &a {
+                let p = s.peers.get_mut(at).unwrap();
+                p.generation = Some(0);
+                p.joined_at = Some(Instant::now() - Duration::from_secs(600));
+            }
+            s.arena.phase = Phase::Playing;
+            (s, a)
+        };
+        let pose = |named: u16, stamp: u64| {
+            let mut d = [0u8; 64];
+            d[0..2].copy_from_slice(&named.to_le_bytes());
+            d[8..16].copy_from_slice(&stamp.to_le_bytes());
+            d.to_vec()
+        };
+        let body = |named: u16, stamp: u64| {
+            let mut d = pose(named, stamp);
+            d[4..8].copy_from_slice(&super::super::gear::BODY_OBJECT);
+            d
+        };
+        let got = |s: &mut Session, at: SocketAddr| {
+            std::mem::take(&mut s.peers.get_mut(&at).unwrap().t.queued_mailbox).into_iter().filter(|m| m.0 == PLAYER_STATE || m.0 == PHYSICS).count()
+        };
+
+        let mut bad = Vec::new();
+        let (mut s, a) = setup();
+        s.on_mailbox(a[0], PLAYER_STATE, 1, &pose(1, 10));
+        if got(&mut s, a[2]) != 0 { bad.push("forged pose relayed to another player".to_string()); }
+        let (mut s, a) = setup();
+        s.on_mailbox(a[0], PHYSICS, 1, &body(1, 10));
+        if got(&mut s, a[2]) != 0 { bad.push("forged body state relayed to another player".to_string()); }
+
+        let (mut s, a) = setup();
+        s.on_mailbox(a[0], PLAYER_STATE, 1, &pose(0, 11));
+        assert!(got(&mut s, a[1]) >= 1 && got(&mut s, a[2]) >= 1, "an honest pose reaches the others");
+        s.on_mailbox(a[0], PHYSICS, 1, &body(0, 12));
+        assert!(got(&mut s, a[1]) >= 1, "an honest body state reaches the others");
+
+        assert!(bad.is_empty(), "\n{}", bad.join("\n"));
+    }
+
+    #[test]
+    fn a_grab_request_is_only_for_its_sender() {
+        let play = || {
+            let (mut s, a) = arena_with(&[(0, TEAM_BLUE), (1, TEAM_ORANGE), (2, TEAM_BLUE)]);
+            for at in &a {
+                s.peers.get_mut(at).unwrap().generation = Some(0);
+            }
+            s.arena.phase = Phase::Playing;
+            (s, a)
+        };
+        let mut bad = Vec::new();
+        let (mut s, a) = play();
+        grab(&mut s, a[0], 1, 1, 1, u32::MAX, true);
+        if s.arena.granted != u32::MAX { bad.push(format!("forged sender: disc given to slot {}", s.arena.granted)); }
+        let (mut s, a) = play();
+        grab(&mut s, a[0], 0, 1, 1, u32::MAX, true);
+        if s.arena.granted != u32::MAX { bad.push(format!("forged new owner: disc given to slot {}", s.arena.granted)); }
+        let (mut s, a) = play();
+        grab(&mut s, a[1], 1, 1, 1, u32::MAX, true);
+        assert_eq!(s.arena.granted, 1);
+        assert!(!s.arena.server_disc);
+        grab(&mut s, a[0], 1, 2, u32::MAX, 1, false);
+        if s.arena.granted != 1 || s.arena.server_disc { bad.push(format!("forged release: holder lost it, granted {:x} server_disc {}", s.arena.granted, s.arena.server_disc)); }
+        let (mut s, a) = play();
+        for seq in 1..=50 {
+            grab(&mut s, a[0], 1, seq, u32::MAX, 0, false);
+        }
+        let mut lost = 0;
+        for seq in 1..=50 {
+            grab(&mut s, a[1], 1, seq, 1, u32::MAX, true);
+            if s.arena.granted == 1 { break; }
+            lost += 1;
+        }
+        if lost > 0 { bad.push(format!("forged numbers: slot 1's next {lost} honest grabs ignored")); }
+        let (mut s, a) = play();
+        grab(&mut s, a[1], 1, 1, 1, u32::MAX, true);
+        assert_eq!(s.arena.granted, 1, "an honest grab");
+        grab(&mut s, a[1], 1, 2, u32::MAX, 1, false);
+        assert!(s.arena.server_disc || s.arena.granted == u32::MAX, "an honest release");
+        assert!(bad.is_empty(), "\n{}", bad.join("\n"));
     }
 
     /// Requests are numbered; any but the next one is dropped, however many

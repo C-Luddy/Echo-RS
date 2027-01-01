@@ -41,7 +41,7 @@ use super::map_file::{self, Listed, one_line};
 use super::replay::hex_lower;
 
 /// The addresses in EVR-Runtime (`runtime/src/cdn/cdn_manifest.h`).
-const LIST: &str = "https://raw.githubusercontent.com/echo-vrce/cdn-manifest/main/manifest.json";
+const LIST: &str = "https://raw.githubusercontent.com/EchoVRCE/cdn-manifest/main/manifest.json";
 const FILES: [&str; 2] = ["https://cdn.readyatdusk.com/", "https://cdn2.readyatdusk.com/"];
 
 const FOLDER: &str = "server/prod/";

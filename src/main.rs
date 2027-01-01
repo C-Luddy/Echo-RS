@@ -103,6 +103,12 @@ struct Args {
     #[arg(long, env = "ERS_CHEAT_CHECKS", default_value = "log", value_parser = engine::checks::parse_mode)]
     cheat_checks: engine::checks::Mode,
 
+    /// The central server's address and this host's key: JSON,
+    /// `{"url": "https://..", "key": "apk_.."}`. When unset: `central.json`
+    /// beside the server. Without the file nothing is sent anywhere.
+    #[arg(long, env = "ERS_CENTRAL_FILE")]
+    central_file: Option<std::path::PathBuf>,
+
     /// Where players on the internet reach the game servers when it isn't
     /// this machine's address and UDP ports, such as a playit.gg tunnel:
     /// `host:port`, comma-separated, one per game server; `host:first-last`
@@ -556,7 +562,18 @@ async fn main() -> Result<()> {
         .finish()
         .with(engine::script_gate::LogGate)
         .init();
+    if args.script_steps {
+        print!("{}", engine::session::scripts::list_steps());
+        return Ok(());
+    }
     engine::checks::set_mode(args.cheat_checks);
+    if let Some(file) = args.central_file.clone().or_else(|| Some(std::env::current_exe().ok()?.with_file_name("central.json"))) {
+        match engine::feed::Central::read(&file, args.replay_dir.clone()) {
+            Ok(Some(c)) => engine::feed::start(c),
+            Ok(None) => {}
+            Err(e) => tracing::warn!(error = %e, "central.json can't be used: nothing is sent to Apollo"),
+        }
+    }
     engine::balance::set_base(engine::balance::Base { echocombat: !args.no_veilnet, medigun: engine::veilnet::medigun_from_file(), stock: true });
     if let Some(path) = &args.balance
         && let Err(e) = engine::balance::load(path)
@@ -564,10 +581,6 @@ async fn main() -> Result<()> {
         tracing::warn!(error = %e, "balance changes not loaded; using the stock settings");
     }
 
-    if args.script_steps {
-        print!("{}", engine::session::scripts::list_steps());
-        return Ok(());
-    }
     if args.list_modes {
         println!("modes:");
         for (n, label) in engine::filter::MODES {
@@ -978,6 +991,7 @@ async fn main() -> Result<()> {
         _ = tokio::signal::ctrl_c() => info!("shutting down"),
     }
     pool.shutdown().await;
+    tokio::task::spawn_blocking(|| engine::feed::finish(Duration::from_secs(8))).await.ok();
     tokio::task::spawn_blocking(upnp::close_all).await.ok();
     Ok(())
 }
