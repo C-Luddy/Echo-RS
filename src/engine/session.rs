@@ -3638,6 +3638,13 @@ impl Session {
         if ty == VOIP && self.is_muted(from) {
             return; // server-muted: nobody hears them
         }
+        // probably a better way to do this, but I could not think of anything else
+        if ty == PLAYER_STATE || (ty == PHYSICS && d.len() == 64 && d[4..8] == super::gear::BODY_OBJECT) {
+            if d.len() < 2 || self.peers.get(&from).is_none_or(|p| p.slot != Some(usize::from(u16_at(d, 0)))) {
+                debug!(%from, ty = format_args!("{ty:#018x}"), len = d.len(), "body state in another slot's name (dropped)");
+                return;
+            }
+        }
         if ty == PLAYER_STATE && let Some(p) = self.peers.get_mut(&from) {
             p.pose_at = Some(Instant::now());
             p.poses += 1;
@@ -4365,6 +4372,11 @@ impl Session {
         let contact = d[0x28] & 1 != 0;
         let idx = (sender & 0xffff) as usize;
         if idx >= MAX_SLOTS || (sender >> 16) == 0xffff {
+            return;
+        }
+        let theirs = self.peers.get(&from).is_some_and(|p| p.slot == Some(idx));
+        if !theirs || (new_owner != u32::MAX && new_owner != sender) {
+            debug!(%from, sender, new_owner, "touch request in another player's name (dropped)");
             return;
         }
         // The object the entry belongs to is the request's first word (the
@@ -11594,6 +11606,92 @@ mod server_mute_tests {
         r[6..8].copy_from_slice(&goal_was.to_le_bytes());
         s.on_touch(goalie, &r);
         assert_eq!(s.arena.granted, 1, "the save is granted on arrival");
+    }
+
+    #[test]
+    fn a_body_state_is_only_for_its_sender() {
+        let setup = || {
+            let (mut s, a) = arena_with(&[(0, TEAM_BLUE), (1, TEAM_ORANGE), (2, TEAM_BLUE)]);
+            for at in &a {
+                let p = s.peers.get_mut(at).unwrap();
+                p.generation = Some(0);
+                p.joined_at = Some(Instant::now() - Duration::from_secs(600));
+            }
+            s.arena.phase = Phase::Playing;
+            (s, a)
+        };
+        let pose = |named: u16, stamp: u64| {
+            let mut d = [0u8; 64];
+            d[0..2].copy_from_slice(&named.to_le_bytes());
+            d[8..16].copy_from_slice(&stamp.to_le_bytes());
+            d.to_vec()
+        };
+        let body = |named: u16, stamp: u64| {
+            let mut d = pose(named, stamp);
+            d[4..8].copy_from_slice(&super::super::gear::BODY_OBJECT);
+            d
+        };
+        let got = |s: &mut Session, at: SocketAddr| {
+            std::mem::take(&mut s.peers.get_mut(&at).unwrap().t.queued_mailbox).into_iter().filter(|m| m.0 == PLAYER_STATE || m.0 == PHYSICS).count()
+        };
+
+        let mut bad = Vec::new();
+        let (mut s, a) = setup();
+        s.on_mailbox(a[0], PLAYER_STATE, 1, &pose(1, 10));
+        if got(&mut s, a[2]) != 0 { bad.push("forged pose relayed to another player".to_string()); }
+        let (mut s, a) = setup();
+        s.on_mailbox(a[0], PHYSICS, 1, &body(1, 10));
+        if got(&mut s, a[2]) != 0 { bad.push("forged body state relayed to another player".to_string()); }
+
+        let (mut s, a) = setup();
+        s.on_mailbox(a[0], PLAYER_STATE, 1, &pose(0, 11));
+        assert!(got(&mut s, a[1]) >= 1 && got(&mut s, a[2]) >= 1, "an honest pose reaches the others");
+        s.on_mailbox(a[0], PHYSICS, 1, &body(0, 12));
+        assert!(got(&mut s, a[1]) >= 1, "an honest body state reaches the others");
+
+        assert!(bad.is_empty(), "\n{}", bad.join("\n"));
+    }
+
+    #[test]
+    fn a_grab_request_is_only_for_its_sender() {
+        let play = || {
+            let (mut s, a) = arena_with(&[(0, TEAM_BLUE), (1, TEAM_ORANGE), (2, TEAM_BLUE)]);
+            for at in &a {
+                s.peers.get_mut(at).unwrap().generation = Some(0);
+            }
+            s.arena.phase = Phase::Playing;
+            (s, a)
+        };
+        let mut bad = Vec::new();
+        let (mut s, a) = play();
+        grab(&mut s, a[0], 1, 1, 1, u32::MAX, true);
+        if s.arena.granted != u32::MAX { bad.push(format!("forged sender: disc given to slot {}", s.arena.granted)); }
+        let (mut s, a) = play();
+        grab(&mut s, a[0], 0, 1, 1, u32::MAX, true);
+        if s.arena.granted != u32::MAX { bad.push(format!("forged new owner: disc given to slot {}", s.arena.granted)); }
+        let (mut s, a) = play();
+        grab(&mut s, a[1], 1, 1, 1, u32::MAX, true);
+        assert_eq!(s.arena.granted, 1);
+        assert!(!s.arena.server_disc);
+        grab(&mut s, a[0], 1, 2, u32::MAX, 1, false);
+        if s.arena.granted != 1 || s.arena.server_disc { bad.push(format!("forged release: holder lost it, granted {:x} server_disc {}", s.arena.granted, s.arena.server_disc)); }
+        let (mut s, a) = play();
+        for seq in 1..=50 {
+            grab(&mut s, a[0], 1, seq, u32::MAX, 0, false);
+        }
+        let mut lost = 0;
+        for seq in 1..=50 {
+            grab(&mut s, a[1], 1, seq, 1, u32::MAX, true);
+            if s.arena.granted == 1 { break; }
+            lost += 1;
+        }
+        if lost > 0 { bad.push(format!("forged numbers: slot 1's next {lost} honest grabs ignored")); }
+        let (mut s, a) = play();
+        grab(&mut s, a[1], 1, 1, 1, u32::MAX, true);
+        assert_eq!(s.arena.granted, 1, "an honest grab");
+        grab(&mut s, a[1], 1, 2, u32::MAX, 1, false);
+        assert!(s.arena.server_disc || s.arena.granted == u32::MAX, "an honest release");
+        assert!(bad.is_empty(), "\n{}", bad.join("\n"));
     }
 
     /// Requests are numbered; any but the next one is dropped, however many
